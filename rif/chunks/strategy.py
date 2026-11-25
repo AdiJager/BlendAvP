@@ -73,6 +73,12 @@ IOT_ARMOUR = 5
 IOT_FIELD_CHARGE = 15
 IOT_LIGHT = 16
 
+#: `IOT_ReservedForJohn` (9). Rebellion named it after the artist, and it is the
+#: video screen: `add_newsimpleobject` sends exactly this type to
+#: `add_videoscreen` (`Objsetup.cpp:2092`), which is what gives a screen its
+#: `I_BehaviourVideoScreen` and, with it, the light it tints with the film.
+IOT_VIDEO_SCREEN = 9
+
 # `get_integrity()` masks this off: the top bit is junk left in a spare.
 INTEGRITY_MASK = 0x7FFFFFFF
 
@@ -90,6 +96,15 @@ def compose_integrity(value):
     """
     return SPARES_MARKER | (value & INTEGRITY_MASK)
 
+
+#: The largest integrity that still breaks. `PVISIBLE.C:1144` reads anything above
+#: 20 as `Indestructable`, so a destructible object is clamped here rather than
+#: written as the author typed it.
+MAX_BREAKABLE_INTEGRITY = 20
+
+# `PVISIBLE.C:1144`: an integrity above 20 marks the object `Indestructable`. Retail's
+# own way of saying it is 21, which appears on 320 static decorations.
+INDESTRUCTIBLE_INTEGRITY = 21
 
 # What retail uses for a pickup: mass 50 and this integrity, in 96%+ of cases.
 DEFAULT_MASS = 50

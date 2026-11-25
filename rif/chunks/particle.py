@@ -167,7 +167,11 @@ class ParticleGeneratorChunk(Chunk):
             parts.append(self.sound.serialize()
                          if hasattr(self.sound, "serialize") else self.sound)
         if self.alternate_locations is not None:
-            parts.append(self.alternate_locations)
+            # A chunk, not bytes: a child must keep its identifier and size, or
+            # the engine reads the record names as the generator's payload.
+            parts.append(self.alternate_locations.serialize()
+                         if hasattr(self.alternate_locations, "serialize")
+                         else self.alternate_locations)
         return b"".join(parts)
 
 
@@ -183,7 +187,8 @@ class ParticleGenerator:
                  frequency_seconds=0.0, probability=0, quantity=0,
                  speed_metres=0.0, active=True, sound_name=None,
                  sound_inner_mm=0, sound_outer_mm=0, sound_volume=127,
-                 sound_loop=False, orientation=(0.0, 0.0, 0.0, 1.0)):
+                 sound_pitch=0, sound_loop=False,
+                 orientation=(0.0, 0.0, 0.0, 1.0), alternate_locations=None):
         self.name = str(name)
         self.position = tuple(int(v) for v in position)
         self.particle_type = int(particle_type)
@@ -196,11 +201,17 @@ class ParticleGenerator:
         self.sound_inner_mm = int(sound_inner_mm)
         self.sound_outer_mm = int(sound_outer_mm)
         self.sound_volume = int(sound_volume)
+        # The chunk has carried a pitch all along; the panel simply never had a
+        # field for it, so every emitter came out untuned.
+        self.sound_pitch = int(sound_pitch)
         self.sound_loop = bool(sound_loop)
         # The direction the particles leave in. The engine turns this into a
         # matrix and rotates every particle's velocity by it, which is what
         # makes an emitter directional rather than a point that sprays.
         self.orientation = tuple(float(v) for v in orientation)
+        # ALTLOCAT, when the emitter has places it may appear in instead. The
+        # engine reads it on the particle chunk itself (`AVPCHUNK.CPP:801-803`).
+        self.alternate_locations = alternate_locations
 
     def chunk(self):
         """Return the PARGENER to write into SPECLOBJ."""
@@ -219,6 +230,7 @@ class ParticleGenerator:
                 inner_range=self.sound_inner_mm,
                 outer_range=self.sound_outer_mm,
                 max_volume=self.sound_volume,
+                pitch=self.sound_pitch,
                 loop=self.sound_loop,
             )
 
@@ -236,4 +248,4 @@ class ParticleGenerator:
             orientation=self.orientation,
             active=self.active,
         )
-        return ParticleGeneratorChunk(data, sound)
+        return ParticleGeneratorChunk(data, sound, self.alternate_locations)

@@ -39,6 +39,15 @@ from ..chunk_writer import Chunk
 
 STRAT_BIN_SWITCH = 52
 
+# The engine's fixed point: `Time` counts 65536ths of a second, and the behaviour block
+# subtracts `NormalFrameTime` from it every frame (`bh_binsw.c:682`).
+ONE_FIXED = 65536
+
+
+def seconds_to_fixed(seconds):
+    """Return the fixed-point value the chunk stores for a delay in seconds."""
+    return int(round(float(seconds) * ONE_FIXED))
+
 BIN_SWITCH_PAYLOAD_BYTES = 48
 
 # `Strachnk.hpp:411-413`.

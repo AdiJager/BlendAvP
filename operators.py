@@ -499,10 +499,11 @@ class RIF_OT_export(bpy.types.Operator, ExportHelper):
                     "the object's scale and ignores the rotation, so it will "
                     "not match the rotated cube on screen: "
                     + ", ".join(rotated_waypoints[:4]))
+            level_name = (self.level_name if self.use_custom_name
+                          else context.scene.name)
             return build_rif_level(
                 objs,
-                (self.level_name if self.use_custom_name
-                 else context.scene.name),
+                level_name,
                 texture_paths=tex_paths,
                 texture_sizes=texture_sizes,
                 player_start=player_start,
@@ -533,8 +534,10 @@ class RIF_OT_export(bpy.types.Operator, ExportHelper):
                     context, objs)[0],
                 mission_objective=_collect_mission_objective(
                     context, objs)[0],
-                area_switches=_collect_area_switches(context, objs)[0],
-                multi_switches=_collect_multi_switches(context, objs)[0],
+                area_switches=_collect_area_switches(context, objs,
+                                                  level_name)[0],
+                multi_switches=_collect_multi_switches(context, objs,
+                                                   level_name)[0],
                 self_destructs=_collect_self_destructs(context, objs)[0],
                 messages=_collect_messages(context, objs)[0],
                 particles=_collect_particles(context, objs)[0],
@@ -714,7 +717,7 @@ class RIF_AddonPreferences(bpy.types.AddonPreferences):
     )
 
     keep_packed: BoolProperty(
-        name="Pack Images Into .blend",
+        name="Pack Images into .blend",
         description=(
             "Store the game textures inside the .blend file. On: the file is "
             "self-contained but larger. Off: the .blend references the PNGs "
@@ -1157,7 +1160,9 @@ def _collect_spawns(context, objs=None):
                       placeables.KIND_MULTI_SWITCH,
                       placeables.KIND_SELF_DESTRUCT,
                       placeables.KIND_MESSAGE,
-                      placeables.KIND_PARTICLE_GENERATOR):
+                      placeables.KIND_PARTICLE_GENERATOR,
+                      placeables.KIND_TRACK_END,
+                      placeables.KIND_ALT_LOCATION):
             # Handled elsewhere, so not skips: a single-player start
             # becomes AVPSTART, a waypoint goes into its module WAYPOINT
             # chunk via _collect_waypoints, a patrol route into its own
@@ -1169,6 +1174,11 @@ def _collect_spawns(context, objs=None):
             # the export warned about a feature that was working. The same
             # omission then hit the kill volume -- which is why the list is
             # worth reading whenever a new kind is added.
+            #
+            # An End Point is the same story: it is a marker a moving object
+            # points at with `rif_track_end`, so it never becomes a chunk of its
+            # own. Missing from this list, it made every level with a track warn
+            # about an object that was working exactly as intended.
             continue
         else:
             skipped.append((obj.name, kind))
@@ -1185,10 +1195,18 @@ def _collect_spawns(context, objs=None):
             "type": npc_type,
             "flags": flags,
             "name": obj.name,
-            "sub_type": settings.sub_type if kind == placeables.KIND_NPC
-            else 0,
+            "sub_type": _sub_type_for(settings, kind),
             "texture_id": settings.texture_id,
+            # The object itself, because its child markers are the generator's
+            # alternate locations: AVPGENEX is written from this spec.
+            "object": obj,
         }
+        # The panel splits `textureID` into two fields because it means two
+        # things; the file has one byte, so the creature picks the source.
+        if kind == placeables.KIND_NPC and int(settings.npc_type) == 2:
+            spec["texture_id"] = int(getattr(settings, "predator_profile", "0"))
+        elif kind == placeables.KIND_NPC and int(settings.npc_type) == 7:
+            spec["texture_id"] = int(getattr(settings, "marine_accoutrement", 0))
         if kind == placeables.KIND_WEIGHTED:
             # GENEXSET's three numbers. `BH_GENER.C:195` reads the rate only when
             # AVPGENFLAG_USEOWNRATE is set, and `:299` reads the limit only with
@@ -1345,6 +1363,204 @@ def _has_placeables(context):
         if obj.type == "MESH" and obj.get(PLACEABLE_PROP) in wanted:
             return True
     return False
+
+
+def _sub_type_for(settings, kind):
+    """Return the `AVPGENER.sub_type` byte for this object.
+
+    The panel splits it into three fields because it means three things: a marine
+    weapon code, and a Predator's primary and secondary weapon packed as two
+    three-bit fields (`Objsetup.cpp:2599` and `:2618`). Everything else writes the
+    raw value the artist typed.
+    """
+    from . import placeables
+
+    if kind != placeables.KIND_NPC:
+        return 0
+    npc_type = int(getattr(settings, "npc_type", 0))
+    if npc_type == 7:
+        group = getattr(settings, "marine_group", "marine")
+        field = {"marine": "weapon_marine", "civilian": "weapon_civilian",
+                 "android": "weapon_android"}.get(group, "weapon_marine")
+        return int(getattr(settings, field, 0))
+    if npc_type == 2:
+        primary = int(getattr(settings, "predator_primary", 0))
+        secondary = int(getattr(settings, "predator_secondary", 0))
+        return (primary & 7) | ((secondary & 7) << 3)
+    return int(settings.sub_type)
+
+
+def _message_trigger_problems(context):
+    """Return problems for messages that nothing can ever make appear.
+
+    The engine prints a message and starts its film only when the message is
+    already active (`bh_mission.c:125`), or when a request explicitly asks for
+    "activate and display" (`:114`). That request can come through a chain of
+    switches, so the switch graph is walked rather than sampled one hop deep.
+    """
+    from . import placeables
+
+    messages = [obj for obj in context.scene.objects
+                if obj.get(placeables.PLACEABLE_PROP) == placeables.KIND_MESSAGE]
+    if not messages:
+        return []
+
+    def targets(obj):
+        """Return the objects this one sends a request to."""
+        found = []
+        for attribute in ("rif_switch_target", "rif_trigger_target"):
+            found_target = getattr(obj, attribute, None)
+            if found_target is not None:
+                found.append(found_target)
+        return found
+
+    # Which messages a chain of switches can reach, and with what extra data it
+    # arrives: a switch that points at a message sends its own number.
+    reached = {}
+    for switch in context.scene.objects:
+        if getattr(switch, "rif_switch_target", None) is None:
+            continue
+        queue = [(switch, int(getattr(switch, "rif_switch_extra", 0)), 0)]
+        seen = set()
+        while queue:
+            sender, extra, depth = queue.pop()
+            if depth > 6:
+                continue
+            for target in targets(sender):
+                if target.name in seen:
+                    continue
+                seen.add(target.name)
+                if target.get(placeables.PLACEABLE_PROP) == placeables.KIND_MESSAGE:
+                    # The nearest sender wins: it is the one whose word arrives.
+                    reached.setdefault(target.name, (sender, extra))
+                elif getattr(target, "rif_switch_target", None) is not None:
+                    queue.append((target, int(getattr(target, "rif_switch_extra", 0)),
+                                  depth + 1))
+
+    problems = []
+    for message in messages:
+        settings = message.rif_placeable
+        if settings.message_shown_at_start:
+            continue
+        if message.name not in reached:
+            problems.append(
+                f"Message {message.name!r} is not active at start and no switch "
+                f"chain reaches it, so its line is never printed and its film "
+                f"never starts. Tick Show at start, or aim a switch at it")
+            continue
+        sender, extra = reached[message.name]
+        if extra != 2:
+            problems.append(
+                f"Message {message.name!r} is reached by {sender.name!r} with "
+                f"Extra info {extra}. A message needs 2 there: 0 only prints if "
+                f"the message is already active and 1 only arms it, so as it "
+                f"stands nothing shows and no film plays")
+    return problems
+
+
+def _film_number_problems(context):
+    """Return a problem for every Film number with no `message<N>.smk`.
+
+    The engine resolves a film by name and gives up silently when it is not there
+    (`smacker.c:266-289`), so a wrong number looks like a broken screen rather
+    than a missing file.
+    """
+    from . import placeables
+
+    if not placeables.FILM_NUMBERS:
+        game = placeables._game_directory(context)
+        if game:
+            placeables._scan_films(game)
+    if not placeables.FILM_NUMBERS:
+        return []
+
+    known = set(placeables.FILM_NUMBERS)
+    problems = []
+    seen = set()
+    for obj in bpy.data.objects:
+        if obj.get(placeables.PLACEABLE_PROP) != placeables.KIND_MESSAGE:
+            continue
+        settings = obj.rif_placeable
+        # The same choice the export makes: the film number replaces the text
+        # index, and when it is unset the text index stands in for it.
+        number = int(settings.film) or int(settings.message_string)
+        if number <= 0 or number in known or number in seen:
+            continue
+        seen.add(number)
+        source = ("Film number" if int(settings.film)
+                  else "its text number, because Film number is 0")
+        problems.append(
+            f"Message {obj.name!r} asks for film {number} ({source}) and there "
+            f"is no FMVs/message{number}.smk: the game gives up without a word, "
+            f"so the screen only snows and the line prints with no film. The "
+            f"shipped films are numbered {min(known)} to {max(known)}")
+    return problems
+
+
+def _fmv_case_problems(context):
+    """Return a problem for every material that spells `FMVs` in another case.
+
+    The engine's test is `strstr(ImageName, "FMVs")` (`smacker.c:129`), which is
+    case-sensitive, while opening the file is not. A path with `fmvs` therefore
+    draws but never registers, and the screen stays a still picture.
+    """
+    from .rif.texture_library import RIM_PATH_PROP
+
+    problems = []
+    seen = set()
+    for material in bpy.data.materials:
+        path = str(material.get(RIM_PATH_PROP) or "")
+        if not path or "FMVs" in path:
+            continue
+        if "fmvs" in path.lower() and path not in seen:
+            seen.add(path)
+            problems.append(
+                f"Texture '{path}' spells FMVs in the wrong case: the engine "
+                f"looks for the exact string FMVs, so this screen will never "
+                f"play a film or show noise")
+    return problems
+
+
+def _fmv_screen_problems(objs):
+    """Return a problem when the level holds more screens than the game keeps.
+
+    A screen is a mesh whose texture path contains `FMVs`, which is the same test
+    `smacker.c:129` makes. The engine records at most `MAX_NO_FMVTEXTURES` of them
+    (`smacker.c:100`), so the rest never show a film.
+    """
+    from .rif.texture_library import RIM_PATH_PROP
+
+    screens = 0
+    for obj in objs:
+        for material in getattr(obj.data, "materials", ()):
+            if material is None:
+                continue
+            path = material.get(RIM_PATH_PROP) or material.name or ""
+            if "FMVs" in str(path):
+                screens += 1
+                break
+    if screens > 10:
+        return [f"{screens} FMV screens: the game records at most 10 "
+                f"(MAX_NO_FMVTEXTURES), so the rest will never show a film"]
+    return []
+
+
+def _is_module(obj):
+    """Return True when the object is level geometry, not a placeable marker.
+
+    The two are told apart by `PLACEABLE_PROP`, not by `rif_object_type`:
+    a waypoint is a wireframe cube and a sound emitter is a sphere, and every
+    marker keeps the default `rif_object_type` of "MODULE" because nothing ever
+    changes it. Checking the type first let markers into the module scans twice,
+    in `Link Modules` and in the Links panel's Auto button, so the test lives here
+    now and both call it.
+    """
+    from .placeables import PLACEABLE_PROP
+
+    return (obj is not None
+            and getattr(obj, "type", None) == "MESH"
+            and PLACEABLE_PROP not in obj
+            and getattr(obj, "rif_object_type", None) == "MODULE")
 
 
 def _gather_meshes(context, selected_only=False):
@@ -1517,8 +1733,11 @@ def _collect_sounds(context):
         settings = obj.rif_placeable
         loc = obj.matrix_world.translation
         bx, by, bz = blender_to_rif_axis(loc.x, loc.y, loc.z)
-        flags = ((0x1 if settings.sound_not_at_start else 0)
-                 | (0x2 if settings.sound_no_loop else 0))
+        # The panel asks the positive question, the flags are negative: bit 0
+        # means "do NOT play at start" and bit 1 "do NOT loop"
+        # (`Objsetup.cpp:3710-3718`).
+        flags = ((0x1 if not settings.sound_autoplay else 0)
+                 | (0x2 if not settings.sound_loop else 0))
         # The sphere's size is the reach: the mesh has a radius of one metre, so
         # its scale in metres is the radius in metres. A stretched sphere uses
         # the mean, and the panel says so.
@@ -1586,6 +1805,10 @@ def _collect_placed_objects(context, objs):
         _, rotation, _scale = obj.matrix_world.decompose()
         specs.append({
             "mesh": obj.data,
+            # The object itself, because its children are what the shape breaks
+            # into: a pickup placed from the menu arrives with the model's own
+            # fragment pieces, and the builder needs them to write SHPFRAGS.
+            "object": obj,
             "name": obj.name,
             "location": (meters_to_rif(bx), meters_to_rif(by),
                          meters_to_rif(bz)),
@@ -1662,10 +1885,21 @@ def _collect_waypoints(context, objs):
     from .rif import waypoints as rif_waypoints
     from .rif.chunks.waypoint import WAYPOINT_FLAG_CENTRE_DEFINED_BY_USER
 
-    bounds = [(obj.name, _world_box(obj)) for obj in objs]
-    bounds = [(name, box) for name, box in bounds if box is not None]
+    # The module's own index is carried along: a list filtered of modules without a
+    # box would renumber everything after them, and the specs below are keyed by the
+    # index the builder writes into `index_num`.
+    bounds = []
+    for index, obj in enumerate(objs):
+        box = _world_box(obj)
+        if box is not None:
+            bounds.append((index, obj.name, box))
     if not bounds:
         return {}, [], []
+
+    from .rif.ai_clusters import master_map, node_of
+
+    # A cluster is one AI node, so its members share one waypoint list.
+    master_of = master_map(objs)
 
     placed = [obj for obj in context.scene.objects
               if obj.get(PLACEABLE_PROP) == KIND_WAYPOINT]
@@ -1683,7 +1917,7 @@ def _collect_waypoints(context, objs):
         low, high = box
         origin = obj.matrix_world.translation
         owner = None
-        for index, (_name, (m_low, m_high)) in enumerate(bounds):
+        for index, _name, (m_low, m_high) in bounds:
             if all(m_low[k] <= origin[k] <= m_high[k] for k in range(3)):
                 owner = index
                 break
@@ -1693,7 +1927,9 @@ def _collect_waypoints(context, objs):
         # Stored in millimetres, absolute, matching the file format. The crawl
         # setting rides along, because the box alone cannot say whether the node
         # is meant for a wall.
-        grouped.setdefault(owner, []).append((
+        # The node, not the module: a slave's waypoints belong to its master's
+        # chunk, and a slave's own WAYPOINT would never be read.
+        grouped.setdefault(node_of(master_of, owner), []).append((
             tuple(int(round(v * 1000.0)) for v in low),
             tuple(int(round(v * 1000.0)) for v in high),
             # The centre is the object's origin: the artist moves it inside a
@@ -1907,6 +2143,7 @@ def _collect_particles(context, objs):
     """
     from . import sounds
     from .placeables import KIND_PARTICLE_GENERATOR, PLACEABLE_PROP
+    from .rif.builder import _alt_locations_for
     from .rif.chunks.particle import (ParticleGenerator,
                                       PARGEN_TYPE_SPARK)
 
@@ -1948,8 +2185,13 @@ def _collect_particles(context, objs):
                 float(settings.particle_sound_inner) * 1000.0)),
             sound_outer_mm=int(round(
                 float(settings.particle_sound_outer) * 1000.0)),
+            sound_volume=int(settings.particle_sound_volume),
+            sound_pitch=int(settings.particle_sound_pitch),
             sound_loop=bool(settings.particle_sound_loop),
             orientation=_particle_orientation(obj),
+            # The engine reads ALTLOCAT on the particle chunk itself, so a list
+            # of places works here too (`AVPCHUNK.CPP:801-803`).
+            alternate_locations=_alt_locations_for(obj),
         ))
         if particle_type != PARGEN_TYPE_SPARK and \
                 float(settings.particle_frequency):
@@ -1996,7 +2238,11 @@ def _collect_messages(context, objs):
         flags = 0 if settings.message_shown_at_start else 1
         messages.append(VirtualObjectChunk(
             obj.name,
-            TextMessageStrategyChunk(index, flags, 0),
+            # One field carries both (`bh_mission.c:119`): setting the film
+            # replaces the text index, because the engine reads one number and
+            # prints the line as it starts the film.
+            TextMessageStrategyChunk(
+                int(settings.film) if settings.film else index, flags, 0),
             location=position,
             size=DEFAULT_MESSAGE_SIZE,
         ))
@@ -2029,7 +2275,23 @@ def _collect_self_destructs(context, objs):
     return found, problems
 
 
-def _collect_multi_switches(context, objs):
+def _addressable_objects(context):
+    """Return {name: placeable kind or "object"} for everything a switch may aim at.
+
+    Every mesh counts. Retail's switch targets are 872 lamps, 474 modules and 327 other
+    objects, so restricting the list to kill volumes and other switches excluded the
+    commonest target of all; the engine ignores a request its target has no use for.
+    """
+    from .placeables import PLACEABLE_PROP
+
+    # A mesh is exported for its geometry; a placeable is exported whatever its type,
+    # and messages, switches, kill volumes and objectives are empties.
+    return {obj.name: obj.get(PLACEABLE_PROP) or "object"
+            for obj in context.scene.objects
+            if obj.type == "MESH" or obj.get(PLACEABLE_PROP)}
+
+
+def _collect_multi_switches(context, objs, level_name):
     """Return (switches, problems) for the scene's MultiSwitch objects.
 
     A marker rather than a volume, so its position comes from `matrix_world`.
@@ -2042,15 +2304,9 @@ def _collect_multi_switches(context, objs):
                              PLACEABLE_PROP)
     from .rif.chunks.switch import (MultiSwitch, SwitchTarget, MODE_WAIT,
                                     TIMED_MODES)
-    from .rif.chunks.trigger import virtual_object_id
+    from .rif.chunks.trigger import target_id
 
-    addressable = set()
-    for obj in context.scene.objects:
-        if obj.get(PLACEABLE_PROP) in (KIND_DEATH_VOLUME,
-                                       KIND_MISSION_OBJECTIVE,
-                                       KIND_AREA_SWITCH, KIND_MULTI_SWITCH,
-                                       KIND_SELF_DESTRUCT, KIND_MESSAGE):
-            addressable.add(obj.name)
+    addressable = _addressable_objects(context)
 
     switches = []
     problems = []
@@ -2072,12 +2328,12 @@ def _collect_multi_switches(context, objs):
                 continue
             if name not in addressable:
                 problems.append(
-                    f"Multi switch {obj.name!r} sends to {name!r}, which is not "
-                    f"a kill volume, mission objective or switch in this scene. "
-                    f"The engine matches on an id derived from the name, so this "
-                    f"target would never be found")
-            targets.append(SwitchTarget(virtual_object_id(name),
-                                        int(entry.target_request)))
+                    f"Multi switch {obj.name!r} sends to {name!r}, and no mesh "
+                    f"of this scene has that name. The engine matches on an id "
+                    f"derived from the name, so this target would never be found")
+            targets.append(SwitchTarget(
+                target_id(level_name, name, addressable.get(name)),
+                int(entry.target_request)))
 
         mode = int(settings.switch_mode)
         switches.append(MultiSwitch(
@@ -2093,7 +2349,7 @@ def _collect_multi_switches(context, objs):
     return switches, problems
 
 
-def _collect_area_switches(context, objs):
+def _collect_area_switches(context, objs, level_name):
     """Return (switches, problems) for the scene's AreaSwitch objects.
 
     A switch names its targets, and the name becomes an object id here. Whether
@@ -2107,16 +2363,9 @@ def _collect_area_switches(context, objs):
                              PLACEABLE_PROP)
     from .rif.chunks.switch import (AreaSwitch, SwitchTarget, REQUEST_OFF,
                                     MODE_WAIT, TIMED_MODES)
-    from .rif.chunks.trigger import virtual_object_id
+    from .rif.chunks.trigger import target_id
 
-    # Everything a switch may aim at, by the name the artist sees.
-    addressable = {}
-    for obj in context.scene.objects:
-        kind = obj.get(PLACEABLE_PROP)
-        if kind in (KIND_DEATH_VOLUME, KIND_MISSION_OBJECTIVE,
-                    KIND_AREA_SWITCH, KIND_MULTI_SWITCH, KIND_SELF_DESTRUCT,
-                    KIND_MESSAGE):
-            addressable[obj.name] = kind
+    addressable = _addressable_objects(context)
 
     switches = []
     problems = []
@@ -2151,12 +2400,12 @@ def _collect_area_switches(context, objs):
                 continue
             if name not in addressable:
                 problems.append(
-                    f"Area switch {obj.name!r} sends to {name!r}, which is not "
-                    f"a kill volume, mission objective or switch in this scene. "
-                    f"The engine matches on an id derived from the name, so this "
-                    f"target would never be found")
-            targets.append(SwitchTarget(virtual_object_id(name),
-                                        int(entry.target_request)))
+                    f"Area switch {obj.name!r} sends to {name!r}, and no mesh "
+                    f"of this scene has that name. The engine matches on an id "
+                    f"derived from the name, so this target would never be found")
+            targets.append(SwitchTarget(
+                target_id(level_name, name, addressable.get(name)),
+                int(entry.target_request)))
 
         mode = int(settings.switch_mode)
         switches.append(AreaSwitch(
@@ -2366,6 +2615,440 @@ def _has_generators():
         if obj.get(PLACEABLE_PROP) == KIND_NPC:
             return True
     return False
+
+
+def _ai_cluster_problems(context, objs):
+    """Return what is wrong with the scene's AI clusters, worst first.
+
+    The master is stored by name, so a rename or a deletion leaves a name that matches
+    nothing. The loader drops such a slave without a word (`wpchunk.cpp:540-570`), which
+    means the level loads and behaves as if no cluster had been asked for -- so this is
+    the only place the author finds out.
+    """
+    from .placeables import PLACEABLE_PROP, is_ai_cluster_module
+
+    exported = {obj.name: obj for obj in objs}
+    in_scene = {obj.name: obj for obj in context.scene.objects}
+    problems = []
+
+    for obj in objs:
+        wanted = (getattr(obj, "rif_ai_master", "") or "").strip()
+        if not wanted:
+            continue
+        if wanted == obj.name:
+            problems.append(
+                f"{obj.name!r} names itself as its cluster head, which the "
+                f"loader refuses")
+            continue
+
+        master = in_scene.get(wanted)
+        if master is None:
+            problems.append(
+                f"{obj.name!r} names {wanted!r} as its cluster head, and no "
+                f"object of this scene has that name. The link is dropped without a "
+                f"word and the module stays its own AI node")
+            continue
+        if wanted not in exported:
+            problems.append(
+                f"{obj.name!r} names {wanted!r} as its cluster head, but that "
+                f"object is not exported as a module")
+            continue
+        if not is_ai_cluster_module(master):
+            why = ("a placeable" if master.get(PLACEABLE_PROP) is not None
+                   else "a child of a door or of a fragmenting object"
+                   if getattr(master, "parent", None) is not None
+                   else "not a module")
+            problems.append(
+                f"{obj.name!r} names {wanted!r} as its cluster head, but that "
+                f"object cannot be a module: it is {why}")
+            continue
+        head_of_master = (getattr(master, "rif_ai_master", "") or "").strip()
+        if head_of_master:
+            problems.append(
+                f"{obj.name!r} names {wanted!r} as its cluster head, but "
+                f"{wanted!r} is itself a slave of {head_of_master!r}. A cluster head "
+                f"cannot be a member, and the engine would drop the link")
+
+    return problems
+
+
+def _fragment_sound_problems(context, objs):
+    """Return what is wrong with the sounds of breaking objects, worst first.
+
+    A `FRGSOUND` naming a file the level's Sound Directory cannot resolve plays nothing at
+    all: `Bh_debri.c:683` tests `sound_loaded` before playing, and the generic explosion
+    only covers a *missing* chunk. So a typo is silent, which is exactly what a validator
+    is for.
+    """
+    from . import sounds
+
+    problems = []
+    root = sounds.game_root(context)
+    directory = sounds.directory_of(context)
+    available = set(sounds.sound_names(root, directory)) if root else set()
+
+    for obj in objs:
+        # A model imported from shape_rifs carries its own wav name, which wins
+        # over the list, so both are checked: whichever the exporter would write.
+        name = ((getattr(obj, "rif_fragment_sound_wav", "") or "").strip()
+                or (getattr(obj, "rif_fragment_sound", "") or "").strip())
+        if not name or name == sounds.NONE_CHOICE:
+            continue
+        if not root:
+            continue
+        if name not in available:
+            problems.append(
+                f"{obj.name!r} breaks with the sound {name!r}, which is not in the "
+                f"level's Sound Directory. The engine only falls back to its own "
+                f"explosion when no sound is set, so this one plays nothing")
+
+    return problems
+
+
+def _fan_problems(context, objs):
+    """Return what is wrong with the fans a level places.
+
+    A fan runs on its track: `add_fan` takes the whole wind from the first
+    section and asserts when there is none (`Objsetup.cpp:1159`), so a fan
+    without a track is a level that will not load rather than a fan that does
+    nothing.
+    """
+    problems = []
+    for obj in objs:
+        if not getattr(obj, "rif_module_fan", False):
+            continue
+        if not getattr(obj, "rif_track_enabled", False):
+            problems.append(
+                f"{obj.name!r} is a Fan without a track. The engine asserts on "
+                f"that and the level will not load, so turn on Has a track")
+    return problems
+
+
+def _track_sound_problems(context, objs):
+    """Return track sounds the game will silently drop.
+
+    `setup_track_sound` asks `GetSoundForMainRif` for every TRAKSOUN and keeps
+    nothing when the name is not in the level's directory (`Objsetup.cpp:191-193`),
+    so a wrong name is not an error the engine reports -- the track is simply
+    silent.
+    """
+    from . import sounds
+
+    root = sounds.game_root(context)
+    if not root:
+        return []
+    available = set(sounds.sound_names(root, sounds.directory_of(context)))
+    if not available:
+        return []
+    problems = []
+    slots = (("rif_track_sound_start", "Start Sound"),
+             ("rif_track_sound_loop", "Loop Sound"),
+             ("rif_track_sound_end", "End Sound"))
+    for obj in objs:
+        if not getattr(obj, "rif_track_enabled", False):
+            continue
+        for prop, label in slots:
+            name = getattr(obj, prop, "") or ""
+            if not name or name == sounds.NONE_CHOICE:
+                continue
+            if name not in available:
+                problems.append(
+                    f"{obj.name!r}: {label} {name!r} is not in the level's "
+                    f"sound directory. The game will not play it")
+    return problems
+
+
+def _track_destruct_problems(context, objs):
+    """Return what is wrong with the objects that move and break.
+
+    A moving object that also breaks is `TrackDestruct`, and that strategy holds
+    a track, an integrity and a destruction target -- nothing else. Explosions
+    live in the SimpleStrategy flags, so a moving object cannot carry one, and a
+    fan or a lift owns a different strategy that has no integrity at all.
+    """
+    problems = []
+    for obj in objs:
+        if not getattr(obj, "rif_destructible", False):
+            continue
+        if getattr(obj, "rif_module_fan", False):
+            problems.append(
+                f"{obj.name!r} is a Fan and Destructible. The Fan strategy has "
+                f"no integrity, so it will not break -- turn Destructible off")
+            continue
+        if not getattr(obj, "rif_track_enabled", False):
+            continue
+        if int(getattr(obj, "rif_trigger_explosion", "0")):
+            problems.append(
+                f"{obj.name!r} moves and explodes. A moving object uses the "
+                f"TrackDestruct strategy, which has no explosion field, so the "
+                f"explosion will not happen")
+    return problems
+
+
+def _alt_location_problems(context, objs):
+    """Return what is wrong with the alternate location markers.
+
+    A marker is a child of the object it belongs to, so the parenting *is* its
+    ownership: a marker with no parent, or one parented to something the engine
+    does not read, is a place the game will never use. The list needs two
+    entries to do anything (`Objsetup.cpp:358`), and its order is written by the
+    exporter, so there is no index to check here.
+    """
+    from .placeables import (KIND_ALT_LOCATION, KIND_MODULE_DOOR,
+                             KIND_MODULE_ROOM, PLACEABLE_PROP,
+                             alt_location_markers, alt_locations_supported)
+
+    problems = []
+    owners = {}
+    for obj in context.scene.objects:
+        if obj.get(PLACEABLE_PROP) != KIND_ALT_LOCATION:
+            continue
+        parent = obj.parent
+        if parent is None:
+            problems.append(
+                f"{obj.name!r} is an Alternate Location with no parent. "
+                f"Parent it to the object it belongs to")
+            continue
+        owners.setdefault(parent.name, parent)
+        if parent.get(PLACEABLE_PROP) in (KIND_MODULE_ROOM, KIND_MODULE_DOOR):
+            problems.append(
+                f"{obj.name!r} is a child of {parent.name!r}, which is a module. "
+                f"Alternate locations belong to placed objects and generators")
+        elif not alt_locations_supported(parent):
+            problems.append(
+                f"{obj.name!r} is a child of {parent.name!r}, which ignores "
+                f"alternate locations: a fan, a lift, a lever or anything with "
+                f"a track cannot use them")
+    for name, owner in sorted(owners.items()):
+        markers = alt_location_markers(owner)
+        if len(markers) == 1 and alt_locations_supported(owner):
+            problems.append(
+                f"{name!r} has one alternate location. The game needs two or "
+                f"more, so {markers[0].name!r} will do nothing")
+        elif len(markers) > 1:
+            problems.extend(_duplicate_location_problems(name, markers))
+    return problems
+
+
+def _duplicate_location_problems(name, markers):
+    """Return a warning per pair of markers of one object in the same place.
+
+    The engine picks an entry by index, so two entries at one spot make two
+    outcomes of the roll land in the same place -- the list looks longer than it
+    behaves. Retail has 11 such pairs across 399 chunks, so this is a warning
+    rather than an error: the level still loads and still places the object.
+    """
+    problems = []
+    places = [(marker.name, marker.matrix_world.translation) for marker in markers]
+    reported = set()
+    for index, (first_name, first) in enumerate(places):
+        for second_name, second in places[index + 1:]:
+            if (first - second).length > 0.01:
+                continue
+            if first_name in reported or second_name in reported:
+                continue
+            reported.update((first_name, second_name))
+            problems.append(
+                f"{name!r} has two alternate locations in the same place: "
+                f"{first_name!r} and {second_name!r}. The game can pick that "
+                f"spot twice, so move one of them")
+    return problems
+
+
+def _virtual_switch_problems(context, objs=None):
+    """Return problems for virtual switches that cannot do what their panel says.
+
+    `On at Rest` is the field the loader turns into the switch's starting state for a Multi
+    or Area Switch (`Objsetup.cpp:1573`), and bit `0x1` in its flags is ignored -- unlike the
+    lever, where that bit is what `Starts On` writes (`:1478`). A volume-triggered switch
+    that starts on can never react, because a volume only sends `I_request_on`
+    (`bh_binsw.c:327`) and a switch already on ignores it (`:547-548`).
+    """
+    from .placeables import (KIND_AREA_SWITCH, KIND_MULTI_SWITCH,
+                             KIND_SELF_DESTRUCT, PLACEABLE_PROP)
+
+    problems = []
+    # Every object in the file by default, not the caller's meshes: a virtual switch is an
+    # empty, so a mesh-only walk would never see one.
+    for obj in (bpy.data.objects if objs is None else objs):
+        kind = obj.get(PLACEABLE_PROP)
+        if kind not in (KIND_AREA_SWITCH, KIND_MULTI_SWITCH):
+            continue
+        settings = obj.rif_placeable
+
+        if getattr(obj, "rif_placed_switch", False):
+            # Two strategies for one object: the lever wins in the object loop and the
+            # virtual switch is written again as a VIOBJECT of its own.
+            problems.append(
+                f"{obj.name!r} is both a lever and an "
+                f"{'Area' if kind == KIND_AREA_SWITCH else 'Multi'} Switch, so it is "
+                f"exported twice. Clear Lever or change the placeable type")
+            continue
+
+        if settings.switch_rest_on and settings.switch_mode == "1":
+            problems.append(
+                f"{obj.name!r} is an "
+                f"{'Area' if kind == KIND_AREA_SWITCH else 'Multi'} Switch that starts "
+                f"on while in Wait mode. A switch that is already on ignores the first "
+                f"request, so nothing will ever trigger it -- set On at Rest off, or "
+                f"use Toggle")
+    return problems
+
+
+def _integrity_problems(context, objs):
+    """Return a warning for a destructible object whose integrity cannot break it.
+
+    The engine reads anything above 20 as indestructible (`PVISIBLE.C:1144`), so the
+    exporter clamps it. Saying so is better than silently giving the object fewer hit
+    points than the number in its own panel.
+    """
+    from .rif.chunks.strategy import MAX_BREAKABLE_INTEGRITY
+
+    problems = []
+    for obj in objs:
+        if not getattr(obj, "rif_destructible", False):
+            continue
+        hits = int(getattr(obj, "rif_integrity", 1))
+        if hits > MAX_BREAKABLE_INTEGRITY:
+            problems.append(
+                f"{obj.name!r} asks for {hits} hits, but the engine treats anything "
+                f"above {MAX_BREAKABLE_INTEGRITY} as indestructible. It is exported "
+                f"with {MAX_BREAKABLE_INTEGRITY} so it still breaks")
+    return problems
+
+
+def _texture_anim_problems(context, objs):
+    """Return what is wrong with the materials' UV animations, worst first.
+
+    Every failure here is silent in the game. `SetupAnimOnTriangle` returns without a word
+    when the polygon has no UVs (`chnkload.cpp:1823`), a material with no texture has
+    nothing to sample, and a frame outside the texture reads whatever the sampler clamps
+    to. Nothing else in the pipeline would tell the author.
+    """
+    from .rif.builder import rim_name_for_material
+
+    problems = []
+    animated = set()
+
+    for material in bpy.data.materials:
+        frames = getattr(material, "rif_anim_frames", None)
+        if not frames:
+            continue
+        animated.add(material.name)
+
+        if not rim_name_for_material(material):
+            problems.append(
+                f"material {material.name!r} animates but has no texture, so there is "
+                f"nothing to sample")
+
+        if len(frames) > 255:
+            problems.append(
+                f"material {material.name!r} has {len(frames)} frames; retail never "
+                f"uses more than 6 and the runtime's frame counter may not hold them")
+
+        for index, frame in enumerate(frames):
+            values = list(frame.uv)
+            if len(values) != 6:
+                problems.append(
+                    f"frame {index} of {material.name!r} does not hold three UV "
+                    f"corners")
+                continue
+            outside = [value for value in values if value < 0.0 or value > 1.0]
+            if outside:
+                problems.append(
+                    f"frame {index} of {material.name!r} samples outside its "
+                    f"texture ({outside[0]:.2f})")
+
+    for obj in objs:
+        mesh = getattr(obj, "data", None)
+        if mesh is None or not getattr(mesh, "materials", None):
+            continue
+        if getattr(mesh, "uv_layers", None) and mesh.uv_layers.active:
+            continue
+        for material in mesh.materials:
+            if material is not None and material.name in animated:
+                problems.append(
+                    f"{obj.name!r} uses animated material {material.name!r} but has no "
+                    f"UV layer, so the loader skips the animation")
+                break
+
+    return problems
+
+
+def _visibility_link_problems(context, objs, hierarchy):
+    """Return what is wrong with the Links lists, worst first.
+
+    `VMDARRAY` is the visibility script the engine runs for a module, and the exporter
+    builds it from these names. A name that no longer matches a module is dropped
+    silently (`_visibility_links`), so a stale entry costs the author a room that never
+    draws from its neighbour, with nothing in the level to point at the cause.
+    """
+    from .placeables import PLACEABLE_PROP
+    from .rif.ai_clusters import master_map, node_of
+
+    exported = {obj.name for obj in objs}
+    in_scene = {obj.name: obj for obj in context.scene.objects}
+    master_of = master_map(objs)
+    # `_build_hierarchy` returns None when nothing is parented, so the Outliner test
+    # below has to treat that as "no neighbours" rather than as an error.
+    hierarchy = hierarchy or {}
+    problems = []
+
+    # Links are made symmetric by `_visibility_links`, so a module named by someone
+    # else already has visibility even with an empty list of its own. Checking only the
+    # outgoing list would warn about every module on the far side of a one-way entry.
+    named_by_someone = set()
+    for obj in objs:
+        for link in getattr(obj, "rif_module_links", ()):
+            name = (link.target_name or "").strip()
+            if name:
+                named_by_someone.add(name)
+
+    for obj in objs:
+        seen = set()
+        for link in getattr(obj, "rif_module_links", ()):
+            name = (link.target_name or "").strip()
+            if not name:
+                continue
+            if name in seen:
+                problems.append(
+                    f"{obj.name!r} lists {name!r} twice. The file would carry a "
+                    f"duplicate entry, which retail also does, so this is tidying "
+                    f"rather than a fault")
+                continue
+            seen.add(name)
+
+            other = in_scene.get(name)
+            if other is None:
+                problems.append(
+                    f"{obj.name!r} links to {name!r}, which is not in the scene. "
+                    f"The link is dropped without a word and the module loses that "
+                    f"part of its visibility")
+            elif name not in exported:
+                problems.append(
+                    f"{obj.name!r} links to {name!r}, which is not exported as a "
+                    f"module"
+                    + (" (it is a placeable)" if other.get(PLACEABLE_PROP) else "")
+                    + ". The engine would never see the link")
+            elif ((getattr(other, "rif_ai_master", "") or "").strip()
+                  and node_of(master_of, objs.index(other))
+                  != node_of(master_of, objs.index(obj))):
+                problems.append(
+                    f"{obj.name!r} links to {name!r}, which belongs to another AI "
+                    f"cluster. Visibility is per module, so the link works, but the "
+                    f"AI already treats that cluster as one room")
+
+        # No list entry and no Outliner neighbour: the module sees only itself. Legal,
+        # and a module that is genuinely alone should stay that way -- but it is also
+        # what an unfinished level looks like.
+        if (not seen and obj.name not in named_by_someone
+                and obj.name not in hierarchy
+                and not any(parent == obj.name for parent in hierarchy.values())):
+            problems.append(
+                f"{obj.name!r} has no visibility links and no Outliner neighbours, "
+                f"so it is drawn only while the player stands inside it")
+
+    return problems
 
 
 def _module_layout_problems(objs, hierarchy, visibility=None):
@@ -2768,9 +3451,9 @@ class RIF_OT_link_modules(bpy.types.Operator):
         """Return the modules worth scanning, leaving out door leaves."""
         targets = []
         for obj in scene.objects:
-            if getattr(obj, "rif_object_type", None) != "MODULE":
+            if not _is_module(obj):
                 continue
-            if obj.type != "MESH" or not obj.data.polygons:
+            if not obj.data.polygons:
                 continue
             parent = obj.parent
             if parent is not None and getattr(parent, "rif_module_door", False):
@@ -2878,8 +3561,23 @@ class RIF_OT_validate_level(bpy.types.Operator):
         visibility = _visibility_links(objs, "LIST")
         problems.extend(_module_layout_problems(objs, hierarchy,
                                               visibility))
+        problems.extend(_virtual_switch_problems(context))
+        problems.extend(_integrity_problems(context, objs))
+        problems.extend(_fragment_sound_problems(context, objs))
+        problems.extend(_fan_problems(context, objs))
+        problems.extend(_track_destruct_problems(context, objs))
+        problems.extend(_track_sound_problems(context, objs))
+        problems.extend(_alt_location_problems(context, objs))
+        problems.extend(_texture_anim_problems(context, objs))
+        problems.extend(_ai_cluster_problems(context, objs))
+        problems.extend(_visibility_link_problems(context, objs,
+                                                  hierarchy))
         problems.extend(_sound_layout_problems(context))
         problems.extend(_waypoint_layout_problems(context))
+        problems.extend(_fmv_screen_problems(objs))
+        problems.extend(_fmv_case_problems(context))
+        problems.extend(_film_number_problems(context))
+        problems.extend(_message_trigger_problems(context))
         problems.extend(_path_layout_problems(context, objs))
 
         # ---- player start
@@ -3357,20 +4055,22 @@ class RIF_PT_light(bpy.types.Panel):
         layout.separator()
     
 
-class RIF_OT_launch_game(bpy.types.Operator):
-    """Start Aliens versus Predator from the configured game folder."""
+class RIF_OT_show_directory(bpy.types.Operator):
+    """Open the configured game folder in the system file browser."""
 
-    bl_idname = "object.rif_launch_game"
-    bl_label = "Launch Game"
+    bl_idname = "object.rif_show_directory"
+    bl_label = "Show Directory"
     bl_description = (
-        "Start the game so the exported level can be tested. Uses the "
-        "game directory set in preferences and prefers the bin_Crossplay "
-        "build, which is the one the game ships and runs")
+        "Open the game directory from the preferences in the system file "
+        "browser, so the exported level and its textures can be inspected "
+        "there")
     bl_options = {"REGISTER"}
 
     def execute(self, context):
-        """Find the executable and launch it detached."""
+        """Open the folder, or explain which setting is missing."""
+        import os
         import subprocess
+        import sys
 
         from . import sounds
 
@@ -3380,26 +4080,27 @@ class RIF_OT_launch_game(bpy.types.Operator):
                         "Set the game directory in preferences first")
             return {"CANCELLED"}
 
-        found = sorted(pathlib.Path(root).rglob("AvP_Classic.exe"))
-        if not found:
-            self.report({"ERROR"},
-                        f"No AvP_Classic.exe under {root}")
+        folder = pathlib.Path(root)
+        if not folder.is_dir():
+            self.report({"ERROR"}, f"{folder} is not a folder")
             return {"CANCELLED"}
-        # Prefer the Crossplay build. It is the one the game ships and runs
-        # today; the plain bin build beside it is the older executable.
-        found.sort(key=lambda path: ("Crossplay" not in str(path), str(path)))
 
-        executable = found[0]
         try:
-            # Detached: the editor must not wait for the game, and the game
-            # must outlive the operator.
-            subprocess.Popen([str(executable)], cwd=str(executable.parent))
+            if sys.platform == "win32":
+                # `startfile` is the shell's own "open", and unlike spawning
+                # explorer.exe it selects the folder instead of leaving a
+                # stray file window behind.
+                os.startfile(str(folder))
+            elif sys.platform == "darwin":
+                subprocess.Popen(["open", str(folder)])
+            else:
+                subprocess.Popen(["xdg-open", str(folder)])
         except OSError as error:
-            self.report({"ERROR"}, f"Could not start {executable.name}: {error}")
+            self.report({"ERROR"}, f"Could not open {folder}: {error}")
             return {"CANCELLED"}
 
-        self.report({"INFO"}, f"Launched {executable}")
-        print(f"[RIF] launched {executable}")
+        self.report({"INFO"}, f"Opened {folder}")
+        print(f"[RIF] opened {folder}")
         return {"FINISHED"}
 
 
@@ -3417,25 +4118,28 @@ class RIF_MT_add_avp(bpy.types.Menu):
         the single-player-only ones because a skirmish map can never spawn the
         latter. See `placeables.py`.
 
-        Placing is all this menu does. Validation and launching sit below a rule
-        at the end, because they are what happens once the placing is finished.
+        Placing is all this menu does. Validation and the folder shortcut sit
+        below a rule at the end, because they are what happens once the placing
+        is finished.
         """
         from . import placeables
 
         placeables.menu_draw(self, context)
-        # Checking and running are the two things done after placing objects, so
-        # they sit below a rule that separates them from the placing itself.
+        # Checking and inspecting the files are the two things done after placing
+        # objects, so they sit below a rule that separates them from the placing.
         # Validate comes first: it is the step that catches a level which would
-        # not load, and launching is pointless before it passes.
+        # not load, and looking at the folder is pointless before it passes.
         self.layout.separator()
         self.layout.operator(RIF_OT_link_modules.bl_idname, icon="LINKED")
         self.layout.separator()
         self.layout.operator(RIF_OT_validate_level.bl_idname,
                              icon="CHECKMARK")
-        # Launching is a different act from checking: one reads the scene, the
-        # other hands it to the game. The rule keeps them from reading as a pair.
+        # Opening the folder is a different act from checking: one reads the
+        # scene, the other shows where its files belong. The rule keeps them
+        # from reading as a pair.
         self.layout.separator()
-        self.layout.operator(RIF_OT_launch_game.bl_idname, icon="PLAY")
+        self.layout.operator(RIF_OT_show_directory.bl_idname,
+                             icon="FILE_FOLDER")
 
 
 def _menu_func_add(self, context):
@@ -3460,7 +4164,7 @@ _CLASSES = (
     RIF_OT_build_texture_gallery,
     RIF_OT_clear_texture_library,
     RIF_OT_audition_sound,
-    RIF_OT_launch_game,
+    RIF_OT_show_directory,
     RIF_OT_link_modules,
     RIF_OT_validate_level,
     RIF_MT_add_avp,

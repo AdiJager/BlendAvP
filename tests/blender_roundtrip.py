@@ -98,17 +98,14 @@ except ImportError:
     Quaternion = None
     HAS_BPY = False
 
-# Directory name of the add-on, used to import it as a package. Kept as a
-# literal so this file works whether or not it is executed as part of it.
-PACKAGE_NAME = "avp_rif_exporter"
-
-# This file lives at <parent>/<PACKAGE_NAME>/tests/blender_roundtrip.py, so the
-# parent is the directory that must be on `sys.path` for `PACKAGE_NAME` to be
-# importable as a package. Derived from this file rather than hard-coded, so the
-# suite also works when run from a copy inside Blender's addons folder.
+# Directory name of the add-on, used to import it as a package. Derived from the
+# file's own path rather than hard-coded: the folder has been renamed once
+# already (`avp_rif_exporter` became `BlendAvP`), and a literal here silently
+# turned every operator-based test into a skip.
 _TESTS_FILE = os.path.abspath(__file__)
 _PACKAGE_DIR = os.path.dirname(os.path.dirname(_TESTS_FILE))
 _PARENT_DIR = os.path.dirname(_PACKAGE_DIR)
+PACKAGE_NAME = os.path.basename(_PACKAGE_DIR)
 
 
 class SkipTest(Exception):
@@ -2461,6 +2458,1105 @@ def _adjmdlep_entries(data):
     return result
 
 
+@test
+def test_visibility_link_to_a_missing_module_is_reported():
+    """A Links entry naming a module that is gone is an error, not a silent drop.
+
+    `_visibility_links` keeps only names that still match an exported module
+    (`operators.py:2838`), so a renamed or deleted module costs the author a room that
+    never draws from its neighbour. The validator has to be the thing that says so.
+    """
+    first, second = _cubes_at([(0.0, 0.0, 0.0), (1.0, 0.0, 0.0)])
+    second.rif_ai_master = ""   # no cluster: this test is about visibility
+    _ensure_link_properties()
+    operators = load_operators()
+    link = first.rif_module_links.add()
+    link.target_name = second.name
+    link = first.rif_module_links.add()
+    link.target_name = "Room_That_Was_Deleted"
+
+    objs = operators._gather_meshes(bpy.context, False)
+    hierarchy = operators._build_hierarchy(objs, "OUTLINER")
+    problems = operators._visibility_link_problems(bpy.context, objs, hierarchy)
+    assert any("Room_That_Was_Deleted" in problem for problem in problems), problems
+    # The link that does resolve must not be reported, and neither must the module on
+    # the far side of it: `_visibility_links` makes the pair symmetric.
+    assert not any(second.name in problem for problem in problems), problems
+    print(f"    zgloszono {len(problems)} problem(ow), m.in. martwy link")
+
+
+def _title_case(phrase):
+    """Return the Title Case form of a phrase, by the panel's text contract."""
+    small = {"a", "an", "and", "as", "at", "but", "by", "for", "from", "in",
+             "into", "nor", "of", "on", "onto", "or", "per", "the", "to", "up",
+             "via", "with"}
+    acronyms = {"AI", "AvP", "FMV", "NPC", "RIM", "UV", "SMK", "RIF", "HUD", "ID"}
+    words = phrase.split()
+    last = len(words) - 1
+    result = []
+    for index, word in enumerate(words):
+        bare = word.strip("()[]")
+        if bare.upper() in acronyms:
+            result.append(word.replace(bare, bare.upper()))
+        elif 0 < index < last and word.lower() in small:
+            result.append(word.lower())
+        elif word[:1].isupper() or not word[:1].isalpha():
+            result.append(word)
+        else:
+            result.append(word[:1].upper() + word[1:])
+    return " ".join(result)
+
+
+@test
+def test_panel_titles_follow_the_text_contract():
+    """Titles are Title Case, plain, and carry an icon.
+
+    A label that opens a box is a title; everything else is a status or help line and is
+    free to be a sentence. Checked on the source rather than through `draw()`, because
+    the panel needs a real context and the contract is about the text itself.
+    """
+    import pathlib
+    import re
+
+    module = load_package_module("placeables")
+    source = pathlib.Path(module.__file__).read_text(encoding="utf-8")
+    lines = source.splitlines()
+    box = re.compile(r"^\s*(\w+)\s*=\s*(\w+)\.box\(\)")
+    label = re.compile(r'^\s*(\w+)\.label\(\s*text="([^"]+)"(.*)$')
+    dynamic = re.compile(r'^\s*\w+\.label\(\s*text=f"')
+
+    boxes = []
+    titles = []
+    for number, line in enumerate(lines, 1):
+        match = box.match(line)
+        if match:
+            boxes.append(number)
+            continue
+        if dynamic.match(line) and boxes and boxes[-1] == number - 1:
+            titles.append((number, "<f-string>", line))
+            continue
+        match = label.match(line)
+        if match and boxes and boxes[-1] == number - 1:
+            titles.append((number, match.group(2), match.group(3)))
+
+    assert titles, "no box titles found: the pattern is out of date"
+    problems = []
+    for number, phrase, rest in titles:
+        if _title_case(phrase) != phrase:
+            problems.append(f"{number}: {phrase!r} is not Title Case "
+                            f"({_title_case(phrase)!r})")
+        if phrase == "<f-string>":
+            problems.append(f"{number}: a title must be a constant, not an f-string")
+            continue
+        if any(character.isdigit() or character in "?:"
+               for character in phrase) or phrase.endswith("."):
+            problems.append(f"{number}: {phrase!r} carries a number or punctuation")
+        # A label may put its icon on the next line, so the call is read as a whole.
+        call = rest + (lines[number] if number < len(lines) else "")
+        if "icon=" not in call:
+            problems.append(f"{number}: {phrase!r} has no icon")
+    assert not problems, "\n    ".join(problems)
+    print(f"    {len(titles)} tytulow spelnia kontrakt")
+
+
+@test
+def test_fragment_pieces_still_build_after_the_animated_split():
+    """A fragmenting object exports its pieces, and its geometry is not split.
+
+    The fragment path reads the geometry through the same helper as the animated shapes,
+    so the extra return value broke it once already. Its pieces must also keep their own
+    polygon list: the engine cuts them up itself, and an animated material on a piece has
+    nowhere to play.
+    """
+    _ensure_module_stub_properties()
+    parent, piece = _cubes_at([(0.0, 0.0, 0.0), (1.0, 0.0, 0.0)])
+    parent.rif_fragments = True
+    piece.parent = parent
+
+    builder = load_package_module("rif.builder")
+    chunk = builder._fragments_for(parent)
+    assert chunk is not None, "a fragmenting object produced no SHPFRAGS"
+    print("    SHPFRAGS zbudowane")
+
+
+@test
+def test_switch_target_uses_the_object_id():
+    """A target carries MD5(level + name), not the virtual-object id.
+
+    `Object_Chunk::CalculateID` (`OBCHUNK.CPP:394-425`) glues the level's RIFFNAME to the
+    object's name and zeroes the eighth byte. Getting this wrong makes every switch point at
+    an id no object has, so the request is delivered to nobody.
+    """
+    import hashlib
+
+    trigger = load_package_module("rif.chunks.trigger")
+    expected = bytearray(hashlib.md5(b"BugoutLamp").digest()[:8])
+    expected[7] = 0
+    actual = trigger.object_id("Bugout", "Lamp")
+    assert actual == bytes(expected), actual.hex()
+    assert actual != trigger.virtual_object_id("Lamp"), \
+        "the target still uses the virtual-object id"
+    print(f"    id = {actual.hex()}")
+
+
+@test
+def test_area_switch_can_target_a_lamp():
+    """A lamp is addressable and the switch stores the lamp's own id.
+
+    Retail switches drive lamps 872 times, so a lamp must be in the addressable set; an
+    exporter that only offered kill volumes and other switches could not express the
+    commonest trigger in the game.
+    """
+    placeables = load_package_module("placeables")
+    group = placeables.RIF_PlaceableSettings
+    bpy.utils.register_class(placeables.RIF_SwitchTarget)
+    bpy.utils.register_class(group)
+    bpy.types.Object.rif_placeable = bpy.props.PointerProperty(type=group)
+    try:
+        switch, lamp = _cubes_at([(0.0, 0.0, 0.0), (2.0, 0.0, 0.0)])
+        switch.name = "AreaSwitch"
+        lamp.name = "Lamp"
+        switch[placeables.PLACEABLE_PROP] = placeables.KIND_AREA_SWITCH
+        switch.rif_placeable.kind = placeables.KIND_AREA_SWITCH
+        entry = switch.rif_placeable.switch_targets.add()
+        entry.target_name = "Lamp"
+        entry.target_request = "1"
+
+        operators = load_operators()
+        objs = operators._gather_meshes(bpy.context, False)
+        switches, problems = operators._collect_area_switches(bpy.context, objs,
+                                                             "Bugout")
+        assert not problems, problems
+        assert switches, "the area switch was not collected"
+        trigger = load_package_module("rif.chunks.trigger")
+        stored = switches[0].targets[0].target_id
+        assert stored == trigger.object_id("Bugout", "Lamp"), stored.hex()
+        print(f"    cel = {stored.hex()}")
+    finally:
+        del bpy.types.Object.rif_placeable
+
+
+@test
+def test_a_level_with_no_sound_choice_keeps_the_engine_explosion():
+    """With "none" chosen, the exported level carries no FRGSOUND at all.
+
+    That is the fallback: `Bh_debri.c:676-679` plays `SID_EXPLOSION` when the shape has no
+    fragment sound, and plays nothing when a chunk names a file it cannot load.
+    """
+    _ensure_trigger_properties()
+    _ensure_module_stub_properties()
+    sounds = load_package_module("sounds")
+    parent, piece = _cubes_at([(0.0, 0.0, 0.0), (1.0, 0.0, 0.0)])
+    parent.rif_fragments = True
+    piece.parent = parent
+    if hasattr(parent, "rif_fragment_sound"):
+        parent.rif_fragment_sound = sounds.NONE_CHOICE
+
+    data = build_rif_level([parent], "lvl")
+    assert b"SHPFRAGS" in data, "the pieces were not written at all"
+    assert b"FRGSOUND" not in data, "a sound chunk was written for the none choice"
+    print("    brak FRGSOUND, gra zagra SID_EXPLOSION")
+
+
+@test
+def test_a_plain_module_carries_no_simple_strategy():
+    """A module is architecture: only a door, a track or a video screen gets a strategy.
+
+    Writing a SimpleStrategy on every module shadowed the door's own strategy, so the
+    loader never registered a single door in the level.
+    """
+    builder = load_package_module("rif.builder")
+
+    class _Stub:
+        """A module with nothing switched on."""
+
+        rif_placed_light = False
+        rif_placed_switch = False
+        rif_pickup = False
+        rif_module_plat_lift = False
+        rif_module_fan = False
+        rif_track_enabled = False
+        rif_trigger_on_destroy = False
+        rif_trigger_on_pickup = False
+        rif_destructible = False
+        rif_trigger_explosion = "0"
+        rif_video_screen = False
+        rif_trigger_target = None
+        rif_switch_target = None
+
+    assert builder._placed_object_strategy(_Stub(), placed=False) is None, \
+        "a plain module should carry no strategy"
+
+    class _Screen(_Stub):
+        """A video screen needs its strategy even as a module."""
+
+        rif_video_screen = True
+
+    assert builder._placed_object_strategy(_Screen(), placed=False) is not None, \
+        "a video screen needs its strategy even as a module"
+    print("    modul bez strategii, ekran z strategia")
+
+
+@test
+def test_a_virtual_target_keeps_its_virtual_id():
+    """A message is a VIOBJECT, so a switch aimed at it uses the virtual hash.
+
+    Everything else -- a lamp, a door, a module -- is identified by the level name glued to
+    the object name, which is why one rule for both sent the message trigger nowhere.
+    """
+    trigger = load_package_module("rif.chunks.trigger")
+
+    assert (trigger.target_id("Bugout", "Play_FMV", "MESSAGE")
+            == trigger.virtual_object_id("Play_FMV"))
+    assert (trigger.target_id("Bugout", "Lamp.011", None)
+            == trigger.object_id("Bugout", "Lamp.011"))
+    assert (trigger.target_id("Bugout", "AreaSwitch", "AREA_SWITCH")
+            == trigger.virtual_object_id("AreaSwitch"))
+    print("    wiadomosc i przelacznik po wirtualnym, lampa po obiektowym")
+
+
+@test
+def test_both_switch_collectors_resolve_their_targets():
+    """An area switch and a multi switch each find a lamp, and a message by its own id.
+
+    Retail switches drive lamps 872 times, so a lamp has to be addressable; a message is a
+    VIOBJECT and carries the virtual id. Both collectors share one addressable map, which is
+    what a `set` in one of them used to break.
+    """
+    placeables = load_package_module("placeables")
+    group = placeables.RIF_PlaceableSettings
+    for cls in (placeables.RIF_SwitchTarget, group):
+        if not cls.is_registered:
+            bpy.utils.register_class(cls)
+    bpy.types.Object.rif_placeable = bpy.props.PointerProperty(type=group)
+    try:
+        lamp, area, multi, message = _cubes_at([
+            (0.0, 0.0, 0.0), (2.0, 0.0, 0.0), (4.0, 0.0, 0.0), (6.0, 0.0, 0.0)])
+        lamp.name = "Lamp"
+        area.name = "AreaSwitch"
+        multi.name = "MultiSwitch"
+        message.name = "Play_FMV"
+        for obj, kind, target in ((area, placeables.KIND_AREA_SWITCH, "Lamp"),
+                                  (multi, placeables.KIND_MULTI_SWITCH, "Lamp"),
+                                  (multi, placeables.KIND_MULTI_SWITCH,
+                                   "Play_FMV")):
+            obj[placeables.PLACEABLE_PROP] = kind
+            obj.rif_placeable.kind = kind
+            entry = obj.rif_placeable.switch_targets.add()
+            entry.target_name = target
+            entry.target_request = "1"
+        message[placeables.PLACEABLE_PROP] = placeables.KIND_MESSAGE
+
+        operators = load_operators()
+        trigger = load_package_module("rif.chunks.trigger")
+        objs = operators._gather_meshes(bpy.context, False)
+        area_switches, area_problems = operators._collect_area_switches(
+            bpy.context, objs, "Bugout")
+        multi_switches, multi_problems = operators._collect_multi_switches(
+            bpy.context, objs, "Bugout")
+        assert not area_problems, area_problems
+        assert not multi_problems, multi_problems
+        assert area_switches[0].targets[0].target_id == \
+            trigger.object_id("Bugout", "Lamp")
+        ids = [target.target_id for target in multi_switches[0].targets]
+        assert ids[0] == trigger.object_id("Bugout", "Lamp"), ids[0].hex()
+        assert ids[1] == trigger.virtual_object_id("Play_FMV"), ids[1].hex()
+        print("    przelaczniki: lampa po obiektowym, wiadomosc po wirtualnym")
+    finally:
+        del bpy.types.Object.rif_placeable
+
+
+@test
+def test_destructible_integrity_is_clamped_to_twenty():
+    """Above 20 the engine marks the object indestructible, so 50 hits must not be written.
+
+    `PVISIBLE.C:1144` reads an integrity above 20 as `Indestructable = Yes`, which is the
+    opposite of what the Destructible checkbox asks for; a crate set to 50 hits never broke.
+    """
+    _ensure_trigger_properties()
+    builder = load_package_module("rif.builder")
+
+    obj = _make_cube()
+    obj.rif_destructible = True
+    obj.rif_integrity = 50
+    _strategy_type, _type_id, _mass, integrity = _strategy_fields(
+        builder._trigger_strategy(obj))
+    assert integrity == 20, f"50 hits exported as {integrity}"
+
+    obj.rif_integrity = 3
+    _strategy_type, _type_id, _mass, integrity = _strategy_fields(
+        builder._trigger_strategy(obj))
+    assert integrity == 3, integrity
+
+    obj.rif_integrity = 0
+    _strategy_type, _type_id, _mass, integrity = _strategy_fields(
+        builder._trigger_strategy(obj))
+    assert integrity == 0, f"zero should mean one hit, got {integrity}"
+
+    obj.rif_integrity = 20
+    _strategy_type, _type_id, _mass, integrity = _strategy_fields(
+        builder._trigger_strategy(obj))
+    assert integrity == 20, integrity
+    print("    0 i 20 zapisane bez zmian, 50 -> 20")
+
+
+def _ensure_trigger_properties():
+    """Register the destruction fields the strategy reads, as the addon does."""
+    if not hasattr(bpy.types.Object, "rif_destructible"):
+        bpy.types.Object.rif_destructible = bpy.props.BoolProperty(default=False)
+    if not hasattr(bpy.types.Object, "rif_integrity"):
+        bpy.types.Object.rif_integrity = bpy.props.IntProperty(default=1)
+    if not hasattr(bpy.types.Object, "rif_trigger_explosion"):
+        bpy.types.Object.rif_trigger_explosion = bpy.props.StringProperty(
+            default="0")
+    if not hasattr(bpy.types.Object, "rif_fragment_sound"):
+        bpy.types.Object.rif_fragment_sound = bpy.props.StringProperty(
+            default="")
+    if not hasattr(bpy.types.Object, "rif_object_mass"):
+        bpy.types.Object.rif_object_mass = bpy.props.IntProperty(default=50)
+    if not hasattr(bpy.types.Object, "rif_video_screen"):
+        bpy.types.Object.rif_video_screen = bpy.props.BoolProperty(default=False)
+    if not hasattr(bpy.types.Object, "rif_light_indestructible"):
+        bpy.types.Object.rif_light_indestructible = bpy.props.BoolProperty(
+            default=False)
+
+
+def _strategy_fields(chunk):
+    """Return (strategy_type, type_id, mass, integrity) from an AVPSTRAT chunk."""
+    payload = chunk.payload()
+    integrity = _read_i32(payload, 32) & 0x7FFFFFFF
+    return (_read_i32(payload, 8), _read_i32(payload, 20),
+            _read_i32(payload, 28), integrity)
+
+
+@test
+def test_plain_object_is_static_and_indestructible():
+    """A placed object with no options is written as type 0 with integrity 21.
+
+    Without the chunk the engine takes `add_default_object`, which is furniture with
+    mass 5 and two hit points -- so the object could be shot across the room and broken.
+    """
+    _ensure_trigger_properties()
+    builder = load_package_module("rif.builder")
+    obj = _make_cube()
+    chunk = builder._trigger_strategy(obj)
+    assert chunk is not None, "a plain object still produces no strategy"
+    strategy_type, type_id, mass, integrity = _strategy_fields(chunk)
+    assert strategy_type == 62, strategy_type
+    assert type_id == 0, f"type {type_id} is not IOT_Static"
+    assert mass == 0, f"mass {mass} would let physics move it"
+    assert integrity == 21, f"integrity {integrity} is not above 20 (indestructible)"
+    print(f"    type={type_id} mass={mass} integrity={integrity}")
+
+
+@test
+def test_destructible_object_keeps_its_hit_count():
+    """Destructible keeps the author's integrity and a normal mass."""
+    _ensure_trigger_properties()
+    builder = load_package_module("rif.builder")
+    obj = _make_cube()
+    obj.rif_destructible = True
+    obj.rif_integrity = 3
+    chunk = builder._trigger_strategy(obj)
+    _strategy_type, type_id, mass, integrity = _strategy_fields(chunk)
+    assert type_id == 0, type_id
+    assert mass != 0, "a destructible object should keep a mass"
+    assert integrity == 3, f"integrity {integrity} lost the author's hit count"
+    print(f"    mass={mass} integrity={integrity}")
+
+
+@test
+def test_fragment_sound_chunk_matches_the_engine_layout():
+    """FRGSOUND is five ints then a padded name (`fragchnk.cpp:226-254`).
+
+    `chunk_size` is 32 + ((len + 4) & ~3), so the payload is 20 + that much. Retail's own
+    numbers are the defaults: 5 m of full volume, silence by 40 m, volume 127, pitch 0.
+    """
+    fragments = load_package_module("rif.chunks.fragments")
+    chunk = fragments.FragmentSoundChunk("litebreak.wav")
+    payload = chunk.payload()
+    name_length = (len("litebreak.wav") + 4) & ~3
+    assert len(payload) == 20 + name_length, len(payload)
+    inner, outer, volume, pitch, pad = _read_i32(payload, 0), _read_i32(payload, 4), \
+        _read_i32(payload, 8), _read_i32(payload, 12), _read_i32(payload, 16)
+    assert (inner, outer, volume, pitch, pad) == (5000, 40000, 127, 0, 0), \
+        (inner, outer, volume, pitch, pad)
+    assert payload[20:].split(b"\x00")[0] == b"litebreak.wav", payload[20:]
+    print(f"    FRGSOUND {len(payload)} B")
+
+
+@test
+def test_fragments_carry_a_sound_when_one_is_given():
+    """A SHPFRAGS chunk carries its FRGSOUND after the pieces.
+
+    The field is a list over the game's sound library, so the test reaches the writer
+    directly: what matters is that the chunk lands inside `SHPFRAGS`, which is where
+    `chnkload.cpp:940` looks for it.
+    """
+    fragments = load_package_module("rif.chunks.fragments")
+    sound = fragments.FragmentSoundChunk("chairbreak.wav")
+    chunk = fragments.build_fragments_chunk([], sound=sound)
+    payload = chunk.payload()
+    assert b"FRGSOUND" in payload, "the sound chunk is missing"
+    at = payload.index(b"FRGSOUND") + 12
+    name = payload[at + 20:].split(b"\x00")[0]
+    assert name == b"chairbreak.wav", name
+    print(f"    dzwiek w SHPFRAGS: {name.decode('latin-1')}")
+
+
+@test
+def test_the_empty_sound_choice_writes_nothing():
+    """The list's empty entry means "no sound", not a file called __none__.
+
+    An EnumProperty always holds something, so the writer has to compare against
+    `sounds.NONE_CHOICE`; without that the engine would look for a file by that name,
+    fail to load it, and play nothing at all instead of its own explosion.
+    """
+    _ensure_trigger_properties()
+    _ensure_module_stub_properties()
+    sounds = load_package_module("sounds")
+    parent, piece = _cubes_at([(0.0, 0.0, 0.0), (1.0, 0.0, 0.0)])
+    parent.rif_fragments = True
+    piece.parent = parent
+
+    builder = load_package_module("rif.builder")
+    if hasattr(parent, "rif_fragment_sound"):
+        parent.rif_fragment_sound = sounds.NONE_CHOICE
+    payload = builder._fragments_for(parent).payload()
+    assert b"FRGSOUND" not in payload, "the empty choice still wrote a sound chunk"
+
+
+def _ensure_trigger_properties():
+    """Register the destruction fields the strategy reads, as the addon does."""
+    if not hasattr(bpy.types.Object, "rif_destructible"):
+        bpy.types.Object.rif_destructible = bpy.props.BoolProperty(default=False)
+    if not hasattr(bpy.types.Object, "rif_integrity"):
+        bpy.types.Object.rif_integrity = bpy.props.IntProperty(default=1)
+    if not hasattr(bpy.types.Object, "rif_trigger_explosion"):
+        bpy.types.Object.rif_trigger_explosion = bpy.props.StringProperty(
+            default="0")
+    if not hasattr(bpy.types.Object, "rif_fragment_sound"):
+        bpy.types.Object.rif_fragment_sound = bpy.props.StringProperty(
+            default="")
+
+
+def _strategy_fields(chunk):
+    """Return (strategy_type, type_id, mass, integrity) from an AVPSTRAT chunk."""
+    payload = chunk.payload()
+    integrity = _read_i32(payload, 32) & 0x7FFFFFFF
+    return (_read_i32(payload, 8), _read_i32(payload, 20),
+            _read_i32(payload, 28), integrity)
+
+
+@test
+def test_plain_object_is_static_and_indestructible():
+    """A placed object with no options is written as type 0 with integrity 21.
+
+    Without the chunk the engine takes `add_default_object`, which is furniture with
+    mass 5 and two hit points -- so the object could be shot across the room and broken.
+    """
+    _ensure_trigger_properties()
+    builder = load_package_module("rif.builder")
+    obj = _make_cube()
+    chunk = builder._trigger_strategy(obj)
+    assert chunk is not None, "a plain object still produces no strategy"
+    strategy_type, type_id, mass, integrity = _strategy_fields(chunk)
+    assert strategy_type == 62, strategy_type
+    assert type_id == 0, f"type {type_id} is not IOT_Static"
+    assert mass == 0, f"mass {mass} would let physics move it"
+    assert integrity == 21, f"integrity {integrity} is not above 20 (indestructible)"
+    print(f"    type={type_id} mass={mass} integrity={integrity}")
+
+
+@test
+def test_destructible_object_keeps_its_hit_count():
+    """Destructible keeps the author's integrity and a normal mass."""
+    _ensure_trigger_properties()
+    builder = load_package_module("rif.builder")
+    obj = _make_cube()
+    obj.rif_destructible = True
+    obj.rif_integrity = 3
+    chunk = builder._trigger_strategy(obj)
+    _strategy_type, type_id, mass, integrity = _strategy_fields(chunk)
+    assert type_id == 0, type_id
+    assert mass != 0, "a destructible object should keep a mass"
+    assert integrity == 3, f"integrity {integrity} lost the author's hit count"
+    print(f"    mass={mass} integrity={integrity}")
+
+
+@test
+def test_fragment_sound_chunk_matches_the_engine_layout():
+    """FRGSOUND is five ints then a padded name (`fragchnk.cpp:226-254`).
+
+    `chunk_size` is 32 + ((len + 4) & ~3), so the payload is 20 + that much. Retail's own
+    numbers are the defaults: 5 m of full volume, silence by 40 m, volume 127, pitch 0.
+    """
+    fragments = load_package_module("rif.chunks.fragments")
+    chunk = fragments.FragmentSoundChunk("litebreak.wav")
+    payload = chunk.payload()
+    name_length = (len("litebreak.wav") + 4) & ~3
+    assert len(payload) == 20 + name_length, len(payload)
+    inner, outer, volume, pitch, pad = _read_i32(payload, 0), _read_i32(payload, 4), \
+        _read_i32(payload, 8), _read_i32(payload, 12), _read_i32(payload, 16)
+    assert (inner, outer, volume, pitch, pad) == (5000, 40000, 127, 0, 0), \
+        (inner, outer, volume, pitch, pad)
+    assert payload[20:].split(b"\x00")[0] == b"litebreak.wav", payload[20:]
+    print(f"    FRGSOUND {len(payload)} B")
+
+
+@test
+def test_object_mass_comes_from_the_field():
+    """A destructible object's mass is the artist's number, and 0 keeps it still.
+
+    `SimpleStrategy.mass` becomes `DynPtr->Mass` (`PVISIBLE.C:1167`), so this is what
+    decides whether a shot shifts the object. Retail uses 50 for most things and
+    1000-2000 for furniture.
+    """
+    _ensure_trigger_properties()
+    builder = load_package_module("rif.builder")
+    obj = _make_cube()
+    obj.rif_destructible = True
+
+    obj.rif_object_mass = 1500
+    _strategy_type, _type_id, mass, _integrity = _strategy_fields(
+        builder._trigger_strategy(obj))
+    assert mass == 1500, mass
+
+    obj.rif_object_mass = 0
+    _strategy_type, _type_id, mass, _integrity = _strategy_fields(
+        builder._trigger_strategy(obj))
+    assert mass == 0, "mass 0 should leave a breakable object where it stands"
+    print("    1500 g i 0 g zapisane")
+
+
+@test
+def test_a_lamp_breaks_in_one_hit_or_not_at_all():
+    """The lamp's two states: integrity 0 (one hit) or 21 (indestructible).
+
+    `add_placed_light` keeps only `integrity & 0xff`, and the loader reads 0 as "die
+    immediately" and anything above 20 as indestructible, so a hit count would be a
+    setting with no middle ground worth showing.
+    """
+    _ensure_trigger_properties()
+    builder = load_package_module("rif.builder")
+    obj = _make_cube()
+    obj.rif_placed_light = True
+
+    _strategy_type, type_id, mass, integrity = _strategy_fields(
+        builder._placed_light_strategy(obj))
+    assert integrity == 0, f"a breakable lamp should break in one hit, got {integrity}"
+    assert mass == 50, mass
+
+    obj.rif_light_indestructible = True
+    _strategy_type, type_id, mass, integrity = _strategy_fields(
+        builder._placed_light_strategy(obj))
+    assert integrity == 21, f"indestructible should write 21, got {integrity}"
+    print("    jedno trafienie (0) i niezniszczalna (21)")
+
+
+@test
+def test_lever_time_is_written_as_fixed_point_seconds():
+    """Five seconds is 327680 in the chunk, not 5000.
+
+    The engine counts `Time` in 65536ths of a second (`bh_binsw.c:682` subtracts
+    `NormalFrameTime` from it), and retail's non-zero values are whole seconds. Writing
+    milliseconds through unchanged made every delay 65 536 times too short.
+    """
+    _ensure_surface_properties()
+    builder = load_package_module("rif.builder")
+    obj = _make_cube()
+    obj.rif_placed_switch = True
+    obj.rif_switch_mode = "4"
+    obj.rif_switch_time = 5.0
+
+    chunk = builder._bin_switch_strategy(obj)
+    assert chunk is not None, "a lever needs its strategy"
+    assert chunk.time == 327680, f"5.0 s wrote {chunk.time}"
+
+    obj.rif_switch_time = 0.25
+    assert builder._bin_switch_strategy(obj).time == 16384
+    obj.rif_switch_time = 0.0
+    assert builder._bin_switch_strategy(obj).time == 0
+    print("    5 s -> 327680, 0.25 s -> 16384, 0 s -> 0")
+
+
+@test
+def test_a_stale_autoexec_lever_is_written_as_time_delay():
+    """The lever's list stops at four modes, and an older .blend holding a 5 writes 4.
+
+    The engine maps 5 to 4 and starts the timer at load (`BH_BINSW.C:210-215`), so writing
+    4 is the same behaviour without an identifier the panel cannot show. Retail uses
+    autoexec only on the invisible Multi and Area switches, where a timer makes sense.
+    """
+    _ensure_surface_properties()
+    payload = bpy.types.Object.bl_rna.properties.get("rif_switch_mode")
+    if payload is not None and payload.type == "ENUM":
+        used = [item.identifier for item in payload.enum_items]
+        assert "5" not in used, f"the lever still offers autoexec: {used}"
+        assert used == ["1", "2", "0", "4"], used
+
+    class _Lever:
+        """A lever carrying the value a pre-split .blend could hold."""
+
+        rif_placed_switch = True
+        rif_switch_mode = "5"
+        rif_switch_time = 2.0
+        rif_switch_security = 0
+        rif_switch_starts_on = False
+        rif_switch_off_same = False
+        rif_switch_off_none = False
+        rif_switch_press_state = False
+        rif_switch_extra = 0
+        rif_switch_target = None
+
+    builder = load_package_module("rif.builder")
+    chunk = builder._bin_switch_strategy(_Lever())
+    assert chunk.mode == 4, f"a stale autoexec wrote mode {chunk.mode}"
+    assert chunk.time == 131072, chunk.time
+
+    _Lever.rif_switch_mode = "1"
+    _Lever.rif_switch_time = 3.0
+    chunk = builder._bin_switch_strategy(_Lever())
+    assert chunk.mode == 1, chunk.mode
+    assert chunk.time == 196608, chunk.time
+    print("    dzwignia: 1, 2, 0, 4; stary 5 -> 4")
+
+
+@test
+def test_virtual_switch_rules_are_reported():
+    """On at Rest in Wait mode can never fire, and a lever that is also a switch is doubled.
+
+    A volume sends only `I_request_on` (`bh_binsw.c:327`) and a switch that starts on
+    ignores it (`:547-548`), so the first combination is a dead trigger. The second writes
+    strategy 52 on the object and strategy 68 again as a VIOBJECT of its own.
+    """
+    _ensure_surface_properties()
+    placeables = load_package_module("placeables")
+    group = placeables.RIF_PlaceableSettings
+    for cls in (placeables.RIF_SwitchTarget, group):
+        if not cls.is_registered:
+            bpy.utils.register_class(cls)
+    bpy.types.Object.rif_placeable = bpy.props.PointerProperty(type=group)
+    try:
+        dead, doubled = _cubes_at([(0.0, 0.0, 0.0), (2.0, 0.0, 0.0)])
+        dead.name = "DeadVolume"
+        doubled.name = "DoubledSwitch"
+        for obj, kind in ((dead, placeables.KIND_AREA_SWITCH),
+                          (doubled, placeables.KIND_MULTI_SWITCH)):
+            obj[placeables.PLACEABLE_PROP] = kind
+            obj.rif_placeable.kind = kind
+        dead.rif_placeable.switch_mode = "1"
+        dead.rif_placeable.switch_rest_on = True
+        doubled.rif_placed_switch = True
+
+        operators = load_operators()
+        problems = operators._virtual_switch_problems(bpy.context, [dead, doubled])
+        text = " | ".join(problems)
+        assert "starts on while in Wait mode" in text, text
+        assert "exported twice" in text, text
+
+        # Turning the rest state off clears the first one.
+        dead.rif_placeable.switch_rest_on = False
+        rest = operators._virtual_switch_problems(bpy.context, [dead])
+        assert not rest, rest
+        print("    dwie reguly: Wait + On at Rest, oraz dwoja strategia")
+    finally:
+        del bpy.types.Object.rif_placeable
+
+
+def _ensure_surface_properties():
+    """Give `bpy.types.Material` the surface flags the addon registers."""
+    for name in ("rif_material_transparent", "rif_material_two_sided",
+                 "rif_material_unlit", "rif_material_invisible"):
+        if not hasattr(bpy.types.Material, name):
+            setattr(bpy.types.Material, name, bpy.props.BoolProperty(default=False))
+
+
+@test
+def test_surface_flags_reach_the_polygons():
+    """Transparent, Two-Sided and Unlit set their bits on that material's polygons only.
+
+    `iflag_transparent` is 0x10, `iflag_no_bfc` 0x20 and `iflag_nolight` 0x2
+    (`shape.h:548-559`); the material that does not ask for them must stay untouched.
+    """
+    _ensure_surface_properties()
+    builder = load_package_module("rif.builder")
+    obj = _make_cube()
+    glass = bpy.data.materials.new("Glass")
+    glass.rif_material_transparent = True
+    glass.rif_material_two_sided = True
+    plain = bpy.data.materials.new("Plain")
+    obj.data.materials.clear()
+    obj.data.materials.append(glass)
+    obj.data.materials.append(plain)
+
+    flags = builder._slot_flags(obj.data)
+    assert flags[0] & 0x10, "iflag_transparent missing"
+    assert flags[0] & 0x20, "iflag_no_bfc missing"
+    assert not flags[0] & 0x02, "unlit was not asked for"
+    assert not flags[1] & 0x30, f"the plain slot inherited {flags[1]:#x}"
+
+    glass.rif_material_unlit = True
+    assert builder._slot_flags(obj.data)[0] & 0x02, "iflag_nolight missing"
+    print(f"    szklo 0x{flags[0]:08X}, zwykly 0x{flags[1]:08X}")
+
+
+@test
+def test_invisible_wins_over_transparent():
+    """A polygon that is never drawn has nothing to blend.
+
+    `iflag_notvis` removes it from the draw list entirely, so keeping the transparent bit
+    would only mislead the author: the panel hides the option and the builder drops it.
+    """
+    _ensure_surface_properties()
+    builder = load_package_module("rif.builder")
+    obj = _make_cube()
+    material = bpy.data.materials.new("Both")
+    material.rif_material_invisible = True
+    material.rif_material_transparent = True
+    material.rif_material_two_sided = True
+    obj.data.materials.clear()
+    obj.data.materials.append(material)
+
+    flags = builder._slot_flags(obj.data)[0]
+    assert flags & 0x01, "iflag_notvis missing"
+    assert not flags & 0x10, "iflag_transparent survived invisibility"
+    assert not flags & 0x20, "iflag_no_bfc survived invisibility"
+    print(f"    niewidoczny: 0x{flags:08X}")
+
+
+def _ensure_anim_properties():
+    """Give `bpy.types.Material` the animation properties the addon registers."""
+    if hasattr(bpy.types.Material, "rif_anim_frames"):
+        return
+
+    class _TestAnimFrame(bpy.types.PropertyGroup):
+        """Stand-in for the addon's frame entry: three UV corners in normalised space."""
+
+        uv: bpy.props.FloatVectorProperty(size=6, default=(0.0,) * 6)
+
+    bpy.utils.register_class(_TestAnimFrame)
+    bpy.types.Material.rif_anim_frames = bpy.props.CollectionProperty(
+        type=_TestAnimFrame)
+    bpy.types.Material.rif_anim_speed = bpy.props.FloatProperty(default=2.0)
+    bpy.types.Material.rif_anim_smooth = bpy.props.BoolProperty(default=False)
+    bpy.types.Material.rif_anim_stop = bpy.props.BoolProperty(default=False)
+
+
+def _animated_cube(frame_uvs, speed=2.0):
+    """Return a cube whose only material carries `frame_uvs` as its animation."""
+    _ensure_anim_properties()
+    _ensure_surface_properties()
+    _ensure_trigger_properties()
+    obj = _make_cube()
+    material = bpy.data.materials.new("Animated")
+    material.use_nodes = True
+    obj.data.materials.clear()
+    obj.data.materials.append(material)
+    material.rif_anim_speed = speed
+    for uvs in frame_uvs:
+        frame = material.rif_anim_frames.add()
+        frame.uv = uvs
+    return obj, material
+
+
+def _anim_records(payload):
+    """Parse a TEXTANIM payload into `(poly, num_verts, sequences)` tuples."""
+    count = _read_i32(payload, 0)
+    at = 4
+    records = []
+    for _ in range(count):
+        poly = _read_i32(payload, at)
+        num_seq = _read_i32(payload, at + 8)
+        num_verts = _read_i32(payload, at + 12)
+        at += 24
+        sequences = []
+        for _seq in range(num_seq):
+            speed = _read_i32(payload, at)
+            flags = _read_i32(payload, at + 4)
+            num_frames = _read_i32(payload, at + 8)
+            at += 20
+            textures = [_read_i32(payload, at + 4 * index)
+                        for index in range(num_frames)]
+            at += 4 * num_frames
+            uvs = [_read_i32(payload, at + 4 * index)
+                   for index in range(num_frames * 6)]
+            at += 24 * num_frames
+            sequences.append({"speed": speed, "flags": flags,
+                              "num_frames": num_frames,
+                              "textures": textures, "uvs": uvs})
+        records.append((poly, num_verts, sequences))
+    return records
+
+
+@test
+def test_texture_animation_writes_a_chunk_per_triangle():
+    """An animated material puts one TEXTANIM entry on every triangle of the shape.
+
+    A cube has six quads; each is split, because the loader writes three UVs per animated
+    polygon (`chnkload.cpp:1859`) and the quad path needs merge data this exporter does
+    not write.
+    """
+    frame = (0.0, 0.0, 0.5, 0.0, 0.0, 0.5)
+    obj, _material = _animated_cube([frame, (0.1, 0.0, 0.6, 0.0, 0.1, 0.5)])
+    data = build_rif_bytes(obj.data, object_name="Cube")
+    payload = _chunk_payload(data, "TEXTANIM")
+    assert payload, "TEXTANIM not written"
+    records = _anim_records(payload)
+    assert len(records) == 12, f"{len(records)} entries, expected 12 triangles"
+    for poly, num_verts, sequences in records:
+        assert num_verts == 3, f"polygon {poly} carries {num_verts} verts"
+        assert len(sequences) == 1, f"polygon {poly} has {len(sequences)} sequences"
+        sequence = sequences[0]
+        assert sequence["num_frames"] == 2, sequence["num_frames"]
+        assert sequence["speed"] == int(round(2.0 * 65536)), sequence["speed"]
+        assert len(sequence["uvs"]) == 12, len(sequence["uvs"])
+        assert len(set(sequence["textures"])) == 1, sequence["textures"]
+    print(f"    {len(records)} trojkatow, {records[0][2][0]['num_frames']} klatki")
+
+
+@test
+def test_texture_animation_offsets_later_frames_from_the_first():
+    """Frame zero is the resting pose: later frames move the UVs by the captured offset.
+
+    One animation has to fit every triangle of the material, so the file stores each
+    triangle's own UVs plus how far the frame moved from frame zero.
+    """
+    frame_zero = (0.0, 0.0, 0.5, 0.0, 0.0, 0.5)
+    frame_one = (0.1, 0.0, 0.6, 0.0, 0.1, 0.5)
+    obj, _material = _animated_cube([frame_zero, frame_one])
+    data = build_rif_bytes(obj.data, object_name="Cube")
+    records = _anim_records(_chunk_payload(data, "TEXTANIM"))
+    uvs = records[0][2][0]["uvs"]
+    shift = round(0.1 * DEFAULT_UV_PIXELS)
+    for corner in range(3):
+        x0, y0 = uvs[corner * 2], uvs[corner * 2 + 1]
+        x1, y1 = uvs[6 + corner * 2], uvs[6 + corner * 2 + 1]
+        assert y1 == y0, f"corner {corner} moved in v: {y0} -> {y1}"
+        assert x1 - x0 in (shift, shift + 1, shift - 1), \
+            f"corner {corner} moved {x1 - x0}, expected about {shift}"
+    print(f"    przesuniecie x = {uvs[6] - uvs[0]} px")
+
+
+@test
+def test_texture_animation_is_absent_without_frames():
+    """A material with no frames writes no chunk, and the geometry is untouched."""
+    obj = _make_cube()
+    data = build_rif_bytes(obj.data, object_name="Cube")
+    assert not _chunk_payload(data, "TEXTANIM"), "a chunk appeared with no frames"
+    payload = _chunk_payload(data, "SHPHEAD1")
+    assert _read_i32(payload, 28) == len(obj.data.polygons), \
+        "polygon count changed for a static material"
+
+
+@test
+def test_texture_animation_reports_a_frame_outside_the_texture():
+    """A frame outside 0..1 is an error: the sampler would clamp to the edge."""
+    _ensure_anim_properties()
+    obj, material = _animated_cube([(0.0, 0.0, 0.5, 0.0, 0.0, 0.5)])
+    frame = material.rif_anim_frames.add()
+    frame.uv = (1.5, 0.0, 0.5, 0.0, 0.0, 0.5)
+    operators = load_operators()
+    objs = operators._gather_meshes(bpy.context, False)
+    problems = operators._texture_anim_problems(bpy.context, objs)
+    assert any("outside" in problem for problem in problems), problems
+    print(f"    zgloszone: {problems[0][:64]}...")
+
+
+def _ensure_link_properties():
+    """Give `bpy.types.Object` the Links collection the addon normally registers."""
+    if hasattr(bpy.types.Object, "rif_module_links"):
+        return
+
+    class _TestModuleLink(bpy.types.PropertyGroup):
+        """Stand-in for the addon's link entry, which the panel edits by name."""
+
+        target_name: bpy.props.StringProperty()
+
+    bpy.utils.register_class(_TestModuleLink)
+    bpy.types.Object.rif_module_links = bpy.props.CollectionProperty(
+        type=_TestModuleLink)
+
+
+def _ensure_module_stub_properties():
+    """Register the module properties the cluster filter reads.
+
+    The harness imports the package instead of enabling the addon, so these do not
+    exist; a stand-in with the same name and default is enough for the filter.
+    """
+    if not hasattr(bpy.types.Object, "rif_object_type"):
+        bpy.types.Object.rif_object_type = bpy.props.StringProperty(
+            default="MODULE")
+    if not hasattr(bpy.types.Object, "rif_module_door"):
+        bpy.types.Object.rif_module_door = bpy.props.BoolProperty(default=False)
+    if not hasattr(bpy.types.Object, "rif_fragments"):
+        bpy.types.Object.rif_fragments = bpy.props.BoolProperty(default=False)
+
+
+@test
+def test_ai_cluster_master_is_a_name_and_a_dead_name_is_reported():
+    """The master is stored by name, and a name that matches no module is an error.
+
+    A name is what makes the field cheap -- the pointer's dropdown listed every object
+    in the .blend and hung the viewport -- and a dead name is what it costs: the loader
+    drops such a slave without a word, so the validator has to say it.
+    """
+    _ensure_module_stub_properties()
+    first, second = _cubes_at([(0.0, 0.0, 0.0), (1.0, 0.0, 0.0)])
+    operators = load_operators()
+
+    second.rif_ai_master = first.name
+    objs = operators._gather_meshes(bpy.context, False)
+    problems = operators._ai_cluster_problems(bpy.context, objs)
+    assert not problems, f"a valid cluster reported problems: {problems}"
+
+    second.rif_ai_master = "Module_That_Was_Deleted"
+    problems = operators._ai_cluster_problems(bpy.context, objs)
+    assert any("Module_That_Was_Deleted" in problem for problem in problems), problems
+    print(f"    martwa nazwa zgloszona: {problems[0][:60]}...")
+
+
+def _ensure_ai_master_property():
+    """Give `bpy.types.Object` the cluster field the addon normally registers.
+
+    The tests import the package by path instead of enabling the addon, so none of the
+    `rif_*` properties exist. Production code reads them with `getattr` and a default,
+    which is why that never mattered; a value has to be set, so the field has to exist.
+    It holds the master's NAME, like the Links list.
+    """
+    if not hasattr(bpy.types.Object, "rif_ai_master"):
+        bpy.types.Object.rif_ai_master = bpy.props.StringProperty(default="")
+
+
+def _waypoint_marker(name, location, size=0.4):
+    """Return a mesh object marked as an AvP waypoint marker.
+
+    `_collect_waypoints` reads the box from the mesh and the centre from
+    `matrix_world`, so a plain cube with the placeable property is enough.
+    """
+    placeables = load_package_module("placeables")
+    half = size / 2.0
+    mesh = bpy.data.meshes.new(name)
+    mesh.from_pydata(
+        [(-half, -half, -half), (half, -half, -half), (half, half, -half),
+         (-half, half, -half), (-half, -half, half), (half, -half, half),
+         (half, half, half), (-half, half, half)],
+        [], [(0, 3, 2, 1), (4, 5, 6, 7), (0, 1, 5, 4),
+             (1, 2, 6, 5), (2, 3, 7, 6), (3, 0, 4, 7)])
+    mesh.update()
+    obj = bpy.data.objects.new(name, mesh)
+    bpy.context.scene.collection.objects.link(obj)
+    obj.location = location
+    obj[placeables.PLACEABLE_PROP] = placeables.KIND_WAYPOINT
+    bpy.context.view_layer.update()
+    return obj
+
+
+@test
+def test_ai_master_chunk_is_a_flag():
+    """The head of a cluster carries a payload-less AIMODMAS.
+
+    `AI_Module_Master_Chunk::size_chunk()` returns 12 -- the header alone
+    (`wpchunk.cpp:398-410`) -- so anything in the payload would be a made-up field.
+    """
+    member, head = _cubes_at([(0.0, 0.0, 0.0), (1.0, 0.0, 0.0)])
+    member.rif_ai_master = head.name
+    data = build_rif_level([member, head], "lvl")
+    masters = _all_chunk_payloads(data, "AIMODMAS")
+    assert len(masters) == 1, masters
+    assert masters[0] == b"", f"AIMODMAS payload should be empty: {masters[0]!r}"
+    print("    AIMODMAS: 12 B, pusty payload")
+
+
+@test
+def test_ai_slave_names_the_master_index():
+    """AIMODSLA holds the master's `index_num`, which is its place in the module list.
+
+    The slave is first here, so an implementation that wrote its own index -- or the
+    slave's position -- would write 0 and be caught.
+    """
+    member, head = _cubes_at([(0.0, 0.0, 0.0), (1.0, 0.0, 0.0)])
+    member.rif_ai_master = head.name
+    data = build_rif_level([member, head], "lvl")
+    slaves = _all_chunk_payloads(data, "AIMODSLA")
+    assert len(slaves) == 1, slaves
+    assert len(slaves[0]) == 4, f"AIMODSLA payload is one int: {slaves[0]!r}"
+    index = struct.unpack_from("<i", slaves[0], 0)[0]
+    # The head was exported second, so its index_num is 1.
+    assert index == 1, f"AIMODSLA should name the head at index 1, got {index}"
+    print(f"    AIMODSLA nazywa mastera o indeksie {index}")
+
+
+@test
+def test_ai_cluster_drops_entry_points_inside_it():
+    """Two modules of one cluster get no entry point between them.
+
+    The loader throws such an entry away (`Projload.cpp:2431`), so writing it would be
+    bytes that can never be read. A third module outside the cluster must still be
+    linked, or the filter would have been too eager.
+    """
+    # `outside` sits on the head's other face, so it touches the head and not the
+    # member: a side-facing pair would touch neither, and an edge-on one may not
+    # count as shared volume at all.
+    first, second, outside = _cubes_at(
+        [(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 0.0, 1.0)])
+    _ensure_ai_master_property()
+    _ensure_anim_properties()
+    _ensure_module_stub_properties()
+    _ensure_link_properties()
+    second.rif_ai_master = first.name
+    data = build_rif_level([first, second, outside], "lvl")
+    entries = _adjmdlep_entries(data)
+    assert len(entries) == 3, entries
+    by_module = {index: [peer for peer, _f, _p in listed]
+                 for index, listed in enumerate(entries)}
+    # 0 and 1 are one node: neither names the other, and the head still names 2.
+    assert 1 not in by_module[0], f"entry point inside the cluster: {by_module}"
+    assert 0 not in by_module[1], f"entry point inside the cluster: {by_module}"
+    assert 2 in by_module[0], by_module
+    print(f"    wpisy: {by_module}")
+
+
+@test
+def test_ai_cluster_merges_waypoints_on_the_master():
+    """The waypoints of both members end up in the master's chunk, and only there.
+
+    A slave's own `WAYPOINT` is read and discarded (`Projload.cpp:2410`), which is how
+    navigation disappears without a trace. Retail agrees: none of its 1711 slaves
+    carries one, and 279 of its 285 masters do.
+    """
+    first, second = _cubes_at([(0.0, 0.0, 0.0), (1.2, 0.0, 0.0)])
+    second.rif_ai_master = first.name
+    _waypoint_marker("WP_A", (0.0, 0.0, 0.0))
+    _waypoint_marker("WP_B", (1.2, 0.0, 0.0))
+    operators = load_operators()
+    specs, _orphaned, _rotated = operators._collect_waypoints(
+        bpy.context, [first, second])
+    assert set(specs) == {0}, f"only the head should own a chunk: {set(specs)}"
+    assert len(specs[0]) == 2, f"both waypoints belong to the head: {specs[0]}"
+    # The graph is rebuilt over the merged boxes, so both records exist and no link
+    # points outside the list.
+    for low, high, centre, flags, links in specs[0]:
+        assert len(low) == 3 and len(high) == 3 and len(centre) == 3
+        assert flags & 0x80000000, "the centre comes from the author"
+        for index, _link_flags in links:
+            assert 0 <= index < 2, f"link points outside the merged list: {index}"
+    print(f"    master ma {len(specs[0])} waypointy, slav nie ma chunka")
+
+
+@test
+def test_ai_cluster_refuses_a_slave_as_master():
+    """A chain is reported, because the engine would drop the second link silently."""
+    first, second, third = _cubes_at(
+        [(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (2.0, 0.0, 0.0)])
+    second.rif_ai_master = first.name
+    third.rif_ai_master = second.name     # second is already a slave
+    operators = load_operators()
+    problems = operators._ai_cluster_problems(bpy.context, [first, second, third])
+    assert any("itself a slave" in problem for problem in problems), problems
+    print(f"    zgloszono: {problems[0][:60]}...")
+
+
 def _cubes_at(locations):
     """Create one unit cube per location; return them in order.
 
@@ -2500,12 +3596,50 @@ def test_adjmdlep_links_modules_that_share_a_wall():
     peer, flags, point = entries[0][0]
     assert peer == 1, entries[0]
     assert flags == 0, f"a plain link carries no flags, got {flags}"
-    # Arrival is 50 mm inside cube B, whose origin is at (1000, 0, 0) mm.
-    assert point == (-450, 0, 0), f"arrival should clear the wall: {point}"
+    # Arrival is 100 mm inside cube B, whose origin is at (1000, 0, 0) mm. The
+    # margin is IntEng's: step 7 of `FUN_00402ae0` puts the coordinate 100 beyond
+    # the main module's innermost point on the side the peer lies, and that value
+    # is what 95 % of the stock entry points agree with.
+    assert point == (-400, 0, 0), f"arrival should clear the wall: {point}"
     peer_origin = (1000, 0, 0)
     absolute = tuple(peer_origin[axis] + point[axis] for axis in range(3))
-    assert absolute == (550, 0, 0), absolute  # cube B spans 500..1500 mm in x
+    assert absolute == (600, 0, 0), absolute  # cube B spans 500..1500 mm in x
     print(f"    przybycie do B: {absolute} mm (wewnatrz bryly B)")
+
+
+@test
+def test_entry_point_lands_inside_the_peer():
+    """The algorithm puts the point a margin inside the module being entered.
+
+    A port of IntEng's `FUN_00402ae0`, validated against the stock levels: flags
+    agree on 99 to 100 % of their entry points and the point itself on 95 to 97 %
+    of the levels that carry no AI groups.
+    """
+    from rif.entry_points import EntryModule, compute_entry_point
+
+    # Two 1 m cubes centred on x = 0 and x = 2000 mm, so they do NOT touch: the
+    # gap has to be reported rather than turned into a link.
+    left = EntryModule(place=(0, 0, 0), min_extent=(-500, -500, -500),
+                       max_extent=(500, 500, 500))
+    right = EntryModule(place=(2000, 0, 0), min_extent=(-500, -500, -500),
+                        max_extent=(500, 500, 500))
+    apart = compute_entry_point(left, right, floor_below=0.0)
+    assert apart.warned_no_touch, "a 1000 mm gap is not a passage"
+
+    # Abutting: they share the plane at x = 500 mm.
+    near = EntryModule(place=(1000, 0, 0), min_extent=(-500, -500, -500),
+                       max_extent=(500, 500, 500))
+    touching = compute_entry_point(left, near, floor_below=0.0)
+    assert not touching.warned_no_touch, "the cubes abut, so they touch"
+    assert touching.axis == 0, f"the way through is x, got {touching.axis}"
+    assert touching.point == (600, 0, 0), touching.point
+    assert not touching.failed_to_place, "the point must land in the peer"
+
+    # A point already marked as set by hand is left alone.
+    kept = compute_entry_point(left, near, flags_in=0x1, point_in=(7, 8, 9),
+                               floor_below=0.0)
+    assert kept.point == (7, 8, 9), kept.point
+    assert kept.flags & 0x1, "the flag survives"
 
 
 @test
@@ -2812,6 +3946,724 @@ def _restore_viewport_shading(saved):
             pass
 
 
+# ---------------------------------------------- pickups: fragments and sound
+
+def _ensure_fragment_sound_property():
+    """Give `bpy.types.Object` the fields the importer fills in.
+
+    The addon registers `rif_fragment_sound` as an enum and
+    `rif_fragment_sound_wav` as the plain string beside it; the tests import the
+    package by path, so a stand-in of each is registered here. The string stand-in
+    is enough for both, because the builder only ever reads them as text.
+    """
+    if not hasattr(bpy.types.Object, "rif_fragment_sound"):
+        bpy.types.Object.rif_fragment_sound = bpy.props.StringProperty(default="")
+    if not hasattr(bpy.types.Object, "rif_fragment_sound_wav"):
+        bpy.types.Object.rif_fragment_sound_wav = bpy.props.StringProperty(
+            default="")
+    if not hasattr(bpy.types.Object, "rif_fragment_copies"):
+        bpy.types.Object.rif_fragment_copies = bpy.props.IntProperty(default=1)
+
+
+def _shape_rifs_folder():
+    """Return the installed shape_rifs folder, or None when the game is absent."""
+    import os
+
+    root = os.environ.get("RIF_EXPORTER_ROOT") or os.getcwd()
+    folder = os.path.join(root, "game", "Aliens versus Predator Classic",
+                          "shape_rifs")
+    return folder if os.path.isdir(folder) else None
+
+
+@test
+def test_shape_reader_reads_the_models_fragments():
+    """A retail model arrives with its pieces and with its break sound.
+
+    `Pulse.RIF` ships eight pieces over 248 vertices and the wav
+    `WeaponDestruct_01.wav` -- the same numbers the level files carry, because a
+    level keeps no copy of its own. Reading only the parent is what made a pickup
+    break with the engine's generic explosion and leave nothing behind.
+    """
+    folder = _shape_rifs_folder()
+    if folder is None:
+        raise SkipTest("shape_rifs is not installed")
+    import os
+
+    shape_reader = load_package_module("rif.shape_reader")
+    shapes = shape_reader.read_shapes(os.path.join(folder, "Pulse.RIF"))
+    assert shapes, "Pulse.RIF holds no usable shape"
+    shape = shapes[0]
+    pieces = shape.fragments
+    assert len(pieces) == 8, f"expected 8 pieces, got {len(pieces)}"
+    verts = sum(len(piece.shape.vertices) for piece in pieces)
+    assert verts == 248, f"expected 248 piece vertices, got {verts}"
+    assert shape.fragment_sound == "WeaponDestruct_01.wav", shape.fragment_sound
+    assert all(piece.copies >= 1 for piece in pieces), "a piece has no copy"
+    # The shape carries its own tag in SHPHEAD1; leaving it empty made shapes
+    # indistinguishable in every listing.
+    assert shape.name == "pulse rifle", shape.name
+    print(f"    8 kawalkow, 248 wierzcholkow, {shape.fragment_sound}")
+
+
+@test
+def test_model_without_fragments_reports_none():
+    """An ammo crate has no SHPFRAGS, and the reader says so instead of guessing.
+
+    Retail's ammo models mostly ship no fragment table, so the pickup has to fall
+    back to the engine's own explosion -- the same thing the shipped level does.
+    """
+    folder = _shape_rifs_folder()
+    if folder is None:
+        raise SkipTest("shape_rifs is not installed")
+    import os
+
+    shape_reader = load_package_module("rif.shape_reader")
+    shapes = shape_reader.read_shapes(os.path.join(folder, "Pulam.RIF"))
+    assert shapes, "Pulam.RIF holds no usable shape"
+    assert shapes[0].fragments == [], "an ammo crate grew fragments"
+    assert shapes[0].fragment_sound == "", shapes[0].fragment_sound
+
+
+@test
+def test_fragment_sound_prefers_the_name_the_model_carried():
+    """The imported wav wins over the list, which may not even offer that name.
+
+    The list is built from the scene's Sound Directory, so a retail wav can be
+    missing from it; an enum cannot hold an identifier it was never given, which
+    is why the model's own name travels in a plain string.
+    """
+    _ensure_module_stub_properties()
+    _ensure_fragment_sound_property()
+    builder = load_package_module("rif.builder")
+    parent = _cubes_at([(0.0, 0.0, 0.0)])[0]
+    parent.rif_fragment_sound = "__none__"
+    parent.rif_fragment_sound_wav = "WeaponDestruct_01.wav"
+    chunk = builder._fragment_sound_for(parent)
+    assert chunk is not None, "the carried wav was dropped"
+    assert b"WeaponDestruct_01.wav" in chunk.payload(), chunk.payload()
+    print("    nazwa z pliku wygrywa z lista")
+
+
+@test
+def test_fragment_sound_falls_back_to_the_chosen_one():
+    """With no name from the model, the sound the author picked is written.
+
+    A plain stand-in is used rather than a Blender object: the enum registered by
+    the add-on only offers what the game's own library contains, and the builder
+    reads the field with `getattr` either way.
+    """
+    builder = load_package_module("rif.builder")
+
+    class Stand_in:
+        pass
+
+    parent = Stand_in()
+    parent.rif_fragment_sound = "MedpackDestruct.wav"
+    parent.rif_fragment_sound_wav = ""
+    chunk = builder._fragment_sound_for(parent)
+    assert chunk is not None, "the chosen sound was dropped"
+    assert b"MedpackDestruct.wav" in chunk.payload(), chunk.payload()
+    parent.rif_fragment_sound = "__none__"
+    assert builder._fragment_sound_for(parent) is None, "an empty choice wrote a sound"
+
+
+@test
+def test_placed_object_exports_the_fragments_of_its_children():
+    """A pickup's pieces reach the level file as SHPFRAGS, sound included.
+
+    A placed object takes a different path through the builder than a module, and
+    that path wrote the shape alone: the pieces existed in Blender and never
+    reached the file, so the engine had nothing to shatter.
+    """
+    _ensure_module_stub_properties()
+    _ensure_fragment_sound_property()
+    _clear_scene()
+    parent = bpy.data.objects.new("Pulse", _new_cube_mesh("PulseMesh"))
+    bpy.context.collection.objects.link(parent)
+    parent.rif_fragments = True
+    parent.rif_fragment_sound_wav = "WeaponDestruct_01.wav"
+    piece = bpy.data.objects.new("Pulse piece 1", _new_cube_mesh("PieceMesh"))
+    bpy.context.collection.objects.link(piece)
+    piece.parent = parent
+    piece.location = (0.1, 0.0, 0.0)
+
+    spec = {
+        "mesh": parent.data,
+        "object": parent,
+        "name": "Pulse",
+        "location": (meters_to_rif(1.0), 0, 0),
+        "orientation": (0.0, 0.0, 0.0, 1.0),
+        "strategy": {"type_id": 2, "sub_type": 0,
+                     "integrity": 0x80000002, "mass": 50, "flags": 1},
+    }
+    data = build_rif_level([], "lvl", placed_objects=[spec])
+    assert b"SHPFRAGS" in data, "the placed object's pieces were not written"
+    assert b"WeaponDestruct_01.wav" in data, "the break sound was not written"
+    print("    SHPFRAGS i FRGSOUND trafily do pliku poziomu")
+
+
+@test
+def test_placed_object_without_an_object_still_exports_its_shape():
+    """An entry that names no Blender object exports the shape alone, as before."""
+    _ensure_module_stub_properties()
+    _clear_scene()
+    mesh = _new_cube_mesh("LoneMesh")
+    spec = {
+        "mesh": mesh,
+        "name": "Lone",
+        "location": (0, 0, 0),
+        "orientation": (0.0, 0.0, 0.0, 1.0),
+        "strategy": {"type_id": 2, "sub_type": 0,
+                     "integrity": 0x80000002, "mass": 50, "flags": 1},
+    }
+    data = build_rif_level([], "lvl", placed_objects=[spec])
+    assert b"RBOBJECT" in data, "the placed object is missing"
+    assert b"SHPFRAGS" not in data, "fragments appeared without children"
+
+
+# --------------------------------------------------- texture library images
+
+def _write_png(path, colour):
+    """Write a 1x1 PNG at `path` with the given RGBA bytes."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    image = bpy.data.images.new(path.stem + "_src", width=1, height=1, alpha=True)
+    image.pixels = [value / 255.0 for value in colour]
+    image.filepath_raw = str(path)
+    image.file_format = "PNG"
+    image.save()
+    bpy.data.images.remove(image)
+
+
+def _image_filepath(material):
+    """Return the resolved file a material's image node points at, or ''."""
+    node = next((entry for entry in material.node_tree.nodes
+                 if entry.type == "TEX_IMAGE"), None)
+    image = node.image if node is not None else None
+    if image is None or not image.filepath:
+        return ""
+    return str(Path(bpy.path.abspath(image.filepath)).resolve())
+
+
+@test
+def test_library_keeps_same_named_textures_from_different_folders_apart():
+    """Two `Apc01.png` files in different folders stay two different images.
+
+    `Envrnmts\\Caverns\\Apc01.RIM` and `Envrnmts\\Invasion\\Apc01.RIM` are
+    different pictures with the same file name, and 109 names in the game are
+    like that. Matching loaded images by name handed the Invasion material the
+    Caverns skin, which is exactly what the level then drew.
+    """
+    import tempfile
+
+    texture_import = load_package_module("rif.texture_import")
+    root = Path(tempfile.mkdtemp(prefix="rif_lib_"))
+    try:
+        _write_png(root / "graphics" / "Env" / "Caverns" / "Apc01.png",
+                   (255, 0, 0, 255))
+        _write_png(root / "graphics" / "Env" / "Invasion" / "Apc01.png",
+                   (0, 0, 255, 255))
+        report, materials = texture_import.import_texture_library(root)
+        assert len(materials) == 2, len(materials)
+        files = {_image_filepath(material) for material in materials}
+        assert len(files) == 2, f"one image served both textures: {files}"
+        by_name = {material.name.lower(): _image_filepath(material)
+                   for material in materials}
+        caverns = next(path for name, path in by_name.items()
+                       if "caverns" in name)
+        invasion = next(path for name, path in by_name.items()
+                        if "invasion" in name)
+        assert "caverns" in caverns.lower(), caverns
+        assert "invasion" in invasion.lower(), invasion
+        print(f"    dwa obrazy: {len(files)}")
+    finally:
+        import shutil
+
+        shutil.rmtree(root, ignore_errors=True)
+
+
+@test
+def test_library_relinks_a_material_that_points_at_the_wrong_file():
+    """A library built by an older version is repaired on the next run.
+
+    Reused materials are not rebuilt -- that would reload a thousand textures --
+    so the image is checked against the material's own file and corrected when
+    it disagrees.
+    """
+    import tempfile
+
+    texture_import = load_package_module("rif.texture_import")
+    root = Path(tempfile.mkdtemp(prefix="rif_lib_"))
+    try:
+        _write_png(root / "graphics" / "Env" / "Caverns" / "Apc01.png",
+                   (255, 0, 0, 255))
+        _write_png(root / "graphics" / "Env" / "Invasion" / "Apc01.png",
+                   (0, 0, 255, 255))
+        texture_import.import_texture_library(root)
+        found = {material.name.lower(): material
+                 for material in bpy.data.materials
+                 if "apc01" in material.name.lower()}
+        invasion = next(material for name, material in found.items()
+                        if "invasion" in name)
+        caverns = next(material for name, material in found.items()
+                       if "caverns" in name)
+        # Simulate the old bug: the Invasion material shows the Caverns picture.
+        node = next(entry for entry in invasion.node_tree.nodes
+                    if entry.type == "TEX_IMAGE")
+        node.image = next(entry for entry in caverns.node_tree.nodes
+                          if entry.type == "TEX_IMAGE").image
+        report, _materials = texture_import.import_texture_library(root)
+        assert report.images_relinked == 1, report
+        assert "invasion" in _image_filepath(invasion).lower(), \
+            _image_filepath(invasion)
+        print("    material przelaczony na wlasciwy plik")
+    finally:
+        import shutil
+
+        shutil.rmtree(root, ignore_errors=True)
+
+
+@test
+def test_add_menu_shows_the_game_folder_instead_of_launching_it():
+    """The AvP menu ends with a folder shortcut, not a game launcher.
+
+    Opening the folder is what an author needs after an export: the level file
+    and its textures are inspected there, and it works when the game itself is
+    not installed. The launcher needed the executable and could only ever do
+    one thing with it.
+    """
+    import inspect as inspect_module
+
+    operators = load_operators()
+    assert hasattr(operators, "RIF_OT_show_directory"), \
+        "the Show Directory operator is missing"
+    assert not hasattr(operators, "RIF_OT_launch_game"), \
+        "the game launcher is still defined"
+    operator = operators.RIF_OT_show_directory
+    assert operator.bl_idname == "object.rif_show_directory", operator.bl_idname
+    assert operator.bl_label == "Show Directory", operator.bl_label
+
+    source = inspect_module.getsource(operators.RIF_MT_add_avp.draw)
+    assert "RIF_OT_show_directory.bl_idname" in source, source
+    assert 'icon="FILE_FOLDER"' in source, source
+    assert "rif_launch_game" not in source, source
+    print("    menu pokazuje Show Directory, launcher usuniety")
+
+
+@test
+def test_every_ui_text_has_a_catalogue_entry():
+    """Every label, tooltip and message the add-on draws is in strings.json.
+
+    The catalogue is keyed by the English text, so a string that is not a key
+    cannot be translated -- it just stays English and never shows up in the
+    translator's list. `i18n.iter_source_strings` defines what counts as a UI
+    string; this test fails the moment a new label slips past, which is the only
+    way the file stays honest without someone remembering to re-run the tool.
+    """
+    import importlib.util as importlib_util
+
+    package_dir = Path(__file__).resolve().parent.parent
+    spec = importlib_util.spec_from_file_location(
+        "rif_i18n", package_dir / "i18n.py")
+    i18n = importlib_util.module_from_spec(spec)
+    spec.loader.exec_module(i18n)
+
+    drawn = set(i18n.iter_source_strings(package_dir))
+    catalogue = i18n.catalogue_keys()
+    missing = sorted(drawn - catalogue)
+    assert not missing, (
+        f"{len(missing)} UI string(s) are not in strings.json; run "
+        f"avp_rif_exporter/tools/sync_strings.py:\n    "
+        + "\n    ".join(text[:80] for text in missing[:8]))
+    print(f"    {len(drawn)} tekstow UI, wszystkie w katalogu "
+          f"({len(catalogue)} kluczy)")
+
+
+# ------------------------------------------------------- track quaternions
+
+def _ensure_track_properties():
+    """Give `bpy.types.Object` the track fields the builder reads."""
+    import bpy as _bpy
+
+    defaults = {
+        "rif_track_enabled": _bpy.props.BoolProperty(default=False),
+        "rif_track_loop": _bpy.props.BoolProperty(default=False),
+        "rif_track_playing_at_start": _bpy.props.BoolProperty(default=False),
+        "rif_track_loop_back_forth": _bpy.props.BoolProperty(default=False),
+        "rif_track_smoothing": _bpy.props.BoolProperty(default=False),
+        "rif_track_seconds": _bpy.props.FloatProperty(default=1.0),
+        "rif_track_object_offset": _bpy.props.FloatVectorProperty(size=3),
+        "rif_track_end": _bpy.props.PointerProperty(type=_bpy.types.Object),
+        "rif_module_fan": _bpy.props.BoolProperty(default=False),
+        "rif_track_sections": _bpy.props.IntProperty(default=3),
+        "rif_track_turn_degrees": _bpy.props.FloatProperty(default=120.0),
+        "rif_fan_strength": _bpy.props.FloatProperty(default=1.0),
+        "rif_fan_speed_seconds": _bpy.props.FloatProperty(default=10.0),
+        "rif_fan_slow_seconds": _bpy.props.FloatProperty(default=10.0),
+    }
+    for name, prop in defaults.items():
+        if not hasattr(_bpy.types.Object, name):
+            setattr(_bpy.types.Object, name, prop)
+
+
+def _fan_wind_direction(start, end):
+    """Port of `GetFanWindDirection` (Objsetup.cpp:1120-1153) on runtime quats.
+
+    `start` and `end` are `(x, y, z, w)` file quats; the conversion the loader
+    does (negate x, y and z) is applied here, so the result is the world vector
+    `Dynamics.c` pushes objects along.
+    """
+    import math
+
+    def mul(a, b):
+        return int(a * b / 65536)
+
+    def trunc_div(a, b):
+        quotient = abs(a) // abs(b)
+        return quotient if (a >= 0) == (b >= 0) else -quotient
+
+    def runtime(quat):
+        x, y, z, w = quat
+        return (int(-x * 65536), int(-y * 65536), int(-z * 65536),
+                int(w * 65536))
+
+    x1, y1, z1, w1 = runtime(start)
+    x2, y2, z2, w2 = runtime(end)
+    t1 = mul(z1 - y1, y2 - z2)
+    t2 = mul(-w1 + x1, w2 + x2)
+    t3 = mul(-w1 - x1, y2 + z2)
+    t4 = mul(z1 + y1, w2 - x2)
+    t5 = mul(z1 - x1, x2 - y2)
+    t6 = mul(z1 + x1, x2 + y2)
+    t7 = mul(-w1 + y1, w2 - z2)
+    t8 = mul(-w1 - y1, w2 + z2)
+    s = t6 + t7 + t8
+    t = trunc_div(t5 + s, 2)
+    vx, vy, vz = t2 + t - s, t3 + t - t8, t4 + t - t7
+    if t1 + t - t6 > 0:
+        vx, vy, vz = -vx, -vy, -vz
+    length = math.sqrt(vx * vx + vy * vy + vz * vz)
+    assert length > 1e-9, "zero-length wind direction"
+    return (round(vx / length, 3), round(vy / length, 3), round(vz / length, 3))
+
+
+@test
+def test_track_quaternions_are_floats_and_the_fan_blows_along_plus_y():
+    """A fan's track stores float quats and its wind follows the axle.
+
+    `ChunkQuat` is four floats and the loader copies it raw, so the old 16.16
+    ints read as denormal noise and every track lost its orientation. The wind
+    is the axis of the rotation between two sections, taken as a world vector;
+    with a step about the axle it lands on the fan's local +Y, which Blender
+    calls forward.
+    """
+    _ensure_track_properties()
+    _ensure_module_stub_properties()
+    builder = load_package_module("rif.builder")
+    fan = _cubes_at([(0.0, 0.0, 0.0)])[0]
+    fan.rif_module_fan = True
+    fan.rif_track_enabled = True
+    fan.rif_track_sections = 3
+    fan.rif_track_turn_degrees = 120.0
+
+    chunk = builder._track_for(fan)
+    payload = chunk.payload()
+    count = struct.unpack_from("<i", payload, 0)[0]
+    assert count == 3, count
+    flags = struct.unpack_from("<i", payload, 4 + 76 * count)[0]
+    assert flags & 0x80000000, hex(flags & 0xFFFFFFFF)   # quats already sorted
+    assert flags & 0x3 == 0x3, hex(flags & 0xFFFFFFFF)    # loop + play at start
+
+    for index in range(count):
+        base = 4 + 76 * index
+        start = struct.unpack_from("<4f", payload, base)
+        end = struct.unpack_from("<4f", payload, base + 16)
+        assert abs(sum(v * v for v in start) - 1.0) < 1e-4, start
+        assert abs(sum(v * v for v in end) - 1.0) < 1e-4, end
+        direction = _fan_wind_direction(start, end)
+        assert direction == (0.0, 0.0, 1.0), direction
+
+    # Turning the object has to turn the wind with it: that is what "local +Y"
+    # means, and retail does it (`Genshd1 fan01` blows along its own axle).
+    fan.rotation_euler = (0.0, 0.0, 1.5707963267948966)
+    bpy.context.view_layer.update()
+    turned = builder._track_for(fan).payload()
+    start = struct.unpack_from("<4f", turned, 4)
+    end = struct.unpack_from("<4f", turned, 4 + 16)
+    turned_direction = _fan_wind_direction(start, end)
+    assert turned_direction != (0.0, 0.0, 1.0), \
+        "the wind ignored the object's rotation"
+    # A quarter turn about Blender's Z (RIF Y) puts the axle on the X line. The
+    # engine reads the axis of the turn with its own fixed-point arithmetic and
+    # can land on either sign of it, so only the line is asserted here.
+    assert abs(turned_direction[0]) > 0.99, turned_direction
+    print("    floaty, 3 sekcje, wiatr +Z; po obrocie o 90 st. wiatr (1,0,0)")
+
+
+@test
+def test_track_end_point_rotation_sets_the_final_orientation():
+    """A turned End Point aims the track: the object arrives in that rotation.
+
+    The marker used to be read for its position only, so an author who rotated
+    it saw nothing happen. For a fan the turn is split over its sections, which
+    is how a fan is aimed by eye; for everything else the section simply ends in
+    the marker's orientation.
+    """
+    import math
+
+    _ensure_track_properties()
+    _ensure_module_stub_properties()
+    builder = load_package_module("rif.builder")
+    fan, marker, lift = _cubes_at([(0.0, 0.0, 0.0), (3.0, 0.0, 0.0),
+                                   (-3.0, 0.0, 0.0)])
+    marker.rotation_euler = (0.0, 0.0, math.radians(180.0))
+    bpy.context.view_layer.update()
+
+    fan.rif_module_fan = True
+    fan.rif_track_enabled = True
+    fan.rif_track_sections = 3
+    fan.rif_track_end = marker
+
+    track = load_package_module("rif.chunks.track")
+    expected = track.conjugate(track.quaternion_payload(marker.matrix_world))
+    payload = builder._track_for(fan).payload()
+    count = struct.unpack_from("<i", payload, 0)[0]
+    assert count == 3, count
+    last = struct.unpack_from("<4f", payload, 4 + 76 * (count - 1) + 16)
+    # The last section ends where the marker points.
+    difference = max(abs(a - b) for a, b in zip(last, expected))
+    assert difference < 1e-3, (last, expected)
+
+    # A lift has no spin: its single section just ends turned.
+    lift.rif_track_enabled = True
+    lift.rif_track_end = marker
+    lift_payload = builder._track_for(lift).payload()
+    lift_end = struct.unpack_from("<4f", lift_payload, 4 + 16)
+    difference = max(abs(a - b) for a, b in zip(lift_end, expected))
+    assert difference < 1e-3, (lift_end, expected)
+    print("    koniec trasy ustawia orientacje, fan dzieli obrot na sekcje")
+
+
+@test
+def test_turning_a_fan_on_gives_it_the_track_it_requires():
+    """A fan cannot exist without a track, so enabling one enables the other.
+
+    `add_fan` asserts on a missing track (`Objsetup.cpp:1159`), which makes a
+    fan without one a level that will not load. The panel used to hide the
+    blades fields behind that same switch, so the one control a fan needs was
+    invisible until the author found it.
+    """
+    placeables = load_package_module("placeables")
+
+    class Stand_in:
+        pass
+
+    fan = Stand_in()
+    fan.rif_module_fan = True
+    fan.rif_track_enabled = False
+    placeables._fan_enables_its_track(fan, None)
+    assert fan.rif_track_enabled is True
+
+    tracking = Stand_in()
+    tracking.rif_module_fan = True
+    tracking.rif_track_enabled = True
+    placeables._fan_enables_its_track(tracking, None)
+    assert tracking.rif_track_enabled is True
+
+    plain = Stand_in()
+    plain.rif_module_fan = False
+    plain.rif_track_enabled = False
+    placeables._fan_enables_its_track(plain, None)
+    assert plain.rif_track_enabled is False
+    print("    Fan wlacza track, zwykly obiekt nie")
+
+
+@test
+def test_end_point_is_not_reported_as_an_unexported_object():
+    """A track's End Point is a marker, so it must not count as a skipped kind.
+
+    It is read by the moving object's track (`rif_track_end`) and never becomes a
+    chunk of its own. Missing from the "handled elsewhere" list, it made every
+    level with a track warn about an object that was working exactly as intended.
+    """
+    import inspect as inspect_module
+
+    operators = load_operators()
+    source = inspect_module.getsource(operators._collect_spawns)
+    assert "placeables.KIND_TRACK_END" in source, \
+        "the End Point is not in the handled-elsewhere list"
+    # It has to sit in that tuple, near the other handled kinds, and not in some
+    # unrelated branch of the same function.
+    marker = source.find("KIND_PARTICLE_GENERATOR")
+    window = source[max(0, marker - 900):marker + 200]
+    assert "KIND_TRACK_END" in window, window[-300:]
+    print("    End Point nie jest zglaszany jako niewyeksportowany")
+
+
+@test
+def test_a_negative_fan_strength_draws_things_in():
+    """The strength keeps its sign: negative is the same push the other way.
+
+    The loader keeps the magnitude and flips the wind direction when the
+    strength is negative (`Objsetup.cpp:1196-1203`), so suction is a signed
+    number and not a second field -- 37 of retail's 95 fans are written that way,
+    and 16 more have zero strength and only spin.
+    """
+    _ensure_track_properties()
+    builder = load_package_module("rif.builder")
+    fan = _cubes_at([(0.0, 0.0, 0.0)])[0]
+    fan.rif_module_fan = True
+
+    fan.rif_fan_strength = -0.5
+    drawn = struct.unpack_from(
+        "<i", builder._build_fan_strategy_chunk(fan).payload(), 28)[0]
+    assert drawn == -50, drawn
+
+    fan.rif_fan_strength = 0.5
+    blown = struct.unpack_from(
+        "<i", builder._build_fan_strategy_chunk(fan).payload(), 28)[0]
+    assert blown == 50, blown
+
+    fan.rif_fan_strength = 0.0
+    still = struct.unpack_from(
+        "<i", builder._build_fan_strategy_chunk(fan).payload(), 28)[0]
+    assert still == 0, still
+    print("    -0.5 -> -50, 0.5 -> 50, 0 -> 0")
+
+
+@test
+def test_particle_presets_carry_the_retail_sound():
+    """Each emitter type ships with the sound combination retail uses most.
+
+    Sparks are a one-shot crackle at 5/15 m, steam a loop with no pitch shift,
+    smoke the same loop pitched down to 63 and -640, fire a low roar out to
+    30 m. The applier itself is exercised by the preset operators, which need
+    the game's sound directory -- this pins the table they read.
+    """
+    placeables = load_package_module("placeables")
+    expected = {
+        "0": ("sparks.wav", 5.0, 15.0, 127, 0, False),
+        "1": ("edsteam.wav", 5.555, 16.666, 127, 0, True),
+        "2": ("edsteam.wav", 5.0, 20.0, 63, -640, True),
+        "3": ("fireroar.wav", 5.0, 30.0, 127, 0, True),
+    }
+    for kind, values in expected.items():
+        entry = placeables.PARGEN_DEFAULTS[kind]
+        found = (entry["sound"], entry["inner"], entry["outer"],
+                 entry["volume"], entry["pitch"], entry["loop"])
+        assert found == values, (kind, found)
+    print("    4 presety: sparks/edsteam/edsteam/fireroar z wartosciami retail")
+
+    """INDSOUND has held `max_volume` and `pitch` all along; the panel did not.
+
+    `Indexed_Sound_Chunk::fill_data_block` (`SNDCHUNK.CPP:288-300`) writes the
+    index, the padded name, then inner, outer, volume, pitch, flags and the
+    extra array, and the engine copies both values into its sound table
+    (`Projload.cpp:501-502`). Retail tunes emitter sounds per emitter, which is
+    why the two fields belong in the panel.
+    """
+    particle = load_package_module("rif.chunks.particle")
+    emitter = particle.ParticleGenerator(
+        name="Steam", position=(0, 0, 0), sound_name="steamrelease01.wav",
+        sound_inner_mm=1250, sound_outer_mm=18750, sound_volume=50,
+        sound_pitch=384, sound_loop=True)
+
+    chunk = emitter.chunk()
+    assert chunk.sound is not None, "the emitter lost its sound"
+    payload = chunk.sound.payload()
+    index = struct.unpack_from("<i", payload, 0)[0]
+    name = payload[4:].split(b"\x00")[0].decode("latin-1")
+    position = 4 + ((len(name) + 4) & ~3)
+    inner, outer, volume, pitch, flags = struct.unpack_from(
+        "<5i", payload, position)
+    assert index == 0, index
+    assert name == "steamrelease01.wav", name
+    assert (inner, outer) == (1250, 18750), (inner, outer)
+    assert volume == 50, volume
+    assert pitch == 384, pitch
+    assert flags & 1, "the loop flag must survive"
+    print("    INDSOUND: volume 50, pitch 384, 1250/18750 mm")
+
+    """Three slots, one chunk each, and only the loop is flagged as a loop.
+
+    `setup_track_sound` sorts the chunks by `index` (`Objsetup.cpp:174-185`):
+    0 loops while the track moves, 1 plays at the start, 2 at the end. The
+    layout is `OBCHUNK.CPP:1318-1347`: six integers, then the padded name.
+    """
+    builder = load_package_module("rif.builder")
+
+    # The slot names are enum properties, and their items come from the game's
+    # sound library, which a factory-startup run does not have. The builder only
+    # reads attributes, so a stand-in carries them just as well.
+    class Stand_in:
+        pass
+
+    fan = Stand_in()
+    fan.rif_track_enabled = True
+    fan.rif_track_sound_start = "lift_start.wav"
+    fan.rif_track_sound_loop = "FAN1.WAV"
+    fan.rif_track_sound_end = "lift_end.wav"
+    fan.rif_track_sound_volume = 127
+    fan.rif_track_sound_inner = 5.0
+    fan.rif_track_sound_outer = 10.0
+
+    chunks = builder._track_sounds_for(fan)
+    assert len(chunks) == 3, len(chunks)
+    by_index = {}
+    for chunk in chunks:
+        payload = chunk.payload()
+        inner, outer, volume, pitch, flags, index = struct.unpack_from(
+            "<6i", payload, 0)
+        name = payload[24:].split(b"\x00")[0].decode("latin-1")
+        by_index[index] = (inner, outer, volume, pitch, flags, name)
+    assert set(by_index) == {0, 1, 2}, by_index
+    loop = by_index[0]
+    assert loop[5] == "FAN1.WAV", loop
+    assert loop[4] & 1, "the loop sound must carry the loop flag"
+    assert not by_index[1][4] & 1, "a start sound never loops"
+    assert not by_index[2][4] & 1, "an end sound never loops"
+    assert loop[:4] == (5000, 10000, 127, 0), loop[:4]
+
+    # No name, no chunk: an empty slot must stay out of the file.
+    fan.rif_track_sound_start = ""
+    assert len(builder._track_sounds_for(fan)) == 2
+    print("    3 sloty: index 0/1/2, petla tylko na 0, 5000/10000 mm, 127")
+
+    """Track plus destruction is strategy 80, not a SimpleObject.
+
+    `TrackDestructStrategy` (`Strachnk.hpp:795-805`) is a track with an
+    `integrity`, a `target_request` and a `targetID`: the object drives its track
+    and can be shot until it breaks. Retail's six moving props are exactly this
+    -- a rolling barrel, a locker door (five hits), a flywheel, dropships.
+    """
+    _ensure_track_properties()
+    _ensure_module_stub_properties()
+    _ensure_trigger_properties()
+    builder = load_package_module("rif.builder")
+    box = _cubes_at([(0.0, 0.0, 0.0), (2.0, 0.0, 0.0)])
+    moving, target = box
+    moving.rif_track_enabled = True
+    moving.rif_destructible = True
+    moving.rif_integrity = 5
+    moving.rif_trigger_on_destroy = True
+    moving.rif_trigger_target = target
+    moving.rif_trigger_state = True
+
+    chunk = builder._placed_object_strategy(moving)
+    payload = chunk.payload()
+    assert len(payload) == 48, len(payload)
+    assert struct.unpack_from("<i", payload, 8)[0] == 80
+    assert struct.unpack_from("<i", payload, 32)[0] == 5, "integrity"
+    assert struct.unpack_from("<i", payload, 36)[0] == 1, "target request"
+    assert struct.unpack_from("<Q", payload, 40)[0] != 0, "target id"
+
+    # Without any destruction setting the same object is a plain track.
+    moving.rif_destructible = False
+    moving.rif_trigger_on_destroy = False
+    plain = builder._placed_object_strategy(moving).payload()
+    assert struct.unpack_from("<i", plain, 8)[0] == 72, "should be StratTrack"
+    print("    ruchomy + niszczalny = 80, sam track = 72")
+
+
 def run_all():
     """Run all registered tests, printing PASS/FAIL/SKIP per test.
 
@@ -2826,6 +4678,11 @@ def run_all():
     if not HAS_BPY:
         print("bpy not importable — run this script inside Blender.")
         return False
+
+    # The tests import the package by path rather than enabling the addon, so the
+    # object properties the addon registers do not exist. Production code reads them
+    # defensively; a pointer has to be set, so it has to be registered.
+    _ensure_ai_master_property()
 
     saved_shading = _suspend_viewport_shading()
 
@@ -2857,6 +4714,181 @@ def run_all():
     print(f"\n{passed}/{total} passed, {failed} failed, "
           f"{skipped} skipped ({duration:.2f}s)")
     return failed == 0
+
+
+@test
+def test_an_alternate_location_chunk_holds_its_places():
+    """ALTLOCAT is a header and 36 bytes per place, with the orientation as floats.
+
+    `Object_Alternate_Locations_Chunk::fill_data_block` (`OBCHUNK.CPP:1389`)
+    writes the group, a spare, the count, then records of a millimetre position,
+    a float quaternion and two spares. The orientation is the conjugate of the
+    rotation, as everywhere in the file.
+    """
+    alt = load_package_module("rif.chunks.alt_locations")
+    chunk = alt.AlternateLocationsChunk(
+        group=7,
+        locations=[((1000, 2000, 3000), (0.0, 0.0, 0.0, 1.0)),
+                   ((-4000, 500, 6000), (0.0, 0.0, 1.0, 0.0))])
+
+    payload = chunk.payload()
+    assert len(payload) == 12 + 36 * 2, len(payload)
+    group, spare2, count = struct.unpack_from("<3i", payload, 0)
+    assert (group, spare2, count) == (7, 0, 2), (group, spare2, count)
+    position = struct.unpack_from("<3i", payload, 12)
+    orientation = struct.unpack_from("<4f", payload, 24)
+    spare = struct.unpack_from("<2i", payload, 40)
+    assert position == (1000, 2000, 3000), position
+    assert orientation == (0.0, 0.0, 0.0, 1.0), orientation
+    assert spare == (0, 0), spare
+    second = struct.unpack_from("<3i", payload, 12 + 36)
+    assert second == (-4000, 500, 6000), second
+    print("    ALTLOCAT: 12 + 36 x 2, pozycja i quat float")
+
+
+@test
+def test_two_markers_write_altlocat_under_the_placed_object():
+    """Two marker children become an ALTLOCAT child of the object, numbered in order.
+
+    The chunk belongs to the object: `add_newsimpleobject` looks it up there
+    (`Objsetup.cpp:2181`). A single marker writes nothing, because the engine
+    returns before reading a list shorter than two (`:358`), and the marker's
+    own position is what reaches the file -- the object's is replaced at load.
+    """
+    _ensure_alt_properties()
+    placeables = load_package_module("placeables")
+    owner = _cubes_at([(0.0, 0.0, 0.0)])[0]
+    owner.rif_object_type = "SIMPLE_OBJECT"
+    owner.rif_alt_group = 2
+
+    # Names decide the order, and the second one is deliberately "Alt 10": a
+    # plain string sort would put it before "Alt 2" and the roll would index a
+    # list the author did not see in that order.
+    for x, name in ((4.0, "Alt 2"), (-6.0, "Alt 10")):
+        marker = bpy.data.objects.new(name, None)
+        marker[placeables.PLACEABLE_PROP] = placeables.KIND_ALT_LOCATION
+        bpy.context.collection.objects.link(marker)
+        marker.parent = owner
+        marker.matrix_parent_inverse.identity()
+        marker.location = (x, 1.0, 0.5)
+    bpy.context.view_layer.update()
+
+    data = build_rif_level([owner], "lvl")
+    payload = _chunk_payload(data, "ALTLOCAT")
+    assert payload, "the object did not write ALTLOCAT"
+    group, spare2, count = struct.unpack_from("<3i", payload, 0)
+    assert (group, spare2, count) == (2, 0, 2), (group, spare2, count)
+    # Blender (x, y, z) becomes RIF (x, -z, y) in millimetres.
+    first = struct.unpack_from("<3i", payload, 12)
+    second = struct.unpack_from("<3i", payload, 12 + 36)
+    assert first == (4000, -500, 1000), first
+    assert second == (-6000, -500, 1000), second
+    print(f"    2 lokalizacje: {first} i {second}")
+
+    # One marker is written as nothing at all: the engine ignores such a list.
+    bpy.data.objects.remove(bpy.data.objects["Alt 2"], do_unlink=True)
+    bpy.context.view_layer.update()
+    assert not _chunk_payload(build_rif_level([owner], "lvl"), "ALTLOCAT"), \
+        "a single location must not write a chunk"
+    print("    1 lokalizacja: brak chunku")
+
+
+@test
+def test_alt_location_markers_are_not_reported_as_unexported():
+    """A marker is read by its parent, so it is not an object the export skipped.
+
+    Same trap the End Point had: missing from the "handled elsewhere" list, every
+    level with a marker warned about it.
+    """
+    import inspect as inspect_module
+
+    operators = load_operators()
+    source = inspect_module.getsource(operators._collect_spawns)
+    assert "placeables.KIND_ALT_LOCATION" in source, \
+        "the Alternate Location marker is not in the handled-elsewhere list"
+    print("    marker nie jest zglaszany jako niewyeksportowany")
+
+
+@test
+def test_two_markers_in_one_place_are_reported():
+    """A duplicate place is a warning, not an error: two outcomes collapse.
+
+    The engine picks an entry by index, so two entries at one spot make the roll
+    land in the same place twice and the list looks longer than it behaves.
+    Retail has 11 such pairs across its 399 chunks -- the level still loads -- so
+    the validator warns instead of refusing.
+    """
+    _ensure_alt_properties()
+    placeables = load_package_module("placeables")
+    operators = load_operators()
+    owner = _cubes_at([(0.0, 0.0, 0.0)])[0]
+    owner.rif_object_type = "SIMPLE_OBJECT"
+
+    for name, offset in (("Alt 1", (3.0, 0.0, 0.0)),
+                         ("Alt 2", (3.0, 0.0, 0.0)),
+                         ("Alt 3", (9.0, 0.0, 0.0))):
+        marker = bpy.data.objects.new(name, None)
+        marker[placeables.PLACEABLE_PROP] = placeables.KIND_ALT_LOCATION
+        bpy.context.collection.objects.link(marker)
+        marker.parent = owner
+        marker.matrix_parent_inverse.identity()
+        marker.location = offset
+    bpy.context.view_layer.update()
+
+    problems = operators._alt_location_problems(bpy.context, [owner])
+    duplicates = [text for text in problems if "same place" in text]
+    assert len(duplicates) == 1, problems
+    assert "'Alt 1'" in duplicates[0] and "'Alt 2'" in duplicates[0], duplicates[0]
+    print("    duplikat zgloszony:", duplicates[0][:60])
+
+    # Moving one of them apart clears the warning.
+    bpy.data.objects["Alt 2"].location = (3.0, 0.0, 4.0)
+    bpy.context.view_layer.update()
+    problems = operators._alt_location_problems(bpy.context, [owner])
+    assert not [text for text in problems if "same place" in text], problems
+    print("    po rozsunieciu: brak ostrzezenia")
+
+
+@test
+def test_alt_locations_are_offered_only_where_they_work():
+    """The panel promises the list only for the behaviours that read it.
+
+    `add_fan`, `add_newsimpleobject` and the rest take separate paths, and only
+    some pass the chunk on (`Objsetup.cpp:2083-3823`). A fan or a tracked object
+    would drop the list silently, so it is not offered there.
+    """
+    _ensure_alt_properties()
+    placeables = load_package_module("placeables")
+
+    plain = _cubes_at([(0.0, 0.0, 0.0)])[0]
+    plain.rif_object_type = "SIMPLE_OBJECT"
+    assert placeables.alt_locations_supported(plain), "a plain object lost its list"
+
+    plain.rif_module_fan = True
+    assert not placeables.alt_locations_supported(plain), "a fan offered the list"
+    plain.rif_module_fan = False
+
+    plain.rif_track_enabled = True
+    assert not placeables.alt_locations_supported(plain), \
+        "a tracked object offered the list"
+    plain.rif_track_enabled = False
+
+    plain.rif_module_plat_lift = True
+    assert not placeables.alt_locations_supported(plain), "a lift offered the list"
+    print("    zwykly obiekt: tak; fan, track, winda: nie")
+
+
+def _ensure_alt_properties():
+    """Give `bpy.types.Object` the alternate location fields the builder reads."""
+    if not hasattr(bpy.types.Object, "rif_alt_group"):
+        bpy.types.Object.rif_alt_group = bpy.props.IntProperty(default=0)
+    for name, default in (("rif_module_fan", False),
+                          ("rif_track_enabled", False),
+                          ("rif_module_plat_lift", False),
+                          ("rif_placed_switch", False)):
+        if not hasattr(bpy.types.Object, name):
+            setattr(bpy.types.Object, name,
+                    bpy.props.BoolProperty(default=default))
 
 
 if __name__ == "__main__":

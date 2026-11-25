@@ -20,33 +20,46 @@ import sys
 import time
 import traceback
 
-def _project_root():
-    """Return the project root, working under both ways this script is run.
+def _package_dir():
+    """Return the add-on package directory: the one holding `rif/` and `tests/`.
 
-    Run as a file, the root is derived from `__file__`: `tests/` sits inside
-    `avp_rif_exporter/`, which sits in the project root. Run from a Blender Text
+    Run as a file, it is the parent of `tests/`. Run from a Blender Text
     datablock, `__file__` is a virtual path inside the .blend
     ("...\\blends\\AvP.blend\\run_tests_from_disk.py.003") and that directory
     does not exist — the `isdir` check catches it, and `RIF_EXPORTER_ROOT` is
     consulted before falling back to the working directory.
 
+    `RIF_EXPORTER_ROOT` may name either the package itself or a project that
+    contains it, because it was first used for the older layout where the package
+    lived in `avp_rif_exporter/` under the project root.
+
     Nothing here is machine-specific, so a fresh clone works without editing.
     """
     configured = os.environ.get("RIF_EXPORTER_ROOT")
     if configured and os.path.isdir(configured):
-        return os.path.abspath(configured)
+        configured = os.path.abspath(configured)
+        if os.path.isdir(os.path.join(configured, "rif")):
+            return configured
+        for nested in ("avp_rif_exporter", "BlendAvP"):
+            candidate = os.path.join(configured, nested)
+            if os.path.isdir(os.path.join(candidate, "rif")):
+                return candidate
+        return configured
     here = globals().get("__file__")
     if here:
         directory = os.path.dirname(os.path.abspath(here))
         if os.path.isdir(directory):
-            candidate = os.path.dirname(os.path.dirname(directory))
-            if os.path.isdir(candidate):
+            candidate = os.path.dirname(directory)
+            if os.path.isdir(os.path.join(candidate, "rif")):
                 return candidate
     return os.getcwd()
 
 
-ROOT = _project_root()
-TESTS_DIR = os.path.join(ROOT, "avp_rif_exporter")
+PACKAGE_DIR = _package_dir()
+TESTS_DIR = PACKAGE_DIR
+# The logs belong outside the package: the build ships everything inside it, and
+# one machine's run logs are not part of the add-on.
+ROOT = os.path.dirname(PACKAGE_DIR)
 MODULE = "tests.blender_roundtrip"
 # Where logs are written: the project's own logs folder, NOT the tests folder.
 #

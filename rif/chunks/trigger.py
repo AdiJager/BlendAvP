@@ -40,6 +40,38 @@ DEATH_VOLUME_COLLISION_NOT_REQUIRED = 0x00000002
 STRAT_DEATH_VOLUME = 77
 
 
+#: Placeable kinds written as `VIOBJECT`s. Their identity is the virtual-object hash, not
+#: the object one: 3 of retail's 1 676 switch targets point at one, and every one of them is
+#: a message, a kill volume or another switch.
+VIRTUAL_TARGET_KINDS = frozenset({
+    "MESSAGE", "DEATH_VOLUME", "MISSION_OBJECTIVE", "AREA_SWITCH",
+    "MULTI_SWITCH", "SELF_DESTRUCT",
+})
+
+
+def target_id(level_name, name, kind):
+    """Return the id a switch target carries, by what the target is."""
+    if kind in VIRTUAL_TARGET_KINDS:
+        return virtual_object_id(name)
+    return object_id(level_name, name)
+
+
+def object_id(level_name, name):
+    """Return the ObjectID a real object carries.
+
+    `Object_Chunk::CalculateID` (`OBCHUNK.CPP:394-425`) glues the level's `RIFFNAME` to the
+    object's name, hashes it with MD5 and zeroes the eighth byte. The console prefixes
+    (`psx`, `sat`) are stripped first, which does not apply to a level we write.
+
+    A switch target holds this id, not the virtual-object one: measured across retail, 1 673
+    targets match a real object and 3 match a virtual object.
+    """
+    digest = bytearray(hashlib.md5(
+        (str(level_name) + str(name)).encode("latin-1")).digest())
+    digest[7] = 0
+    return bytes(digest[:8])
+
+
 def virtual_object_id(name):
     """Return the ObjectID the engine computes for a virtual object.
 

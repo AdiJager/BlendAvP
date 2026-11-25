@@ -54,6 +54,7 @@ S6 F9 (ROOT CAUSE — "empty level with Include Prelight on"):
 from math import sqrt
 
 from . import modules
+from .entry_points import EntryModule, compute_entry_point
 from .chunks.environment_settings import AVPEnvironmentChunk
 from .chunks.trigger import DeathVolume
 from .chunks.path import PathChunk, PathPoint
@@ -73,6 +74,7 @@ from .chunks.header import ShapeHeaderChunk
 from .chunks.vertex import ShapeVertexChunk
 from .chunks.vnormal import ShapeVertexNormalChunk
 from .chunks.pnormal import ShapePolygonNormalChunk
+from .chunks.anim import TextureAnimationChunk
 from .chunks.polygon import ShapePolygonChunk
 from .chunks.uv import ShapeUVCoordChunk
 from .chunks.centre import ShapeCentreChunk
@@ -98,11 +100,14 @@ from .chunks.lighting import (
     StandardLightChunk, ShapeVertexIntensitiesChunk,
     IDENTITY_MATRIX_16_16, ONE_FIXED,
 )
-from .chunks.module import (
-    ModuleFlagChunk, ObjectModuleDataChunk, module_flags, AdjacentModuleEntryPointsChunk,
-    ModuleAcousticsChunk, VModuleArrayChunk,
-    VModuleArrayChunk, ModuleAcousticsChunk,
-)
+from .ai_clusters import (cluster_kind, master_map,
+                          slaves_of, without_internal_edges)
+from .chunks.module import (AIModuleMasterChunk, AIModuleSlaveChunk,
+                            ModuleFlagChunk, ObjectModuleDataChunk, module_flags,
+                            AdjacentModuleEntryPointsChunk, VModuleArrayChunk,
+                            ModuleAcousticsChunk,)
+from .chunks.alt_locations import AlternateLocationsChunk
+from .chunks.track import conjugate
 
 
 # ------------------------------------------------------------------ constants
@@ -199,6 +204,11 @@ POLY_FLAG_LIGHT_CORONA = 0x20000000
 # static textured quad next to the flare, with whatever alpha its texture had.
 POLY_FLAG_NOT_VISIBLE = 0x00000001
 
+# Surface bits, `shape.h:548-559`.
+POLY_FLAG_NOLIGHT = 0x00000002
+POLY_FLAG_TRANSPARENT = 0x00000010
+POLY_FLAG_NO_BFC = 0x00000020
+
 
 def _slot_flags(mesh):
     """Return the polygon flags each material slot asks for."""
@@ -208,13 +218,22 @@ def _slot_flags(mesh):
         if material is not None and getattr(
                 material, "rif_material_light_corona", False):
             value |= POLY_FLAG_LIGHT_CORONA | POLY_FLAG_NOT_VISIBLE
-        if material is not None and getattr(
-                material, "rif_material_invisible", False):
+        invisible = bool(material is not None and getattr(
+            material, "rif_material_invisible", False))
+        if invisible:
             # Not drawn, still solid: `Dynamics.c:2699` only steps over a notvis
             # polygon when the moving object carries `IgnoresNotVisPolys`, and the
             # only thing that sets it is a weapon (`bh_weap.c:1066`). So players
             # and NPCs collide, shots pass through.
             value |= POLY_FLAG_NOT_VISIBLE
+        if material is not None and not invisible:
+            # Invisible wins: a polygon that is never drawn has nothing to blend.
+            if getattr(material, "rif_material_transparent", False):
+                value |= POLY_FLAG_TRANSPARENT
+            if getattr(material, "rif_material_two_sided", False):
+                value |= POLY_FLAG_NO_BFC
+            if getattr(material, "rif_material_unlit", False):
+                value |= POLY_FLAG_NOLIGHT
         flags.append(value)
     return flags
 
@@ -470,6 +489,9 @@ def build_rif_level(objects, level_name, texture_paths=None, texture_sizes=None,
         0x1000 on a module shape (see the SHAPE_FLAG_EXTERNALFILE note at
         the top of this module).
     """
+
+    global _LEVEL_NAME
+    _LEVEL_NAME = str(level_name)
     objects = list(objects)
     # No shell is a legal level: a scene holding only placed objects still has a
     # world, a texture table and an environment, which is everything the engine
@@ -531,6 +553,7 @@ def build_rif_level(objects, level_name, texture_paths=None, texture_sizes=None,
     # module's box before it can write any module's chunk.
     module_bounds = []
     module_origins = []
+    entry_modules = []
     for obj in objects:
         if obj.type != "MESH":
             raise ValueError(f"Object {obj.name!r} is not a mesh")
@@ -546,6 +569,7 @@ def build_rif_level(objects, level_name, texture_paths=None, texture_sizes=None,
         module_origins.append(world_origin)
         points = []
         matrix = obj.matrix_world
+        matrix_rotation = matrix.to_3x3()
         for vertex in obj.data.vertices:
             world = matrix @ vertex.co
             vx, vy, vz = blender_to_rif_axis(world.x, world.y, world.z)
@@ -553,7 +577,64 @@ def build_rif_level(objects, level_name, texture_paths=None, texture_sizes=None,
                            meters_to_rif(vz)))
         module_bounds.append(modules.box_of(points))
 
+        # The same numbers in the frame the entry point algorithm wants: local
+        # points plus a place, the way the file stores them.
+        local_points = []
+        for world_point in points:
+            local_points.extend((world_point[0] - world_origin[0],
+                                 world_point[1] - world_origin[1],
+                                 world_point[2] - world_origin[2]))
+        corners = []
+        normal_y = []
+        for polygon in obj.data.polygons:
+            indices = list(polygon.vertices)[:4]
+            corners.append(len(indices))
+            corners.extend(indices)
+            corners.extend([-1] * (4 - len(indices)))
+            normal = polygon.normal
+            if matrix_rotation is not None:
+                normal = matrix_rotation @ normal
+            _nx, ny, _nz = blender_to_rif_axis(normal.x, normal.y, normal.z)
+            normal_y.append(ny)
+        bound = module_bounds[-1]
+        entry_modules.append(EntryModule(
+            place=world_origin,
+            min_extent=tuple(bound[0][axis] - world_origin[axis]
+                             for axis in range(3)),
+            max_extent=tuple(bound[1][axis] - world_origin[axis]
+                             for axis in range(3)),
+            points=local_points,
+            polygon_corners=corners,
+            polygon_normal_y=normal_y))
+
     module_neighbours = modules.neighbours(module_bounds, module_origins)
+
+    # Replace each guessed arrival with the one the algorithm finds, keeping the
+    # guess wherever the pair cannot be resolved. A pair that does not touch or
+    # whose point cannot be placed still needs an entry: a missing link strands
+    # NPCs, which is worse than a point in the wrong place.
+    resolved = 0
+    refined = {}
+    for index, pairs in module_neighbours.items():
+        kept = []
+        for peer, arrival in pairs:
+            result = compute_entry_point(entry_modules[index],
+                                         entry_modules[peer], floor_below=0.0)
+            if (not result.failed_to_place and not result.warned_no_touch
+                    and result.axis >= 0):
+                kept.append((peer, result.point))
+                resolved += 1
+            else:
+                kept.append((peer, arrival))
+        refined[index] = kept
+    module_neighbours = refined
+
+    # An AI cluster is several modules the engine treats as one node. Its members
+    # need no entry points between them -- the loader drops such an entry
+    # (`Projload.cpp:2431`) -- so the pairs inside a cluster leave the graph here,
+    # where the entry points have just been resolved.
+    master_of = master_map(objects)
+    module_neighbours = without_internal_edges(module_neighbours, master_of)
 
     # The outliner hierarchy doubles as the visibility graph: a module sees its
     # parent and its children (see `modules.linked_modules`). `hierarchy` maps
@@ -573,14 +654,37 @@ def build_rif_level(objects, level_name, texture_paths=None, texture_sizes=None,
         file_id = i + 1
         slot_bitmaps = _resolve_bitmap_indices(obj.data, texture_paths)
         fragments = _fragments_for(obj)
+        # Which loader path the object takes decides where its rotation lives,
+        # so it has to be known before the shape is built. `Projload.cpp:2078`
+        # sends an object down `deal_with_placed_object` or
+        # `deal_with_module_object`, and a placed object's orientation comes
+        # from `OBJHEAD1`, not from its vertices.
+        object_type = getattr(obj, "rif_object_type", "MODULE")
+        as_placed = bool(object_type != "MODULE"
+                         or getattr(obj, "rif_module_plat_lift", False)
+                         or getattr(obj, "rif_module_fan", False)
+                         or getattr(obj, "rif_track_enabled", False)
+                         or getattr(obj, "rif_fragments", False)
+                         or getattr(obj, "rif_placed_light", False)
+                         or getattr(obj, "rif_placed_switch", False))
         shape = _build_shape_chunk(
             obj.data, obj.name, file_id, slot_bitmaps,
             shape_flags=shape_flags,
             # A fragmenting object keeps its vertices where the artist put them:
             # its pieces are offset from the object's origin, and recentring
-            # would shift the geometry while the offsets stayed put.
-            recentre=fragments is None,
-            matrix=_rotation_scale_matrix(obj),
+            # would shift the geometry while the offsets stayed put. A placed
+            # object keeps them for a different reason: the engine turns it
+            # about its own origin (`track.c:326-341` puts the object at
+            # `pivot + orient * object_offset`), so recentring a fan moved its
+            # blades' hub to the middle of the housing and the model swung round
+            # the bounding box instead of spinning on its axle.
+            recentre=fragments is None and not as_placed,
+            # A placed object's vertices stay local and its rotation is written
+            # to OBJHEAD1: the engine applies that orientation itself, and a fan
+            # or a lift adds its track on top of it. Baking the rotation here as
+            # well turned those objects twice -- a fan stood at double its
+            # angle, which is what made the model face the wrong way.
+            matrix=None if as_placed else _rotation_scale_matrix(obj),
             slot_sizes=_slot_sizes_for(slot_bitmaps, texture_paths,
                                        texture_sizes),
         )
@@ -603,11 +707,13 @@ def build_rif_level(objects, level_name, texture_paths=None, texture_sizes=None,
         shift = shape.origin_offset
         loc_rif = tuple(module_origins[i][a] + shift[a] for a in range(3))
 
-        # The vertices already carry this rotation: `_build_shape_chunk` above
-        # was given `_rotation_scale_matrix(obj)`. Writing it here as well turned
-        # every rotated object twice, which a lamp -- the shape most often
-        # rotated -- showed as a fitting at the wrong angle.
-        orient_rif = (0.0, 0.0, 0.0, 1.0)
+        # A module's vertices already carry its rotation (`_rotation_scale_matrix`
+        # above), and writing it here as well turned every rotated module twice,
+        # which a lamp -- the shape most often rotated -- showed as a fitting at
+        # the wrong angle. A placed object is the opposite case: its vertices are
+        # local, so its rotation belongs here.
+        orient_rif = (_convert_orientation(obj.matrix_world.to_quaternion())
+                      if as_placed else (0.0, 0.0, 0.0, 1.0))
 
         module_data = None
         # A platform lift and a fan are placed objects, not part of the level's
@@ -620,21 +726,6 @@ def build_rif_level(objects, level_name, texture_paths=None, texture_sizes=None,
         # the panel shows. The switch checks stay as a fallback for scenes built
         # before the enum existed -- without them an old scene would silently
         # export as a module again.
-        object_type = getattr(obj, "rif_object_type", "MODULE")
-        as_placed = bool(object_type != "MODULE"
-                         or getattr(obj, "rif_module_plat_lift", False)
-                         or getattr(obj, "rif_module_fan", False)
-                         or getattr(obj, "rif_track_enabled", False)
-                         # A fragmenting object is placed as well: 6575 of the
-                         # 6582 in the shipped levels are, and only seven are
-                         # modules. Its pieces hang off its shape, not the level.
-                         or getattr(obj, "rif_fragments", False)
-                         # A lamp is a placed object too, and it must carry its
-                         # strategy: the loader takes the hit points from it.
-                         or getattr(obj, "rif_placed_light", False)
-                         # A lever is placed too, and needs its strategy for
-                         # the operate key to find it.
-                         or getattr(obj, "rif_placed_switch", False))
         if include_module_data and not as_placed:
             # VMDARRAY is a VISIBILITY SCRIPT, not a graph (MODULE.C:190): the
             # engine walks it and marks every module it reaches as visible.
@@ -651,6 +742,9 @@ def build_rif_level(objects, level_name, texture_paths=None, texture_sizes=None,
                 "adjmdlep": modules.build_adjmdlep(
                     module_neighbours.get(i, []), module_origins),
                 "modacous": (-1, -1.0, 0),
+                # AIMODMAS on a head, AIMODSLA on a member, nothing for a module
+                # that is its own AI node.
+                "ai_cluster": cluster_kind(master_of, i),
                 "waypoints": (waypoints or {}).get(i),
                 # MODFLAGS, read off the object. Zero means no chunk: 12335 of
                 # retail's 12813 modules carry none.
@@ -698,10 +792,15 @@ def build_rif_level(objects, level_name, texture_paths=None, texture_sizes=None,
             # strategy comes straight from the object. Written as an if-chain
             # rather than an `or` chain of conditionals: `A or B if C else D`
             # parses as `(A or B) if C else D`, which silently skipped the lamp.
-            strategy=_placed_object_strategy(obj)
-                     or (module_data or {}).get("door"),
+            # The door strategy comes first: it is what makes a module a door, and
+            # an always-present generic strategy used to shadow it, so every door
+            # reached the loader as a plain placed object.
+            strategy=(module_data or {}).get("door")
+                     or _placed_object_strategy(obj, placed=as_placed),
             track=_track_for(obj),
             light=_placed_light_for(obj),
+            sounds=_track_sounds_for(obj),
+            alt_locations=_alt_locations_for(obj) if as_placed else None,
         ))
 
     # ---- placed objects -------------------------------------------------
@@ -711,14 +810,24 @@ def build_rif_level(objects, level_name, texture_paths=None, texture_sizes=None,
     for entry in (placed_objects or []):
         file_id = len(shapes) + 1
         bitmap_slots = _resolve_bitmap_indices(entry["mesh"], texture_paths)
+        # A placed object can break into pieces too: a pickup imported from
+        # shape_rifs carries the model's own fragment children, and without this
+        # the shape went out whole and the engine had nothing to shatter
+        # (`PVISIBLE.C:1734`). The entry names the Blender object for exactly
+        # this reason -- the mesh alone cannot say what its children are.
+        fragments = _fragments_for(entry["object"]) if entry.get("object") else None
         # Local vertices with the position in location is the retail
         # convention, so no recentring is wanted here: a pickup is small and
         # sits where the artist put it.
-        shapes.append(_build_shape_chunk(
+        shape = _build_shape_chunk(
             entry["mesh"], entry["name"], file_id, bitmap_slots,
             slot_sizes=_slot_sizes_for(bitmap_slots, texture_paths,
                                        texture_sizes),
-        ))
+        )
+        if fragments is not None:
+            shape.children.append(fragments)
+        shapes.append(shape)
+
         objs.append(_build_object_chunk(
             name=entry["name"],
             location_rif=entry["location"],
@@ -730,6 +839,9 @@ def build_rif_level(objects, level_name, texture_paths=None, texture_sizes=None,
             # Baked light, the same as a module gets: SHPVTINT is what the
             # engine reads, and without it the item is drawn unlit.
             prelight_intensities=entry.get("prelight"),
+            # A pickup is a plain inanimate object, which is exactly the
+            # behaviour that reads ALTLOCAT (`Objsetup.cpp:2183`).
+            alt_locations=_alt_locations_for(entry.get("object")),
         ))
 
     # ---- environment skeleton (REBENVDT) ----
@@ -924,8 +1036,9 @@ def _attach_door_morph(shape, module, leaf, texture_paths, slot_sizes=None):
     from .chunks.morph import build_morph_chunk
 
     slots = _resolve_bitmap_indices(leaf.data, texture_paths)
-    verts, vert_normals, polys, poly_normals, uv_lists = \
-        _extract_geometry(leaf.data, slots, _rotation_scale_matrix(leaf), None, slot_sizes)
+    verts, vert_normals, polys, poly_normals, uv_lists, _anim = \
+        _extract_geometry(leaf.data, slots, _rotation_scale_matrix(leaf), None,
+                          slot_sizes, split_animated=False)
     if not verts or not polys:
         raise ValueError(f"door leaf {leaf.name!r} has no geometry")
 
@@ -1025,7 +1138,7 @@ def _build_shape_chunk(mesh, object_name, file_id_num, slot_bitmaps,
     if shape_flags is None:
         shape_flags = SHAPE_FLAGS_DEFAULT
 
-    verts_int, vert_normals, polys, poly_normals, uv_lists = \
+    verts_int, vert_normals, polys, poly_normals, uv_lists, animated = \
         _extract_geometry(mesh, slot_bitmaps, matrix,
                           slot_flags if slot_flags is not None
                           else _slot_flags(mesh), slot_sizes)
@@ -1062,8 +1175,40 @@ def _build_shape_chunk(mesh, object_name, file_id_num, slot_bitmaps,
         ShapePolygonChunk(polys),
         ShapeUVCoordChunk(uv_pixels),
     ])
+    if animated:
+        chunk.children.append(_build_texture_animation(animated))
     chunk.origin_offset = offset
     return chunk
+
+
+def _build_texture_animation(animated):
+    """Return the TEXTANIM chunk for one shape's animated triangles.
+
+    Frame zero is the resting pose. Every triangle keeps its own UVs for that frame, so
+    what the file stores per frame is the triangle's UVs plus how far the frame moved from
+    frame zero -- one animation then fits every triangle of the material instead of pulling
+    them all onto the same corner of the texture.
+    """
+    polygons = []
+    for item in animated:
+        frames = item["frames"]
+        base = frames[0]
+        uvs = []
+        for frame in frames:
+            for index in range(6):
+                uvs.append(int(round(item["uv"][index] + frame[index]
+                                     - base[index])))
+        polygons.append({
+            "poly": item["poly"],
+            "num_verts": 3,
+            "sequences": [{
+                "speed": item["speed"],
+                "flags": item["flags"],
+                "textures": [item["bitmap"]] * len(frames),
+                "uvs": uvs,
+            }],
+        })
+    return TextureAnimationChunk(polygons)
 
 
 def _placed_light_strategy(obj):
@@ -1071,13 +1216,16 @@ def _placed_light_strategy(obj):
     if not getattr(obj, "rif_placed_light", False):
         return None
 
-    from .chunks.strategy import AVPStrategyChunk
+    from .chunks.strategy import AVPStrategyChunk, INDESTRUCTIBLE_INTEGRITY
 
-    # `integrity` is the lamp's hit points, one byte in the loader.
+    # `integrity` is the only number a lamp keeps, one byte in the loader. Zero reads as
+    # "die immediately" (`PVISIBLE.C:1149`), and anything above 20 as indestructible
+    # (`PVISIBLE.C:1144`), so the two states are all the panel offers.
+    indestructible = bool(getattr(obj, "rif_light_indestructible", False))
     return AVPStrategyChunk(
         type_id=0,
-        integrity=int(getattr(obj, "rif_light_integrity", 1)) & 0xFF,
-        mass=int(getattr(obj, "rif_light_mass", 10)),
+        integrity=(INDESTRUCTIBLE_INTEGRITY if indestructible else 0),
+        mass=int(getattr(obj, "rif_light_mass", 50)),
     )
 
 
@@ -1097,18 +1245,70 @@ def _pickup_strategy(obj):
     )
 
 
-def _trigger_strategy(obj):
-    """Return a SimpleObject strategy carrying this object's trigger.
+#: Level name of the build in progress, so a target id can be computed deep inside the
+#: object writers. `build_rif_level` sets it before anything is written; the exporter is
+#: single-threaded, so one module-level slot is enough.
+_LEVEL_NAME = ""
 
-    Only when something would actually be sent: a strategy with no target and
-    no flags is dead weight, and 6987 of the shipped objects carry exactly
-    that.
+
+def _target_object_id(target):
+    """Return the id the target will carry in the level being built.
+
+    A `VIOBJECT` -- a message, a kill volume, a switch -- is identified by the virtual
+    hash, everything else by the level name glued to the object name.
+    """
+    from .chunks.trigger import target_id
+
+    return target_id(_LEVEL_NAME, target.name, target.get("rif_placeable"))
+
+
+def _trigger_strategy(obj, placed=True):
+    """Return the SimpleObject strategy for a placed object, always.
+
+    A placed object with no strategy is not passive: `add_default_object`
+    (`Objsetup.cpp:843-847`) gives it type `IOT_Furniture`, mass 5 and integrity 2, so it
+    is dynamic and breaks in two hits -- which is what made plain decorations slide and
+    shatter when shot at. Retail writes a strategy for 8 833 of its 9 112 placed objects.
+
+    Type 0 (`IOT_Static`) selects `DYNAMICS_TEMPLATE_STATIC`, so the object cannot be
+    pushed, and an integrity above 20 sets `Indestructable` (`PVISIBLE.C:1132-1156`).
     """
     on_destroy = bool(getattr(obj, "rif_trigger_on_destroy", False))
     on_pickup = bool(getattr(obj, "rif_trigger_on_pickup", False))
     destructible = bool(getattr(obj, "rif_destructible", False))
     explosion = int(getattr(obj, "rif_trigger_explosion", "0"))
-    if not (on_destroy or on_pickup or destructible or explosion):
+    # A video screen needs a strategy even with nothing to trigger: its type is
+    # what makes the engine give it the behaviour that lights the room.
+    video_screen = bool(getattr(obj, "rif_video_screen", False))
+    # A notification of destruction, or an explosion, only means something if the
+    # object can actually be destroyed, so those count as breakable too.
+    breakable = destructible or on_destroy or explosion != 0
+    # A fan, a lift and a bare track carry a strategy of their own, and this
+    # generic one used to shadow them: the object went out as a SimpleObject and
+    # the engine never started its track, so a fan stood still and its wind did
+    # not exist. Only a track that also breaks keeps the generic strategy, which
+    # is the one combination the track strategies cannot express yet.
+    if getattr(obj, "rif_module_fan", False):
+        return None
+    if getattr(obj, "rif_module_plat_lift", False):
+        return None
+    if getattr(obj, "rif_track_enabled", False) and breakable \
+            and not on_pickup and not video_screen:
+        # A moving object that also breaks is `TrackDestruct`, which is the only
+        # strategy carrying both a track and an integrity. A video screen keeps
+        # the simple path: `add_newsimpleobject` recognises it by its type and
+        # its playback comes from there (`Objsetup.cpp:2092-2096`).
+        return _build_track_destruct_chunk(obj)
+    if getattr(obj, "rif_track_enabled", False) and not breakable \
+            and not on_pickup and not video_screen:
+        # A track with nothing to destroy is a plain track. A leftover target
+        # must not turn it back into a SimpleObject, because that strategy cannot
+        # move: the object would carry an OBJTRAK2 that nothing ever starts.
+        return None
+    # A module that is not a video screen has nothing this strategy can do: its
+    # geometry is architecture, and the module path reads a strategy only for doors,
+    # tracks and screens.
+    if not placed and not video_screen and not breakable and not on_pickup:
         return None
 
     # A target is only needed to send a message to something else. The
@@ -1117,17 +1317,30 @@ def _trigger_strategy(obj):
     # still needs a strategy, or it cannot blow up at all.
     target = getattr(obj, "rif_trigger_target", None)
 
-    from .chunks.strategy import AVPStrategyChunk, compose_integrity, trigger_flags
+    from .chunks.strategy import (AVPStrategyChunk, DEFAULT_MASS,
+                                  IOT_VIDEO_SCREEN,
+                                  INDESTRUCTIBLE_INTEGRITY,
+                                  MAX_BREAKABLE_INTEGRITY, compose_integrity,
+                                  trigger_flags)
     from .chunks.trigger import virtual_object_id
 
-    # Integrity 0 means indestructible, so a Destructible object left at the
-    # default 0 could never be destroyed and its explosion would never fire.
-    # One is the weakest thing that still breaks, and the spares marker goes on
-    # the way it does for every other SimpleStrategy this exporter writes.
-    integrity = (compose_integrity(max(1, int(getattr(obj, "rif_integrity", 1))))
-                 if destructible else 0)
+    # An integrity of 0 is not "immune": `PVISIBLE.C:1149` reads anything below 1 as
+    # "die immediately". Immunity is written as 21, which the engine reads as
+    # `Indestructable`; a breakable object takes its own hit count, with One as the
+    # weakest thing that still breaks.
+    # The slider keeps this inside 0..20, and the clamp still covers a .blend saved
+    # before it existed: anything above 20 would make the object indestructible.
+    hits = min(MAX_BREAKABLE_INTEGRITY,
+               max(0, int(getattr(obj, "rif_integrity", 1))))
+    integrity = (compose_integrity(hits) if breakable
+                 else compose_integrity(INDESTRUCTIBLE_INTEGRITY))
+    # An indestructible decoration carries no mass, so nothing can push it; a
+    # breakable one uses the artist's number, which defaults to retail's 50 g and can
+    # be 0 for something that shatters where it stands.
+    mass = int(getattr(obj, "rif_object_mass", DEFAULT_MASS)) if breakable else 0
     return AVPStrategyChunk(
-        type_id=0,
+        type_id=IOT_VIDEO_SCREEN if video_screen else 0,
+        mass=mass,
         integrity=integrity,
         flags=trigger_flags(
             on_destroy if target is not None else False,
@@ -1138,7 +1351,33 @@ def _trigger_strategy(obj):
                         else 0),
         # The chunk stores the id as one 64-bit word, so the bytes the
         # trigger writer produces are packed little-endian. Zero means "nobody".
-        target_id=(int.from_bytes(virtual_object_id(target.name), "little")
+        target_id=(int.from_bytes(_target_object_id(target), "little")
+                   if target is not None else 0),
+    )
+
+
+def _build_track_destruct_chunk(obj):
+    """Return the AVPSTRAT for a track object that can also be destroyed.
+
+    The object follows its track and can be shot until it breaks, then it sends
+    its target (`Objsetup.cpp:921-936`). Retail's own examples are a rolling
+    barrel, a locker door, a flywheel and a dropship, all of which both move and
+    break -- the one combination a `SimpleObject` strategy cannot express.
+    """
+    from .chunks.strategy import MAX_BREAKABLE_INTEGRITY
+    from .chunks.track_destruct import TrackDestructChunk
+
+    target = getattr(obj, "rif_trigger_target", None)
+    # Bare hit count, not `compose_integrity`: a SimpleStrategy carries the
+    # spares marker in the top bit and retail's track records do not.
+    hits = min(MAX_BREAKABLE_INTEGRITY,
+               max(0, int(getattr(obj, "rif_integrity", 1))))
+    return TrackDestructChunk(
+        integrity=hits,
+        target_request=(1 if (target is not None
+                              and getattr(obj, "rif_trigger_state", False))
+                        else 0),
+        target_id=(int.from_bytes(_target_object_id(target), "little")
                    if target is not None else 0),
     )
 
@@ -1151,6 +1390,7 @@ def _bin_switch_strategy(obj):
     from .chunks.bin_switch import (
         BIN_SWITCH_FLAG_OFF_MESSAGE_NONE, BIN_SWITCH_FLAG_OFF_MESSAGE_SAME,
         BIN_SWITCH_FLAG_STARTS_ON, BinSwitchStrategyChunk, encode_request,
+        seconds_to_fixed,
     )
 
     flags = 0
@@ -1164,16 +1404,19 @@ def _bin_switch_strategy(obj):
     target = getattr(obj, "rif_switch_target", None)
     target_id = b"\x00" * 8
     if target is not None:
-        # The same object id the target itself carries.
-        # The id the target itself will carry: the engine matches by it,
-        # and the virtual-object scheme is the one the trigger writer uses.
-        from .chunks.trigger import virtual_object_id
-        target_id = virtual_object_id(target.name)
+        # The id the target itself carries, which is the level name glued to its
+        # own name (`OBCHUNK.CPP:394-425`), not the virtual-object one.
+        target_id = _target_object_id(target)
 
     return BinSwitchStrategyChunk(
         flags=flags,
-        mode=int(getattr(obj, "rif_switch_mode", "1")),
-        time=getattr(obj, "rif_switch_time", 0),
+        # The lever's list no longer offers 5; a .blend saved before the split
+        # can still hold it, and the engine would remap it to 4 anyway
+        # (`BH_BINSW.C:210-215`). Writing 4 keeps the file honest.
+        mode=(4 if int(getattr(obj, "rif_switch_mode", "1")) == 5
+              else int(getattr(obj, "rif_switch_mode", "1"))),
+        # The panel holds seconds; the chunk holds 65536ths of one.
+        time=seconds_to_fixed(getattr(obj, "rif_switch_time", 0.0)),
         security=getattr(obj, "rif_switch_security", 0),
         target_id=target_id,
         request=encode_request(
@@ -1182,11 +1425,15 @@ def _bin_switch_strategy(obj):
     )
 
 
-def _placed_object_strategy(obj):
+def _placed_object_strategy(obj, placed=True):
     """Return the strategy for a placed object, or None.
 
     One object carries at most one: a lamp, a lift, a fan and a track are
     different things, and the panel's type keeps them from overlapping.
+
+    `placed` is False for a module. A module carries a strategy only when it is a door,
+    a track or a video screen -- the rest of this chain would put a SimpleStrategy on
+    architecture, which the loader's module path does not expect.
     """
     strategy = _placed_light_strategy(obj)
     if strategy is not None:
@@ -1194,7 +1441,7 @@ def _placed_object_strategy(obj):
     strategy = _bin_switch_strategy(obj)
     if strategy is not None:
         return strategy
-    strategy = _trigger_strategy(obj)
+    strategy = _trigger_strategy(obj, placed=placed)
     if strategy is not None:
         return strategy
     strategy = _pickup_strategy(obj)
@@ -1210,6 +1457,90 @@ def _placed_object_strategy(obj):
     if getattr(obj, "rif_track_enabled", False):
         return _build_track_strategy_chunk(obj)
     return None
+
+
+def _track_sounds_for(obj):
+    """Return the TRAKSOUN chunks a moving object carries.
+
+    The engine keeps three slots and picks them by `index`
+    (`Objsetup.cpp:174-185`): 0 is the sound that loops while the track moves,
+    1 plays when it starts and 2 when it reaches the last section. Only the
+    looping one is flagged as a loop -- retail never loops a start or an end.
+    """
+    from .chunks.indexed_sound import TrackSoundChunk
+
+    # The sentinel the panel uses for "nothing chosen"; spelled out here because
+    # `builder` is loaded by path in the tests, where the add-on package is not
+    # importable (`rif.sounds` does not exist).
+    none_choice = "__none__"
+
+    if not getattr(obj, "rif_track_enabled", False):
+        return []
+    # Index, property, loops. The order is the file's: start, loop, end are
+    # written in slot order rather than by index, which is what retail does.
+    slots = ((1, "rif_track_sound_start", False),
+             (0, "rif_track_sound_loop", True),
+             (2, "rif_track_sound_end", False))
+    volume = max(0, min(127, int(getattr(obj, "rif_track_sound_volume", 127))))
+    pitch = int(getattr(obj, "rif_track_sound_pitch", 0))
+    inner = int(round(float(getattr(obj, "rif_track_sound_inner", 5.0)) * 1000.0))
+    outer = int(round(float(getattr(obj, "rif_track_sound_outer", 10.0)) * 1000.0))
+    if inner > outer:
+        inner = outer
+    chunks = []
+    for index, prop, loops in slots:
+        name = getattr(obj, prop, "") or ""
+        if not name or name == none_choice:
+            continue
+        chunks.append(TrackSoundChunk(
+            name, index=index, inner_range=inner, outer_range=outer,
+            max_volume=volume, pitch=pitch, loop=loops))
+    return chunks
+
+
+def _alt_locations_for(obj):
+    """Return the ALTLOCAT chunk for an object, or None.
+
+    The places are the Alternate Location children of the object, numbered from
+    zero in the order they are written: the engine indexes the list with
+    `dieroll % num_locations` (`Objsetup.cpp:377`), so the number in the file is
+    a position, never a value any object stores.
+
+    Fewer than two entries returns None. That is not a shortcut: the engine
+    returns the moment it sees a shorter list (`:358`), so writing one would add
+    bytes that can never do anything, and the validator reports it instead.
+    """
+    if obj is None:
+        return None
+    # Imported here rather than at the top: `placeables` is the UI module and
+    # pulls in `bpy`, while this builder is also loaded on its own by the tests.
+    # The relative form fails there, because `rif` is then a top-level package.
+    try:
+        from ..placeables import alt_location_markers
+    except ImportError:  # pragma: no cover - the test harness's layout
+        from placeables import alt_location_markers
+
+    markers = alt_location_markers(obj)
+    if len(markers) < 2:
+        return None
+    locations = []
+    for marker in markers:
+        where = marker.matrix_world.translation
+        bx, by, bz = blender_to_rif_axis(where.x, where.y, where.z)
+        _, rotation, _scale = marker.matrix_world.decompose()
+        locations.append((
+            (meters_to_rif(bx), meters_to_rif(by), meters_to_rif(bz)),
+            # The file holds the conjugate of the rotation, as OBJHEAD1 and
+            # OBJTRAK2 do: the loader negates x, y and z (`Objsetup.cpp:573`).
+            # Adding zero turns the -0.0 a conjugate produces into 0.0, so the
+            # bytes match what an identity rotation is expected to look like.
+            tuple(value + 0.0 for value in
+                  conjugate(_convert_orientation(rotation))),
+        ))
+    return AlternateLocationsChunk(
+        group=int(getattr(obj, "rif_alt_group", 0)),
+        locations=locations,
+    )
 
 
 def _placed_light_for(obj):
@@ -1256,7 +1587,8 @@ def _fragments_for(obj):
     if not getattr(obj, "rif_fragments", False):
         return None
 
-    from .chunks.fragments import build_fragments_chunk, build_piece
+    from .chunks.fragments import (FragmentSoundChunk, build_fragments_chunk,
+                                   build_piece)
 
     pieces = []
     for child in obj.children:
@@ -1264,9 +1596,9 @@ def _fragments_for(obj):
         if mesh is None or getattr(mesh, "vertices", None) is None:
             continue
 
-        verts, _normals, polys, _pn, _uv = _extract_geometry(
+        verts, _normals, polys, _pn, _uv, _anim = _extract_geometry(
             mesh, _resolve_bitmap_indices(mesh),
-            _rotation_scale_matrix(child))
+            _rotation_scale_matrix(child), split_animated=False)
         if not verts:
             continue
         bounds = _compute_bounds(verts)
@@ -1301,7 +1633,33 @@ def _fragments_for(obj):
 
     if not pieces:
         return None
-    return build_fragments_chunk(pieces)
+    sound = _fragment_sound_for(obj)
+    return build_fragments_chunk(pieces, sound=sound)
+
+
+def _fragment_sound_for(obj):
+    """Return the FRGSOUND chunk for this object, or None.
+
+    Without it the engine plays `SID_EXPLOSION` (`Bh_debri.c:678`), so one is written
+    whenever the artist named a file.
+
+    Two sources, in order: the name a model carried in its own `FRGSOUND`, then
+    the sound the artist picked from the list. The first wins because a model
+    imported from `shape_rifs` has to keep the wav retail ships -- the list is
+    built from the scene's Sound Directory and may not even contain that name,
+    and an enum cannot hold an identifier it was not offered.
+    """
+    # `sounds.NONE_CHOICE`, spelled out: the builder is loaded without the package
+    # around it in the tests, and it should not depend on a UI constant anyway.
+    carried = (getattr(obj, "rif_fragment_sound_wav", "") or "").strip()
+    name = carried or (getattr(obj, "rif_fragment_sound", "") or "").strip()
+    if not name or name == "__none__":
+        return None
+
+    from .chunks.fragments import FragmentSoundChunk
+
+    return FragmentSoundChunk(name)
+
 
 
 def _track_for(obj):
@@ -1318,8 +1676,11 @@ def _track_for(obj):
 
     from .chunks.track import (
         TRACK_FLAG_LOOP, TRACK_FLAG_LOOP_BACK_AND_FORTH,
-        TRACK_FLAG_PLAYING_AT_START, TRACK_FLAG_USE_TRACK_SMOOTHING,
-        TrackSection, build_track_chunk, quaternion_payload,
+        TRACK_FLAG_PLAYING_AT_START, TRACK_FLAG_QUAT_PROBLEM_SORTED,
+        TRACK_FLAG_USE_TRACK_SMOOTHING,
+        TrackSection, build_track_chunk, fan_sections, negate, rotate,
+        fan_wind_axis, quaternion_payload, rotation_degrees,
+        sections_between,
     )
 
     start = obj.matrix_world.translation
@@ -1354,16 +1715,81 @@ def _track_for(obj):
         pivot_end=pivot_end,
         object_offset=(int(offset[0]), int(offset[1]), int(offset[2])),
         seconds=getattr(obj, "rif_track_seconds", 1.0),
-        quat_start=quaternion_payload(obj.matrix_world),
+        quat_start=negate(quaternion_payload(obj.matrix_world)),
     )
-    return build_track_chunk([section], flags=flags)
+
+    # The End Point may be rotated as well as moved: its orientation is where
+    # the object ends up, so a lever can swing round while it travels and a fan
+    # can be aimed by turning the marker instead of typing a step. Rounded to a
+    # tenth of a degree, because a float matrix is never exactly equal to the
+    # object's own rotation.
+    end_quat = None
+    if marker is not None:
+        candidate = negate(quaternion_payload(marker.matrix_world))
+        if rotation_degrees(section.quat_start, candidate) > 0.1:
+            end_quat = candidate
+    if end_quat is not None and not getattr(obj, "rif_module_fan", False):
+        section.quat_end = end_quat
+
+    # A fan turns its own model: consecutive sections rotate it about the axle
+    # by the requested step, so `Loop` reads as a spinning blade. The wind
+    # direction follows the axis of that same step, which is why a fan blows
+    # along its local +Y (`chunks/track.py:fan_wind_axis`).
+    sections = [section]
+    spinning = False
+    if getattr(obj, "rif_module_fan", False):
+        count = int(getattr(obj, "rif_track_sections", 1) or 1)
+        step = float(getattr(obj, "rif_track_turn_degrees", 0.0) or 0.0)
+        if end_quat is not None:
+            # The marker's rotation wins: it is one turn split over the
+            # sections, which is how an author aims a fan by eye.
+            spinning = True
+            sections = [
+                TrackSection(
+                    pivot_start=pivot_start,
+                    pivot_end=pivot_end,
+                    object_offset=section.object_offset,
+                    seconds=section.seconds,
+                    quat_start=start_quat,
+                    quat_end=end_step,
+                )
+                for start_quat, end_step in sections_between(
+                    section.quat_start, end_quat, count)
+            ]
+        elif count > 1 and step:
+            spinning = True
+            sections = [
+                TrackSection(
+                    pivot_start=pivot_start,
+                    pivot_end=pivot_end,
+                    object_offset=section.object_offset,
+                    seconds=section.seconds,
+                    quat_start=start,
+                    quat_end=end,
+                )
+                for start, end in fan_sections(
+                    section.quat_start, count, step,
+                    desired=rotate(quaternion_payload(obj.matrix_world),
+                                   fan_wind_axis()))
+            ]
+    # The sorting bit is not decoration: without it the loader permutes every
+    # quaternion as if it came from the pre-2000 writer (`OBCHUNK.CPP:1254-1270`),
+    # which scrambles an orientation written in today's order. Every retail
+    # track carries it.
+    flags |= TRACK_FLAG_QUAT_PROBLEM_SORTED
+    if spinning:
+        # A spinning blade is pointless unless the track runs and repeats: the
+        # fan's behaviour only starts it when `playing` is already set
+        # (`bh_fan.c:58-63`), and Loop is what makes one turn a continuous spin.
+        flags |= TRACK_FLAG_LOOP | TRACK_FLAG_PLAYING_AT_START
+    return build_track_chunk(sections, flags=flags)
 
 
 def _build_object_chunk(name, location_rif, orientation_rif,
                         index_num, shape_id_no, num_vertices=0,
                         module_data=None, prelight_intensities=None,
                         strategy=None, track=None, placed=None,
-                        light=None):
+                        light=None, sounds=None, alt_locations=None):
     """Return a fully assembled RBOBJECT chunk.
 
     Children order matches battle.rif:
@@ -1389,6 +1815,10 @@ def _build_object_chunk(name, location_rif, orientation_rif,
         emitted. Four strategies read it -- Track (72), TrackDestruct (80),
         Fan (75) and PlatLift (54) -- and it belongs to the object rather than
         to the strategy, so it is emitted for modules and placed objects alike.
+
+    alt_locations : AlternateLocationsChunk or None. When provided, an ALTLOCAT
+        child is emitted and the engine may start the object at one of its
+        entries instead of at `location_rif` (`Objsetup.cpp:355-481`).
     """
     # PLACED_OBJECT_FLAGS is what makes the engine treat an object as a placed
     # object instead of a module (Projload.cpp: the header flag decides which
@@ -1434,6 +1864,14 @@ def _build_object_chunk(name, location_rif, orientation_rif,
         # Read by the strategy's behaviour, not by the strategy itself, so it
         # sits on the object next to MODULEDT rather than inside AVPSTRAT.
         children.append(track)
+    for sound in (sounds or []):
+        # A track sound is a child of the object, like the track itself: the
+        # engine collects every TRAKSOUN under it and sorts them by index.
+        children.append(sound)
+    if alt_locations is not None:
+        # Read by the behaviour, not by the strategy: `add_newsimpleobject`
+        # looks the chunk up on the object itself (`Objsetup.cpp:2181`).
+        children.append(alt_locations)
     if prelight_intensities:
         children.append(ShapeVertexIntensitiesChunk(
             light_set_name=DEFAULT_LIGHT_SET,
@@ -1492,12 +1930,15 @@ def _build_fan_strategy_chunk(obj):
     """Return the AVPSTRAT for a `Fan` strategy on this object."""
     from .chunks.fan import FanStrategyChunk
 
+    # The property is a fraction of full; the file holds per mille. A negative
+    # value is written as it stands: the loader keeps the magnitude and flips
+    # the wind direction (`Objsetup.cpp:1196-1203`), which is how 37 of retail's
+    # 95 fans draw things in instead of pushing them away.
+    strength = int(round(getattr(obj, "rif_fan_strength", 1.0) * 100.0))
     return FanStrategyChunk(
         speed_up_seconds=getattr(obj, "rif_fan_speed_seconds", 10.0),
         slow_down_seconds=getattr(obj, "rif_fan_slow_seconds", 10.0),
-        # The property is a fraction of full; the file holds per mille.
-        strength=int(round(
-            getattr(obj, "rif_fan_strength", 1.0) * 100.0)),
+        strength=strength,
     )
 
 
@@ -1563,6 +2004,11 @@ def _build_module_data(spec):
         ModuleAcousticsChunk(*spec.get("modacous", (-1, -1.0, 0))),
         VModuleArrayChunk(spec.get("vmdarray", [])),
     ]
+    cluster = spec.get("ai_cluster")
+    if cluster == "master":
+        children.append(AIModuleMasterChunk())
+    elif cluster:
+        children.append(AIModuleSlaveChunk(cluster["master"]))
     waypoints = spec.get("waypoints")
     if waypoints:
         children.append(WaypointChunk(waypoints))
@@ -1663,10 +2109,14 @@ def _build_generator_extras(specs):
     for index, spec in enumerate(specs or (), start=1):
         weights = spec.get("weights")
         mission = int(spec.get("mission", 0))
+        # A generator with alternate locations needs the extra chunk too, even
+        # with no weights and no mission: ALTLOCAT is looked up inside
+        # AVPGENEX (`AVPCHUNK.CPP:223-227`), so without it the list is lost.
+        alt = _alt_locations_for(spec.get("object"))
         # A generator needs its extra chunk when it has weights OR a mission.
         # The two travel in the same chunk, so a patrol is written through the
         # same object rather than a second one under the same name.
-        if weights is None and not mission:
+        if weights is None and not mission and alt is None:
             continue
         # The generator name must match the spec's exactly, including the
         # counter `_build_generators` may have appended, so it is resolved the
@@ -1684,6 +2134,8 @@ def _build_generator_extras(specs):
                 mission_data=compose_mission_data(
                     spec.get("path_id", 0), spec.get("start_object_index", 0)),
                 strategy_type=int(spec.get("strategy_type", STRAT_ENEMY))))
+        if alt is not None:
+            children.append(alt)
         extras.append(AVPGeneratorExtraChunk(
             name=spec.get("_resolved_name") or spec.get("name")
             or f"gen{index}",
@@ -1846,8 +2298,82 @@ def _resolve_bitmap_indices(mesh, texture_paths=None):
     return result
 
 
-def _extract_geometry(mesh, slot_bitmaps, matrix=None, slot_flags=None, slot_sizes=None):
-    """Return (verts_int, vert_normals, polys, poly_normals, uv_lists).
+def _planar_loop_uvs(verts, indices, normal, low, high, width, height):
+    """Return pixel UVs for a polygon of a mesh that carries no UV layer.
+
+    A box projection: the coordinate axes least aligned with the face carry u and
+    v, scaled so the shape's bounding box spans the texture once. It is not an
+    unwrap, and a wall seen edge-on will look wrong -- but a single texel is worse,
+    because the engine then stretches one pixel over the whole face.
+    """
+    drop = max(range(3), key=lambda axis: abs(normal[axis]))
+    first, second = [axis for axis in range(3) if axis != drop]
+    span_first = (high[first] - low[first]) or 1
+    span_second = (high[second] - low[second]) or 1
+
+    uvs = []
+    for index in indices:
+        if not 0 <= index < len(verts):
+            uvs.append((0.0, 0.0))
+            continue
+        vertex = verts[index]
+        u = (vertex[first] - low[first]) / span_first
+        v = (vertex[second] - low[second]) / span_second
+        uvs.append((u * width - 0.5, v * height - 0.5))
+    return uvs
+
+
+#: The file stores `Speed` in 16.16, and 65536 is one frame per second (`Kshape.c:2919`).
+ANIM_SPEED_SCALE = 65536
+
+#: `txa_flag_interpolate_uvs` and `txa_flag_noloop` (`shape.h:958-962`).
+ANIM_FLAG_SMOOTH = 0x00000008
+ANIM_FLAG_STOP = 0x00000004
+
+
+def _material_animation(material):
+    """Return the texture animation stored on `material`, or None.
+
+    The frames are held in Blender's normalised UV space; `_frames_in_pixels` converts them
+    with the size of the slot's own material, the same size the polygon UVs use. Read with
+    `getattr` because the builder runs in tests without the add-on registered.
+    """
+    frames = getattr(material, "rif_anim_frames", None)
+    if not frames:
+        return None
+    uvs = [tuple(float(value) for value in frame.uv) for frame in frames]
+    if not uvs or len(uvs[0]) != 6:
+        return None
+    flags = 0
+    if getattr(material, "rif_anim_smooth", False):
+        flags |= ANIM_FLAG_SMOOTH
+    if getattr(material, "rif_anim_stop", False):
+        flags |= ANIM_FLAG_STOP
+    speed = int(round(float(getattr(material, "rif_anim_speed", 2.0))
+                       * ANIM_SPEED_SCALE))
+    return {"speed": speed, "flags": flags, "frames": uvs}
+
+
+def _frames_in_pixels(frames, width, height):
+    """Return each frame's six UV values in texture pixels."""
+    converted = []
+    for frame in frames:
+        converted.append(tuple(
+            value for index in (0, 2, 4)
+            for value in uv_to_rif_pixels(frame[index], frame[index + 1],
+                                          width, height)))
+    return converted
+
+
+def _extract_geometry(mesh, slot_bitmaps, matrix=None, slot_flags=None,
+                     slot_sizes=None, split_animated=True):
+    """Return (verts_int, vert_normals, polys, poly_normals, uv_lists, animated).
+
+    `animated` lists the triangles whose material carries a texture animation, with the
+    UVs and the frame table the `TEXTANIM` chunk needs. `split_animated=False` turns
+    both off, which is what the door leaf and the fragment pieces want: neither
+    carries an animation of its own, and a door leaf is vertex-blended into its
+    module, so its polygon list must stay as authored.
 
     `matrix` is the object's rotation and scale, without translation. It must be
     applied here or the geometry ignores a scaled or rotated object while the
@@ -1877,9 +2403,13 @@ def _extract_geometry(mesh, slot_bitmaps, matrix=None, slot_flags=None, slot_siz
         vert_normals.append(blender_to_rif_axis(n.x, n.y, n.z))
 
     uv_layer = mesh.uv_layers.active
+    shape_bounds = _compute_bounds(verts_int)
     polys = []
     poly_normals = []
     uv_lists = []
+    animated = []
+    animations = ([_material_animation(material) for material in mesh.materials]
+                  if split_animated else [None] * len(mesh.materials))
 
     poly_index = 0
     for poly in mesh.polygons:
@@ -1907,11 +2437,20 @@ def _extract_geometry(mesh, slot_bitmaps, matrix=None, slot_flags=None, slot_siz
                         for (u, v) in (tuple(uv_layer.data[li].uv)
                                        for li in poly.loop_indices)]
         else:
-            loop_uvs = [(0.0, 0.0)] * len(indices)
+            width, height = (slot_sizes[slot]
+                             if slot_sizes and slot < len(slot_sizes)
+                             else (DEFAULT_UV_PIXELS, DEFAULT_UV_PIXELS))
+            loop_uvs = _planar_loop_uvs(verts_int, indices, face_normal,
+                                        shape_bounds["min"], shape_bounds["max"],
+                                        width, height)
 
         bitmap_idx = slot_bitmaps[slot] if slot < len(slot_bitmaps) else 0
 
-        if len(indices) > 4:
+        animation = animations[slot] if slot < len(animations) else None
+
+        # An animated quad is split like an n-gon: the engine's animation setup writes
+        # three UVs per polygon, and the quad path needs merge data we do not write.
+        if len(indices) > 4 or (animation is not None and len(indices) == 4):
             for i in range(1, len(indices) - 1):
                 tri = [indices[0], indices[i], indices[i + 1]]
                 tri_uvs = [loop_uvs[0], loop_uvs[i], loop_uvs[i + 1]]
@@ -1921,6 +2460,16 @@ def _extract_geometry(mesh, slot_bitmaps, matrix=None, slot_flags=None, slot_siz
             else None))
                 poly_normals.append(face_normal)
                 uv_lists.append(tri_uvs)
+                if animation is not None:
+                    animated.append({
+                        "poly": poly_index,
+                        "bitmap": bitmap_idx,
+                        "uv": [value for pair in tri_uvs for value in pair],
+                        "speed": animation["speed"],
+                        "flags": animation["flags"],
+                        "frames": _frames_in_pixels(animation["frames"],
+                                                    width, height),
+                    })
                 poly_index += 1
         else:
             polys.append(_make_poly_record(
@@ -1929,9 +2478,19 @@ def _extract_geometry(mesh, slot_bitmaps, matrix=None, slot_flags=None, slot_siz
                 else None))
             poly_normals.append(face_normal)
             uv_lists.append(loop_uvs)
+            if animation is not None:
+                animated.append({
+                    "poly": poly_index,
+                    "bitmap": bitmap_idx,
+                    "uv": [value for pair in loop_uvs for value in pair],
+                    "speed": animation["speed"],
+                    "flags": animation["flags"],
+                    "frames": _frames_in_pixels(animation["frames"],
+                                                width, height),
+                })
             poly_index += 1
 
-    return verts_int, vert_normals, polys, poly_normals, uv_lists
+    return verts_int, vert_normals, polys, poly_normals, uv_lists, animated
 
 
 def _make_poly_record(vert_indices, poly_index, bitmap_idx=0, flags=None):

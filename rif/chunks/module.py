@@ -7,6 +7,8 @@ Verified against Obchunk.cpp:
       ├─ MODACOUS  Module_Acoustics_Chunk
       ├─ VMDARRAY  VModule_Array_Chunk
       ├─ MODFLAGS  Module_Flag_Chunk           (optional)
+      ├─ AIMODMAS  AI_Module_Master_Chunk      (optional, a cluster head)
+      ├─ AIMODSLA  AI_Module_Slave_Chunk       (optional, one of its members)
       └─ MODZONE   Module_Zone_Chunk           (optional)
 
 In AvP the physics engine operates on **modules**, not on shapes. A
@@ -15,9 +17,13 @@ all go through MODULEDT. An RBOBJECT without MODULEDT is invisible to
 physics — the player falls through it and projectiles pass straight
 through, because there is no module to query.
 
-The OBJHEAD1.flags field must have bit 0x200 (OBJECT_FLAG_BASE_OBJECT)
-set for the object to participate in the module system. Without it the
-loader silently ignores MODULEDT.
+Bit 0x200 (OBJECT_FLAG_MODULE_OBJECT) is what retail writes for a module -- 12 728 of
+its 12 813 carry exactly that -- but **nothing in the loader reads it**:
+`OBJECT_FLAG_MODULE_OBJECT` appears only in its own `#define` (`OBCHUNK.HPP:13`), and 3
+retail modules carry flags 0 and still load. What decides the path is the *other* bit,
+`0x400` (`OBJECT_FLAG_PLACED_OBJECT`): an object carrying it is read as a placed object
+and its `MODULEDT` is never used (`Projload.cpp:1896`, `:1999`, `:2078`,
+`chnkload.cpp:802`). Retail has 2 such objects, and in them the module data is dead.
 """
 import struct
 
@@ -92,6 +98,39 @@ class VModuleArrayChunk(Chunk):
             idx, branch, flags, spare = item
             buf += struct.pack("<4i", idx, branch, flags, spare)
         return bytes(buf)
+
+
+class AIModuleMasterChunk(Chunk):
+    """AIMODMAS — this module is the head of an AI cluster.
+
+    The payload is empty: the chunk exists only to say that the module may be named
+    as a master by `AIMODSLA`. Its slaves make one `AIMODULE`, so the AI sees one
+    node instead of one per box (`Projload.cpp:2169-2198`).
+    """
+
+    identifier = "AIMODMAS"
+
+    def payload(self) -> bytes:
+        """Serialise the empty payload: the chunk is a flag."""
+        return b""
+
+
+class AIModuleSlaveChunk(Chunk):
+    """AIMODSLA — this module belongs to the AI cluster of another module.
+
+    The payload is the master's `index_num`. The loader turns it into
+    `AI_Module_Master_Chunk::ModuleList`, and a number that names something which is
+    not a master is dropped without a word (`wpchunk.cpp:540-570`).
+    """
+
+    identifier = "AIMODSLA"
+
+    def __init__(self, master_index: int):
+        self.master_index = int(master_index)
+
+    def payload(self) -> bytes:
+        """Serialise the master's object index."""
+        return struct.pack("<i", self.master_index)
 
 
 class ModuleAcousticsChunk(Chunk):
