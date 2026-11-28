@@ -2591,39 +2591,131 @@ def _has_generators():
 def _ai_cluster_problems(context, objs):
     """Return what is wrong with the scene's AI clusters, worst first.
 
-    Every mistake here is silent in the game: the loader drops a slave it cannot
-    resolve (`wpchunk.cpp:540-570`), so the level loads and behaves as if no cluster
-    had been asked for at all.
+    The master is stored by name, so a rename or a deletion leaves a name that matches
+    nothing. The loader drops such a slave without a word (`wpchunk.cpp:540-570`), which
+    means the level loads and behaves as if no cluster had been asked for -- so this is
+    the only place the author finds out.
+    """
+    from .placeables import PLACEABLE_PROP, is_ai_cluster_module
+
+    exported = {obj.name: obj for obj in objs}
+    in_scene = {obj.name: obj for obj in context.scene.objects}
+    problems = []
+
+    for obj in objs:
+        wanted = (getattr(obj, "rif_ai_master", "") or "").strip()
+        if not wanted:
+            continue
+        if wanted == obj.name:
+            problems.append(
+                f"{obj.name!r} names itself as its AI cluster master, which the "
+                f"loader refuses")
+            continue
+
+        master = in_scene.get(wanted)
+        if master is None:
+            problems.append(
+                f"{obj.name!r} names {wanted!r} as its AI cluster master, and no "
+                f"object of this scene has that name. The link is dropped without a "
+                f"word and the module stays its own AI node")
+            continue
+        if wanted not in exported:
+            problems.append(
+                f"{obj.name!r} names {wanted!r} as its AI cluster master, but that "
+                f"object is not exported as a module")
+            continue
+        if not is_ai_cluster_module(master):
+            why = ("a placeable" if master.get(PLACEABLE_PROP) is not None
+                   else "a child of a door or of a fragmenting object"
+                   if getattr(master, "parent", None) is not None
+                   else "not a module")
+            problems.append(
+                f"{obj.name!r} names {wanted!r} as its AI cluster master, but that "
+                f"object cannot be a module: it is {why}")
+            continue
+        head_of_master = (getattr(master, "rif_ai_master", "") or "").strip()
+        if head_of_master:
+            problems.append(
+                f"{obj.name!r} names {wanted!r} as its AI cluster master, but "
+                f"{wanted!r} is itself a slave of {head_of_master!r}. A cluster head "
+                f"cannot be a member, and the engine would drop the link")
+
+    return problems
+
+
+def _visibility_link_problems(context, objs, hierarchy):
+    """Return what is wrong with the Links lists, worst first.
+
+    `VMDARRAY` is the visibility script the engine runs for a module, and the exporter
+    builds it from these names. A name that no longer matches a module is dropped
+    silently (`_visibility_links`), so a stale entry costs the author a room that never
+    draws from its neighbour, with nothing in the level to point at the cause.
     """
     from .placeables import PLACEABLE_PROP
+    from .rif.ai_clusters import master_map, node_of
 
-    index_of = {obj.name: position for position, obj in enumerate(objs)}
+    exported = {obj.name for obj in objs}
+    in_scene = {obj.name: obj for obj in context.scene.objects}
+    master_of = master_map(objs)
+    # `_build_hierarchy` returns None when nothing is parented, so the Outliner test
+    # below has to treat that as "no neighbours" rather than as an error.
+    hierarchy = hierarchy or {}
     problems = []
+
+    # Links are made symmetric by `_visibility_links`, so a module named by someone
+    # else already has visibility even with an empty list of its own. Checking only the
+    # outgoing list would warn about every module on the far side of a one-way entry.
+    named_by_someone = set()
     for obj in objs:
-        master = getattr(obj, "rif_ai_master", None)
-        if master is None:
-            continue
-        if master is obj:
+        for link in getattr(obj, "rif_module_links", ()):
+            name = (link.target_name or "").strip()
+            if name:
+                named_by_someone.add(name)
+
+    for obj in objs:
+        seen = set()
+        for link in getattr(obj, "rif_module_links", ()):
+            name = (link.target_name or "").strip()
+            if not name:
+                continue
+            if name in seen:
+                problems.append(
+                    f"{obj.name!r} lists {name!r} twice. The file would carry a "
+                    f"duplicate entry, which retail also does, so this is tidying "
+                    f"rather than a fault")
+                continue
+            seen.add(name)
+
+            other = in_scene.get(name)
+            if other is None:
+                problems.append(
+                    f"{obj.name!r} links to {name!r}, which is not in the scene. "
+                    f"The link is dropped without a word and the module loses that "
+                    f"part of its visibility")
+            elif name not in exported:
+                problems.append(
+                    f"{obj.name!r} links to {name!r}, which is not exported as a "
+                    f"module"
+                    + (" (it is a placeable)" if other.get(PLACEABLE_PROP) else "")
+                    + ". The engine would never see the link")
+            elif ((getattr(other, "rif_ai_master", "") or "").strip()
+                  and node_of(master_of, objs.index(other))
+                  != node_of(master_of, objs.index(obj))):
+                problems.append(
+                    f"{obj.name!r} links to {name!r}, which belongs to another AI "
+                    f"cluster. Visibility is per module, so the link works, but the "
+                    f"AI already treats that cluster as one room")
+
+        # No list entry and no Outliner neighbour: the module sees only itself. Legal,
+        # and a module that is genuinely alone should stay that way -- but it is also
+        # what an unfinished level looks like.
+        if (not seen and obj.name not in named_by_someone
+                and obj.name not in hierarchy
+                and not any(parent == obj.name for parent in hierarchy.values())):
             problems.append(
-                f"{obj.name!r} is its own AI cluster master, which the loader "
-                f"refuses")
-        elif master.name not in index_of:
-            problems.append(
-                f"{obj.name!r} names {master.name!r} as its AI cluster master, but "
-                f"that object is not exported as a module: the engine would drop the "
-                f"link without a word")
-        elif master.get(PLACEABLE_PROP) is not None:
-            problems.append(
-                f"{obj.name!r} names {master.name!r} as its AI cluster master, but "
-                f"that object is a placeable and not a module")
-        elif getattr(master, "rif_ai_master", None) is not None:
-            head = master.rif_ai_master
-            problems.append(
-                f"{obj.name!r} names {master.name!r} as its AI cluster master, but "
-                f"{master.name!r} is itself a slave"
-                + (f" of {head.name!r}" if head is not None else "")
-                + f". A cluster head cannot be a member, and the engine would drop "
-                  f"the link")
+                f"{obj.name!r} has no visibility links and no Outliner neighbours, "
+                f"so it is drawn only while the player stands inside it")
+
     return problems
 
 
@@ -3138,6 +3230,8 @@ class RIF_OT_validate_level(bpy.types.Operator):
         problems.extend(_module_layout_problems(objs, hierarchy,
                                               visibility))
         problems.extend(_ai_cluster_problems(context, objs))
+        problems.extend(_visibility_link_problems(context, objs,
+                                                  hierarchy))
         problems.extend(_sound_layout_problems(context))
         problems.extend(_waypoint_layout_problems(context))
         problems.extend(_fmv_screen_problems(objs))
