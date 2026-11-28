@@ -714,7 +714,7 @@ class RIF_AddonPreferences(bpy.types.AddonPreferences):
     )
 
     keep_packed: BoolProperty(
-        name="Pack Images Into .blend",
+        name="Pack Images into .blend",
         description=(
             "Store the game textures inside the .blend file. On: the file is "
             "self-contained but larger. Off: the .blend references the PNGs "
@@ -2608,20 +2608,20 @@ def _ai_cluster_problems(context, objs):
             continue
         if wanted == obj.name:
             problems.append(
-                f"{obj.name!r} names itself as its AI cluster master, which the "
+                f"{obj.name!r} names itself as its cluster head, which the "
                 f"loader refuses")
             continue
 
         master = in_scene.get(wanted)
         if master is None:
             problems.append(
-                f"{obj.name!r} names {wanted!r} as its AI cluster master, and no "
+                f"{obj.name!r} names {wanted!r} as its cluster head, and no "
                 f"object of this scene has that name. The link is dropped without a "
                 f"word and the module stays its own AI node")
             continue
         if wanted not in exported:
             problems.append(
-                f"{obj.name!r} names {wanted!r} as its AI cluster master, but that "
+                f"{obj.name!r} names {wanted!r} as its cluster head, but that "
                 f"object is not exported as a module")
             continue
         if not is_ai_cluster_module(master):
@@ -2630,13 +2630,13 @@ def _ai_cluster_problems(context, objs):
                    if getattr(master, "parent", None) is not None
                    else "not a module")
             problems.append(
-                f"{obj.name!r} names {wanted!r} as its AI cluster master, but that "
+                f"{obj.name!r} names {wanted!r} as its cluster head, but that "
                 f"object cannot be a module: it is {why}")
             continue
         head_of_master = (getattr(master, "rif_ai_master", "") or "").strip()
         if head_of_master:
             problems.append(
-                f"{obj.name!r} names {wanted!r} as its AI cluster master, but "
+                f"{obj.name!r} names {wanted!r} as its cluster head, but "
                 f"{wanted!r} is itself a slave of {head_of_master!r}. A cluster head "
                 f"cannot be a member, and the engine would drop the link")
 
