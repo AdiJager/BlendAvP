@@ -25,10 +25,10 @@ def master_map(objs):
     index_of = {obj.name: position for position, obj in enumerate(objs)}
     master_of = {}
     for position, obj in enumerate(objs):
-        master = getattr(obj, "rif_ai_master", None)
-        if master is None:
+        wanted = (getattr(obj, "rif_ai_master", "") or "").strip()
+        if not wanted:
             continue
-        target = index_of.get(master.name)
+        target = index_of.get(wanted)
         if target is None or target == position:
             continue
         master_of[position] = target

@@ -2461,16 +2461,96 @@ def _adjmdlep_entries(data):
     return result
 
 
+@test
+def test_visibility_link_to_a_missing_module_is_reported():
+    """A Links entry naming a module that is gone is an error, not a silent drop.
+
+    `_visibility_links` keeps only names that still match an exported module
+    (`operators.py:2838`), so a renamed or deleted module costs the author a room that
+    never draws from its neighbour. The validator has to be the thing that says so.
+    """
+    first, second = _cubes_at([(0.0, 0.0, 0.0), (1.0, 0.0, 0.0)])
+    second.rif_ai_master = ""   # no cluster: this test is about visibility
+    _ensure_link_properties()
+    operators = load_operators()
+    link = first.rif_module_links.add()
+    link.target_name = second.name
+    link = first.rif_module_links.add()
+    link.target_name = "Room_That_Was_Deleted"
+
+    objs = operators._gather_meshes(bpy.context, False)
+    hierarchy = operators._build_hierarchy(objs, "OUTLINER")
+    problems = operators._visibility_link_problems(bpy.context, objs, hierarchy)
+    assert any("Room_That_Was_Deleted" in problem for problem in problems), problems
+    # The link that does resolve must not be reported, and neither must the module on
+    # the far side of it: `_visibility_links` makes the pair symmetric.
+    assert not any(second.name in problem for problem in problems), problems
+    print(f"    zgloszono {len(problems)} problem(ow), m.in. martwy link")
+
+
+def _ensure_link_properties():
+    """Give `bpy.types.Object` the Links collection the addon normally registers."""
+    if hasattr(bpy.types.Object, "rif_module_links"):
+        return
+
+    class _TestModuleLink(bpy.types.PropertyGroup):
+        """Stand-in for the addon's link entry, which the panel edits by name."""
+
+        target_name: bpy.props.StringProperty()
+
+    bpy.utils.register_class(_TestModuleLink)
+    bpy.types.Object.rif_module_links = bpy.props.CollectionProperty(
+        type=_TestModuleLink)
+
+
+def _ensure_module_stub_properties():
+    """Register the module properties the cluster filter reads.
+
+    The harness imports the package instead of enabling the addon, so these do not
+    exist; a stand-in with the same name and default is enough for the filter.
+    """
+    if not hasattr(bpy.types.Object, "rif_object_type"):
+        bpy.types.Object.rif_object_type = bpy.props.StringProperty(
+            default="MODULE")
+    if not hasattr(bpy.types.Object, "rif_module_door"):
+        bpy.types.Object.rif_module_door = bpy.props.BoolProperty(default=False)
+    if not hasattr(bpy.types.Object, "rif_fragments"):
+        bpy.types.Object.rif_fragments = bpy.props.BoolProperty(default=False)
+
+
+@test
+def test_ai_cluster_master_is_a_name_and_a_dead_name_is_reported():
+    """The master is stored by name, and a name that matches no module is an error.
+
+    A name is what makes the field cheap -- the pointer's dropdown listed every object
+    in the .blend and hung the viewport -- and a dead name is what it costs: the loader
+    drops such a slave without a word, so the validator has to say it.
+    """
+    _ensure_module_stub_properties()
+    first, second = _cubes_at([(0.0, 0.0, 0.0), (1.0, 0.0, 0.0)])
+    operators = load_operators()
+
+    second.rif_ai_master = first.name
+    objs = operators._gather_meshes(bpy.context, False)
+    problems = operators._ai_cluster_problems(bpy.context, objs)
+    assert not problems, f"a valid cluster reported problems: {problems}"
+
+    second.rif_ai_master = "Module_That_Was_Deleted"
+    problems = operators._ai_cluster_problems(bpy.context, objs)
+    assert any("Module_That_Was_Deleted" in problem for problem in problems), problems
+    print(f"    martwa nazwa zgloszona: {problems[0][:60]}...")
+
+
 def _ensure_ai_master_property():
-    """Give `bpy.types.Object` the cluster pointer the addon normally registers.
+    """Give `bpy.types.Object` the cluster field the addon normally registers.
 
     The tests import the package by path instead of enabling the addon, so none of the
     `rif_*` properties exist. Production code reads them with `getattr` and a default,
-    which is why that never mattered; a pointer has to be set, so it has to exist.
+    which is why that never mattered; a value has to be set, so the field has to exist.
+    It holds the master's NAME, like the Links list.
     """
     if not hasattr(bpy.types.Object, "rif_ai_master"):
-        bpy.types.Object.rif_ai_master = bpy.props.PointerProperty(
-            type=bpy.types.Object)
+        bpy.types.Object.rif_ai_master = bpy.props.StringProperty(default="")
 
 
 def _waypoint_marker(name, location, size=0.4):
@@ -2505,7 +2585,7 @@ def test_ai_master_chunk_is_a_flag():
     (`wpchunk.cpp:398-410`) -- so anything in the payload would be a made-up field.
     """
     member, head = _cubes_at([(0.0, 0.0, 0.0), (1.0, 0.0, 0.0)])
-    member.rif_ai_master = head
+    member.rif_ai_master = head.name
     data = build_rif_level([member, head], "lvl")
     masters = _all_chunk_payloads(data, "AIMODMAS")
     assert len(masters) == 1, masters
@@ -2521,7 +2601,7 @@ def test_ai_slave_names_the_master_index():
     slave's position -- would write 0 and be caught.
     """
     member, head = _cubes_at([(0.0, 0.0, 0.0), (1.0, 0.0, 0.0)])
-    member.rif_ai_master = head
+    member.rif_ai_master = head.name
     data = build_rif_level([member, head], "lvl")
     slaves = _all_chunk_payloads(data, "AIMODSLA")
     assert len(slaves) == 1, slaves
@@ -2546,7 +2626,9 @@ def test_ai_cluster_drops_entry_points_inside_it():
     first, second, outside = _cubes_at(
         [(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 0.0, 1.0)])
     _ensure_ai_master_property()
-    second.rif_ai_master = first
+    _ensure_module_stub_properties()
+    _ensure_link_properties()
+    second.rif_ai_master = first.name
     data = build_rif_level([first, second, outside], "lvl")
     entries = _adjmdlep_entries(data)
     assert len(entries) == 3, entries
@@ -2568,7 +2650,7 @@ def test_ai_cluster_merges_waypoints_on_the_master():
     carries one, and 279 of its 285 masters do.
     """
     first, second = _cubes_at([(0.0, 0.0, 0.0), (1.2, 0.0, 0.0)])
-    second.rif_ai_master = first
+    second.rif_ai_master = first.name
     _waypoint_marker("WP_A", (0.0, 0.0, 0.0))
     _waypoint_marker("WP_B", (1.2, 0.0, 0.0))
     operators = load_operators()
@@ -2591,8 +2673,8 @@ def test_ai_cluster_refuses_a_slave_as_master():
     """A chain is reported, because the engine would drop the second link silently."""
     first, second, third = _cubes_at(
         [(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (2.0, 0.0, 0.0)])
-    second.rif_ai_master = first
-    third.rif_ai_master = second          # second is already a slave
+    second.rif_ai_master = first.name
+    third.rif_ai_master = second.name     # second is already a slave
     operators = load_operators()
     problems = operators._ai_cluster_problems(bpy.context, [first, second, third])
     assert any("itself a slave" in problem for problem in problems), problems

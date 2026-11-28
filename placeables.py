@@ -47,6 +47,36 @@ PLACEABLE_PROP = "rif_placeable"
 MARKER_PROP = "rif_marker_type"
 PLAYER_START_MARKER = "PLAYER_START"
 
+
+def is_ai_cluster_module(obj):
+    """Return whether `obj` may head or join an AI cluster.
+
+    Used as the `poll` of `rif_ai_master`, so the pointer cannot be aimed at a waypoint
+    marker, a door's morph leaf or a fragment piece -- none of which is a module the
+    engine could put in `MODULEDT`.
+
+    The three exclusions are the exporter's own rules: a waypoint carries
+    `rif_placeable`; a door's first mesh child becomes `SHPMORPH`
+    (`builder.py:488-494`); a mesh child of an object with `rif_fragments` becomes a
+    piece of `SHPFRAGS` (`builder.py:648`).
+    """
+    if obj is None or getattr(obj, "type", None) != "MESH":
+        return False
+    if obj.get(PLACEABLE_PROP) is not None:
+        return False
+    if getattr(obj, "rif_object_type", "") != "MODULE":
+        return False
+    if not obj.data.polygons:
+        return False
+    parent = getattr(obj, "parent", None)
+    if parent is not None:
+        if getattr(parent, "rif_module_door", False):
+            return False
+        if getattr(parent, "rif_fragments", False):
+            return False
+    return True
+
+
 # Categories, in menu order.
 CAT_MODULE = "MODULE"
 CAT_PLAYER_START = "PLAYER_START"
@@ -2000,21 +2030,31 @@ class RIF_PT_module(bpy.types.Panel):
             box.prop(obj, "rif_module_airduct")
             box.prop(obj, "rif_module_stairs")
 
-            master = obj.rif_ai_master
-            if master is not None:
-                box.label(text=f"AI cluster: slave of {master.name}", icon="LINKED")
+            wanted = (obj.rif_ai_master or "").strip()
+            master = context.scene.objects.get(wanted) if wanted else None
+            if wanted and master is None:
+                box.label(text=f"AI cluster: no object named {wanted!r}", icon="ERROR")
+            elif master is not None and not is_ai_cluster_module(master):
+                box.label(text=f"AI cluster: {wanted!r} is not a module",
+                          icon="ERROR")
+            elif master is not None:
+                box.label(text=f"AI cluster: slave of {wanted}", icon="LINKED")
                 box.label(text="Its waypoints are written on the master",
                           icon="INFO")
             else:
                 members = sum(1 for other in context.scene.objects
-                              if getattr(other, "rif_ai_master", None) is obj)
+                              if (other.rif_ai_master or "").strip() == obj.name
+                              and is_ai_cluster_module(other))
                 if members:
                     box.label(text=f"AI cluster: head of {members} module(s)",
                               icon="LINKED")
                 else:
                     box.label(text="AI cluster: none (its own AI node)",
                               icon="INFO")
-            box.prop(obj, "rif_ai_master")
+            # A search over the scene's objects rather than a pointer: the pointer's
+            # dropdown listed the whole .blend and rebuilding it hung the viewport.
+            box.prop_search(obj, "rif_ai_master", context.scene, "objects",
+                            text="Master")
 
             box.label(text="These change how bots move, not how it looks",
                       icon="INFO")
@@ -4013,18 +4053,17 @@ def register_placeables():
         name="Fog",
         description="Fog fills this module",
         default=False)
-    bpy.types.Object.rif_ai_master = bpy.props.PointerProperty(
+    bpy.types.Object.rif_ai_master = bpy.props.StringProperty(
         name="AI cluster master",
         description=(
-            "The module whose AI cluster this one belongs to. A cluster is several "
-            "modules the engine treats as ONE AI node: one entry in its navigation "
-            "graph, one waypoint list, one set of entry points to its neighbours. "
-            "Leave it empty and this module is its own node, which is what 92% of "
-            "retail objects are. The waypoints of every member are written into the "
-            "master's chunk, because the engine reads a slave's own WAYPOINT and "
-            "then discards it. The airduct flag is read from the master only, so a "
-            "slave's flag does nothing"),
-        type=bpy.types.Object)
+            "Name of the module whose AI cluster this one belongs to. A cluster is "
+            "several modules the engine treats as ONE AI node: one entry in its "
+            "navigation graph, one waypoint list, one set of entry points to its "
+            "neighbours. Leave it empty and this module is its own node, which is what "
+            "92% of retail objects are. Stored by name, like the Links list, so a "
+            "renamed or deleted master leaves a stale entry: the panel and Validate "
+            "Level both report it"),
+        default="")
     bpy.types.Object.rif_module_airduct = bpy.props.BoolProperty(
         name="Air duct",
         description=(
