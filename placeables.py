@@ -566,11 +566,11 @@ class RIF_PlaceableSettings(bpy.types.PropertyGroup):
             "Pitch shift in 1/1536ths of an octave: 128 units is one semitone"),
         default=0, min=-100000, max=100000)
     sound_not_at_start: bpy.props.BoolProperty(
-        name="Not playing at start",
+        name="Not Playing at Start",
         description="Sets flag 0x1: the emitter stays silent until triggered",
         default=False)
     sound_no_loop: bpy.props.BoolProperty(
-        name="No loop",
+        name="No Loop",
         description="Sets flag 0x2: play once rather than repeating",
         default=False)
     mission: bpy.props.EnumProperty(
@@ -598,14 +598,14 @@ class RIF_PlaceableSettings(bpy.types.PropertyGroup):
             "'Error setting up path' and asserts"),
         items=lambda self, context: _patrol_items(self, context))
     objective_description: bpy.props.IntProperty(
-        name="Description text",
+        name="Description Text",
         description=(
             "Index into the game's own english.txt, 1-based. 0 means blank, "
             "which is what every retail level uses -- the level's text comes "
             "from its mission file, not from the level"),
         default=0, min=0, max=449)
     objective_complete: bpy.props.IntProperty(
-        name="Complete text",
+        name="Complete Text",
         description="Index into english.txt for the completion message; 0 is blank",
         default=0, min=0, max=449)
     objective_order: bpy.props.IntProperty(
@@ -634,7 +634,7 @@ class RIF_PlaceableSettings(bpy.types.PropertyGroup):
             "whole seconds: one, two, three, five. Ignored by Wait and Toggle"),
         default=2.0, min=0.0, max=600.0)
     switch_rest_on: bpy.props.BoolProperty(
-        name="On at rest",
+        name="On at Rest",
         description=(
             "Where the switch sits before anything acts on it. Off in 689 of "
             "the game's 690 switches"),
@@ -648,7 +648,7 @@ class RIF_PlaceableSettings(bpy.types.PropertyGroup):
             "0, 62 and 70, so 0 is a legal value and means it fires at once"),
         default=70, min=0, max=100000)
     message_string: bpy.props.IntProperty(
-        name="Text number",
+        name="Text Number",
         description=(
             "Index into the game's own english.txt, counting from the level "
             "messages, 1-based. The engine insists on 1 to 449, so 0 is not a "
@@ -656,7 +656,7 @@ class RIF_PlaceableSettings(bpy.types.PropertyGroup):
             "an assertion. The game's text file lists what each number says"),
         default=1, min=1, max=449)
     message_shown_at_start: bpy.props.BoolProperty(
-        name="Armed at start",
+        name="Armed at Start",
         description=(
             "Whether the message starts active. This does NOT display it: a "
             "message has no per-frame behaviour at all (it appears in "
@@ -721,25 +721,25 @@ class RIF_PlaceableSettings(bpy.types.PropertyGroup):
             "can play is a file an emitter can play"),
         items=lambda self, context: _sound_items(self, context))
     particle_sound_inner: bpy.props.FloatProperty(
-        name="Sound inner (m)",
+        name="Sound Inner (m)",
         description=(
             "Distance at which the sound is at full volume. Retail's sparks "
             "use 1.25 m and its steam 0"),
         default=0.0, min=0.0, max=600.0)
     particle_sound_outer: bpy.props.FloatProperty(
-        name="Sound outer (m)",
+        name="Sound Outer (m)",
         description=(
             "Distance at which it falls silent. Retail is consistent here: "
             "18.75 m for every emitter in the game"),
         default=18.75, min=0.0, max=600.0)
     particle_sound_loop: bpy.props.BoolProperty(
-        name="Sound loops",
+        name="Sound Loops",
         description=(
             "Repeat while the emitter runs. 503 of the game's 1135 indexed "
             "sounds loop -- steam, fans and lifts do, switches do not"),
         default=True)
     mix_pulse_marine: bpy.props.IntProperty(
-        name="Pulse rifle",
+        name="Pulse Rifle",
         description=(
             "Relative chance of a marine with this weapon. The engine rolls "
             "against the sum of all fifteen weights, so only the proportions "
@@ -767,7 +767,7 @@ class RIF_PlaceableSettings(bpy.types.PropertyGroup):
             "matter -- 1 and 2 behave like 10 and 20"),
         default=0, min=0, max=1000)
     mix_grenade_marine: bpy.props.IntProperty(
-        name="Grenade launcher",
+        name="Grenade Launcher",
         description=(
             "Relative chance of a marine with this weapon. The engine rolls "
             "against the sum of all fifteen weights, so only the proportions "
@@ -830,13 +830,13 @@ class RIF_PlaceableSettings(bpy.types.PropertyGroup):
             "sometimes survive"),
         default=0, min=0, max=100000)
     death_starts_on: bpy.props.BoolProperty(
-        name="On at start",
+        name="On at Start",
         description=(
             "Active when the level loads. Off means the volume does nothing "
             "until a switch turns it on -- 46 of the 57 retail volumes start on"),
         default=True)
     death_collision_required: bpy.props.BoolProperty(
-        name="Needs contact",
+        name="Needs Contact",
         description=(
             "Only harm things that are touching something. Leave this OFF for "
             "a pit: the engine skips anything that did not collide this frame, "
@@ -864,7 +864,7 @@ class RIF_PlaceableSettings(bpy.types.PropertyGroup):
         max=1000,
     )
     object_heavy: bpy.props.BoolProperty(
-        name="Too heavy to move",
+        name="Too Heavy to Move",
         description=(
             "Sets flag 0x10. Retail uses it on furniture of 1000 g and above"),
         default=False,
@@ -1031,7 +1031,7 @@ class RIF_PlaceableSettings(bpy.types.PropertyGroup):
         max=255,
     )
     film: bpy.props.IntProperty(
-        name="Film number",
+        name="Film Number",
         description=(
             "A cutscene to play on the level's FMV screens, as the number of "
             "FMVs/message<N>.smk. The number is the message index, because the "
@@ -1098,7 +1098,7 @@ class RIF_PlaceableSettings(bpy.types.PropertyGroup):
         default=False,
     )
     excluded_hard: bpy.props.BoolProperty(
-        name="Not on hard difficulty",
+        name="Not on Hard Difficulty",
         description=(
             "AVPGENFLAG_NOTDIFFICULTY*. Retail uses the three difficulty bits "
             "to thin out enemies on easier settings; this is a starter toggle"
@@ -1111,7 +1111,7 @@ class RIF_PlaceableSettings(bpy.types.PropertyGroup):
     # bit can never be climbed (`Bh_waypt.c:895`). They implied an authoring the
     # exporter never did, so they are gone.
     patrol_closed: bpy.props.BoolProperty(
-        name="Closed loop",
+        name="Closed Loop",
         description=(
             "PathFlag_LoopPath. When off the patrol path is walked back and "
             "forth rather than looped"
@@ -1183,7 +1183,7 @@ class RIF_PlaceableSettings(bpy.types.PropertyGroup):
         default=True,
     )
     use_own_rate: BoolProperty(
-        name="Use own rate",
+        name="Use Own Rate",
         description=(
             "AVPGENFLAG_USEOWNRATE. This generator keeps its own speed instead "
             "of the level's NPCs per minute, and climbs by its own increase. "
@@ -1191,7 +1191,7 @@ class RIF_PlaceableSettings(bpy.types.PropertyGroup):
         default=False,
     )
     own_rate: IntProperty(
-        name="NPCs per minute",
+        name="NPCs per Minute",
         description=(
             "GenerationRate for this generator alone. The engine stores it "
             "multiplied by 100, which the exporter does when writing it "
@@ -1199,21 +1199,21 @@ class RIF_PlaceableSettings(bpy.types.PropertyGroup):
         default=4, min=0, max=100,
     )
     own_rate_increase: IntProperty(
-        name="Increase per minute",
+        name="Increase per Minute",
         description=(
             "How much the rate climbs every 60 seconds while Use own rate is on "
             "(BH_GENER.C:194-205)"),
         default=2, min=0, max=100,
     )
     use_own_limit: BoolProperty(
-        name="Use own NPC limit",
+        name="Use Own NPC Limit",
         description=(
             "AVPGENFLAG_USEOWNLIMIT. This generator stops at its own number of "
             "creatures instead of the level's Max NPCs"),
         default=False,
     )
     own_max_npcs: IntProperty(
-        name="Max alive",
+        name="Max Alive",
         description=(
             "How many creatures this generator may keep alive at once. Read "
             "only when Use own NPC limit is on"),
@@ -2026,7 +2026,7 @@ class RIF_PT_module(bpy.types.Panel):
             box.prop(obj, "rif_module_fog")
 
             box = layout.box()
-            box.label(text="AI navigation", icon="OUTLINER_OB_ARMATURE")
+            box.label(text="AI Navigation", icon="OUTLINER_OB_ARMATURE")
             box.prop(obj, "rif_module_airduct")
             box.prop(obj, "rif_module_stairs")
 
@@ -2125,7 +2125,7 @@ class RIF_PT_module(bpy.types.Panel):
                 # one is chosen, so the panel names the state instead of
                 # showing a bit.
                 acts = box.box()
-                acts.label(text="When operated", icon="PLAY")
+                acts.label(text="Actions", icon="PLAY")
                 state_one = obj.rif_switch_press_state
                 first, second = (pressed, released) if state_one \
                     else (released, pressed)
@@ -2224,7 +2224,7 @@ class RIF_PT_module(bpy.types.Panel):
                     inner.prop(obj, "rif_trigger_state",
                                text=f"Send state 1 ({pressed})")
             box = layout.box()
-            box.label(text="Platform lift", icon="SORT_ASC")
+            box.label(text="Platform Lift", icon="SORT_ASC")
             box.prop(obj, "rif_module_plat_lift")
             if getattr(obj, "rif_module_plat_lift", False):
                 inner = box.box()
@@ -2465,37 +2465,37 @@ bpy.types.Object.rif_light_on_off_type = bpy.props.EnumProperty(
     ), default="0")
 
 bpy.types.Object.rif_light_on_at_start = bpy.props.BoolProperty(
-    name="On at start",
+    name="On at Start",
     description="The lamp is lit when the level loads", default=True)
 
 bpy.types.Object.rif_light_fade_up_ms = bpy.props.IntProperty(
-    name="Fade up",
+    name="Fade Up",
     description="Milliseconds to reach full brightness", default=0,
     min=0, soft_max=10000)
 
 bpy.types.Object.rif_light_fade_down_ms = bpy.props.IntProperty(
-    name="Fade down",
+    name="Fade Down",
     description="Milliseconds to reach the off color", default=0,
     min=0, soft_max=10000)
 
 bpy.types.Object.rif_light_on_ms = bpy.props.IntProperty(
-    name="On for",
+    name="On For",
     description="Milliseconds lit in a blink cycle", default=0,
     min=0, soft_max=10000)
 
 bpy.types.Object.rif_light_off_ms = bpy.props.IntProperty(
-    name="Off for",
+    name="Off For",
     description="Milliseconds dark in a blink cycle", default=0,
     min=0, soft_max=10000)
 
 bpy.types.Object.rif_light_start_ms = bpy.props.IntProperty(
-    name="Start delay",
+    name="Start Delay",
     description="Milliseconds before the light starts", default=0,
     min=0, soft_max=10000)
 
 # ---- the corona is a surface, not an object ----------------------------
 bpy.types.Material.rif_material_light_corona = bpy.props.BoolProperty(
-    name="Light corona",
+    name="Light Corona",
     description=(
         "Draw the polygons using this material as a light flare: a billboard "
         "that turns to face the camera and scales with distance. Its position "
@@ -2531,7 +2531,7 @@ bpy.types.Object.rif_switch_target = bpy.props.PointerProperty(
     type=bpy.types.Object)
 
 bpy.types.Object.rif_switch_press_state = bpy.props.BoolProperty(
-    name="Press sends state 1",
+    name="Press Sends State 1",
     description=(
         "The state bit sent when the lever is pressed. The release always "
         "sends the opposite. 0 and 1 are not off and on: each target reads "
@@ -2539,7 +2539,7 @@ bpy.types.Object.rif_switch_press_state = bpy.props.BoolProperty(
     default=False)
 
 bpy.types.Object.rif_switch_extra = bpy.props.IntProperty(
-    name="Extra info",
+    name="Extra Info",
     description=("The bits above the state bit. Carried to the target "
                  "unchanged; 0 in every retail switch"),
     default=0, min=0, soft_max=255)
@@ -2569,17 +2569,17 @@ bpy.types.Object.rif_switch_security = bpy.props.IntProperty(
     default=0, min=0, max=255)
 
 bpy.types.Object.rif_switch_starts_on = bpy.props.BoolProperty(
-    name="Starts on",
+    name="Starts On",
     description="The switch begins in its unusual state", default=False)
 
 bpy.types.Object.rif_switch_off_same = bpy.props.BoolProperty(
-    name="Release sends the same",
+    name="Release Sends the Same",
     description=("Send the same request on release instead of the opposite. "
                  "BinSwitchFlag_OffMessageSame"),
     default=False)
 
 bpy.types.Object.rif_switch_off_none = bpy.props.BoolProperty(
-    name="Release sends nothing",
+    name="Release Sends Nothing",
     description="Send no request on release. BinSwitchFlag_OffMessageNone",
     default=False)
 
@@ -2597,13 +2597,13 @@ bpy.types.Object.rif_integrity = bpy.props.IntProperty(
     default=1, min=1, soft_max=100)
 
 bpy.types.Object.rif_trigger_on_destroy = bpy.props.BoolProperty(
-    name="Notify when destroyed",
+    name="Notify When Destroyed",
     description=("Send the request below once the object is destroyed. "
                  "1388 shipped objects do"),
     default=False)
 
 bpy.types.Object.rif_trigger_on_pickup = bpy.props.BoolProperty(
-    name="Notify when picked up",
+    name="Notify When Picked Up",
     description=("Send the request below when the object is picked up. "
                  "703 shipped objects do"),
     default=False)
@@ -2624,13 +2624,13 @@ bpy.types.Object.rif_trigger_target = bpy.props.PointerProperty(
     type=bpy.types.Object)
 
 bpy.types.Object.rif_trigger_state = bpy.props.BoolProperty(
-    name="Send state 1",
+    name="Send State 1",
     description=("The state bit of the request. Its meaning depends on the "
                  "target, so the panel names the action instead"),
     default=False)
 
 bpy.types.Object.rif_pickup = bpy.props.BoolProperty(
-    name="Is a pickup",
+    name="Is a Pickup",
     description=(
         "The player can pick this up by touching it. What happens then is "
         "decided by the kind and subtype, not by the trigger"),
@@ -2688,7 +2688,7 @@ bpy.types.Object.rif_object_type = bpy.props.EnumProperty(
 # and PlatLift (54). It belongs to the object rather than to the strategy, so
 # the panel groups it with the object instead of with a behaviour.
 bpy.types.Object.rif_track_enabled = bpy.props.BoolProperty(
-    name="Has a track",
+    name="Has a Track",
     description=(
         "Give this object a track. Track, TrackDestruct, Fan and PlatLift "
         "all read it, and Fan does not merely misbehave without one: "
@@ -2696,7 +2696,7 @@ bpy.types.Object.rif_track_enabled = bpy.props.BoolProperty(
     default=False)
 
 bpy.types.Object.rif_track_end = bpy.props.PointerProperty(
-    name="End point",
+    name="End Point",
     description=(
         "An empty marking where the movement stops. Leave it unset and the "
         "track does not move -- which is what 481 of the 1312 retail "
@@ -2731,19 +2731,19 @@ bpy.types.Object.rif_fan_strength = bpy.props.FloatProperty(
     default=1.0, min=-10.0, max=10.0, precision=2)
 
 bpy.types.Object.rif_fan_speed_seconds = bpy.props.FloatProperty(
-    name="Spin up",
+    name="Spin Up",
     description=(
         "Seconds to reach full speed. Every retail fan uses 10. Stored as "
         "16.16 seconds, which is why the file holds 655360 for this value"),
     default=10.0, min=0.1, soft_max=60.0, precision=2)
 
 bpy.types.Object.rif_fan_slow_seconds = bpy.props.FloatProperty(
-    name="Spin down",
+    name="Spin Down",
     description="Seconds to come to rest. Every retail fan uses 10",
     default=10.0, min=0.1, soft_max=60.0, precision=2)
 
 bpy.types.Object.rif_module_plat_lift = bpy.props.BoolProperty(
-    name="Platform lift",
+    name="Platform Lift",
     description=(
         "Rise and fall along its track on demand. Needs Has a track like a "
         "fan does: the movement comes from the track, and the lift only "
@@ -2751,21 +2751,21 @@ bpy.types.Object.rif_module_plat_lift = bpy.props.BoolProperty(
     default=False)
 
 bpy.types.Object.rif_plat_lift_disabled = bpy.props.BoolProperty(
-    name="Starts disabled",
+    name="Starts Disabled",
     description=(
         "PlatformLiftFlags_Disabled (0x1). 22 of the 74 retail lifts carry "
         "it, so a lift that waits to be switched on is the commoner case"),
     default=False)
 
 bpy.types.Object.rif_plat_lift_one_use = bpy.props.BoolProperty(
-    name="One use",
+    name="One Use",
     description=(
         "PlatformLiftFlags_OneUse (0x2): the lift makes one trip and stops. "
         "Only 2 of the 74 retail lifts set it"),
     default=False)
 
 bpy.types.Object.rif_fragments = bpy.props.BoolProperty(
-    name="Breaks into pieces",
+    name="Breaks into Pieces",
     description=(
         "The object shatters, and its mesh children are the pieces. This "
         "is what the player sees and shoots; it is replaced by the pieces "
@@ -2787,12 +2787,12 @@ bpy.types.Object.rif_track_loop = bpy.props.BoolProperty(
     default=False)
 
 bpy.types.Object.rif_track_playing_at_start = bpy.props.BoolProperty(
-    name="Moving at start",
+    name="Moving at Start",
     description="Begin moving as soon as the level loads",
     default=False)
 
 bpy.types.Object.rif_track_loop_back_forth = bpy.props.BoolProperty(
-    name="Loop back and forth",
+    name="Loop Back and Forth",
     description="Reverse at the end instead of jumping back to the start",
     default=False)
 
@@ -2802,7 +2802,7 @@ bpy.types.Object.rif_track_smoothing = bpy.props.BoolProperty(
     default=False)
 
 bpy.types.Object.rif_track_object_offset = bpy.props.IntVectorProperty(
-    name="Object offset",
+    name="Object Offset",
     description=(
         "Shift the object relative to its track, in millimetres. 615 of "
         "retail's 663 tracks leave this at zero, so it is a correction "
@@ -3540,7 +3540,7 @@ class RIF_PT_placeable(bpy.types.Panel):
 
         if kind in (KIND_PLAYER_START_MP,):
             box = layout.box()
-            box.label(text="Allowed races", icon="ARMATURE_DATA")
+            box.label(text="Species", icon="ARMATURE_DATA")
             row = box.row(align=True)
             row.prop(settings, "race_marine", toggle=True)
             row.prop(settings, "race_alien", toggle=True)
@@ -3584,7 +3584,7 @@ class RIF_PT_placeable(bpy.types.Panel):
                 else:
                     layout.prop(settings, "marine_accoutrement")
             difficulty = layout.box()
-            difficulty.label(text="Appears on difficulty", icon="SORT_ASC")
+            difficulty.label(text="Difficulty", icon="SORT_ASC")
             row = difficulty.row(align=True)
             row.prop(settings, "diff_easy", toggle=True)
             row.prop(settings, "diff_medium", toggle=True)
@@ -3641,7 +3641,7 @@ class RIF_PT_placeable(bpy.types.Panel):
             # which carries the budget and no weights at all, so the panel was
             # editing fields on a marker that the engine never reads them from.
             box = layout.box()
-            box.label(text="What should spawn here?", icon="MESH_UVSPHERE")
+            box.label(text="Spawn Weights", icon="MESH_UVSPHERE")
             box.label(text="The engine rolls against the sum", icon="INFO")
             box.label(text="Aliens")
             for field in ("mix_drone", "mix_predalien", "mix_praetorian"):
@@ -3679,7 +3679,7 @@ class RIF_PT_placeable(bpy.types.Panel):
 
         if kind == KIND_MISSION_OBJECTIVE:
             box = layout.box()
-            box.label(text="Mission objective", icon="CHECKMARK")
+            box.label(text="Mission Objective", icon="CHECKMARK")
             box.prop(settings, "objective_description")
             box.prop(settings, "objective_complete")
             box.prop(settings, "objective_order")
@@ -3700,7 +3700,7 @@ class RIF_PT_placeable(bpy.types.Panel):
             box.prop(settings, "switch_rest_on")
 
             targets = layout.box()
-            targets.label(text=f"Targets ({len(settings.switch_targets)})")
+            targets.label(text="Targets", icon="LINKED")
             row = targets.row(align=True)
             row.operator("rif.switch_target_add", icon="ADD", text="Add")
             row.operator("rif.switch_target_remove", icon="REMOVE",
@@ -3709,13 +3709,19 @@ class RIF_PT_placeable(bpy.types.Panel):
                 row = targets.row(align=True)
                 row.prop(target, "target_request", text="")
                 row.prop(target, "target_name", text="")
-            if not settings.switch_targets:
+            if settings.switch_targets:
+                # The count lives here rather than in the title: a heading that
+                # changes with the data is not a heading.
+                targets.label(
+                    text=f"{len(settings.switch_targets)} target(s)",
+                    icon="INFO")
+            else:
                 targets.label(text="A switch with no targets does nothing",
                               icon="INFO")
 
         if kind == KIND_SELF_DESTRUCT:
             box = layout.box()
-            box.label(text="Self destruct", icon="ERROR")
+            box.label(text="Self Destruct", icon="ERROR")
             box.prop(settings, "self_destruct_timer")
             box.label(text="Needs a switch to arm it", icon="INFO")
 
@@ -3755,7 +3761,7 @@ class RIF_PT_placeable(bpy.types.Panel):
 
         if kind == KIND_PARTICLE_GENERATOR:
             box = layout.box()
-            box.label(text="Particle generator", icon="PARTICLES")
+            box.label(text="Particle Generator", icon="PARTICLES")
             # The emitter is directional: the engine rotates every particle's
             # velocity by this object's own rotation, so where the arrow points
             # is where the sparks go. Said here because nothing on screen shows
@@ -3800,7 +3806,7 @@ class RIF_PT_placeable(bpy.types.Panel):
 
         if kind == KIND_DEATH_VOLUME:
             box = layout.box()
-            box.label(text="Kill volume", icon="ERROR")
+            box.label(text="Kill Volume", icon="ERROR")
             box.prop(settings, "death_damage")
             if settings.death_damage == 0:
                 box.label(text="0 kills outright", icon="INFO")
@@ -3810,7 +3816,7 @@ class RIF_PT_placeable(bpy.types.Panel):
 
         if kind == KIND_GLOBAL_GENERATOR:
             box = layout.box()
-            box.label(text="Spawning budget", icon="OPTIONS")
+            box.label(text="Spawning Budget", icon="OPTIONS")
             box.prop(settings, "max_npcs")
             box.prop(settings, "npcs_per_minute")
             # `BH_GENER.C:189` turns the whole generator system off when the
@@ -3826,16 +3832,16 @@ class RIF_PT_placeable(bpy.types.Panel):
             box.prop(settings, "hive_state_change_time")
 
             box = layout.box()
-            box.label(text="Creature for generators without weights",
+            box.label(text="Default Creature",
                       icon="ARMATURE_DATA")
             box.prop(settings, "enemy_kind")
             box = layout.box()
-            box.label(text="One per level", icon="ERROR")
+            box.label(text="Global", icon="ERROR")
             box.label(text="The game reads a single GLOGENDC")
 
         if kind == KIND_WAYPOINT:
             box = layout.box()
-            box.label(text="Volume: use position and scale", icon="CUBE")
+            box.label(text="Volume", icon="CUBE")
 
         if kind == KIND_SOUND:
             box = layout.box()
@@ -3858,7 +3864,7 @@ class RIF_PT_placeable(bpy.types.Panel):
         if kind in (KIND_PICKUP, KIND_OBJECT):
             # The fields SimpleStrategy carries that nothing exposed until now.
             box = layout.box()
-            box.label(text="Placed object", icon="CUBE")
+            box.label(text="Placed Object", icon="CUBE")
             if kind == KIND_PICKUP:
                 box.prop(settings, "pickup_variant")
             box.prop(settings, "object_mass")
@@ -3904,7 +3910,7 @@ class RIF_PT_material_avp(bpy.types.Panel):
         layout = self.layout
 
         box = layout.box()
-        box.label(text="Light corona", icon="LIGHT_SUN")
+        box.label(text="Light Corona", icon="LIGHT_SUN")
         box.prop(material, "rif_material_light_corona")
         if getattr(material, "rif_material_light_corona", False):
             box.label(text="Drawn as a flare that faces the camera",
@@ -3915,7 +3921,7 @@ class RIF_PT_material_avp(bpy.types.Panel):
                       icon="INFO")
 
         box = layout.box()
-        box.label(text="Invisible barrier", icon="MOD_MASK")
+        box.label(text="Invisible Barrier", icon="MOD_MASK")
         box.prop(material, "rif_material_invisible")
         if getattr(material, "rif_material_invisible", False):
             box.label(text="Not drawn, but still solid", icon="INFO")
@@ -3962,7 +3968,7 @@ class RIF_PT_world_audio(bpy.types.Panel):
         box.prop(world, "rif_stars_in_sky")
 
         box = layout.box()
-        box.label(text="Predator and Marine", icon="OUTLINER_OB_ARMATURE")
+        box.label(text="Abilities", icon="OUTLINER_OB_ARMATURE")
         box.prop(world, "rif_predator_grappling_hook")
         box.prop(world, "rif_marine_jetpack")
         box.label(text="The other weapons are always available", icon="INFO")
@@ -4020,14 +4026,14 @@ def register_placeables():
             "57 levels"),
         default=False)
     bpy.types.World.rif_predator_grappling_hook = bpy.props.BoolProperty(
-        name="Grappling hook",
+        name="Grappling Hook",
         description=(
             "Give the Predator its grappling hook. Off by default, and off in "
             "the engine's own defaults -- it changes how the race plays more "
             "than the other weapons do"),
         default=False)
     bpy.types.World.rif_marine_jetpack = bpy.props.BoolProperty(
-        name="Marine jetpack",
+        name="Marine Jetpack",
         description="Give the Marine a jetpack",
         default=False)
     bpy.types.World.rif_sound_directory = bpy.props.EnumProperty(
@@ -4041,7 +4047,7 @@ def register_placeables():
     # Per-module flags, read from the engine rather than guessed. Kept on the
     # object because that is what the engine checks.
     bpy.types.Object.rif_module_sky = bpy.props.BoolProperty(
-        name="Open sky",
+        name="Open Sky",
         description=(
             "This module is under open sky. The engine draws the sky only when "
             "a module the player is standing in carries this, so without it the "
@@ -4054,18 +4060,18 @@ def register_placeables():
         description="Fog fills this module",
         default=False)
     bpy.types.Object.rif_ai_master = bpy.props.StringProperty(
-        name="AI cluster master",
+        name="Cluster Head",
         description=(
-            "Name of the module whose AI cluster this one belongs to. A cluster is "
-            "several modules the engine treats as ONE AI node: one entry in its "
-            "navigation graph, one waypoint list, one set of entry points to its "
+            "Name of the module that heads the AI cluster this one belongs to. A "
+            "cluster is several modules the engine treats as ONE AI node: one entry in "
+            "its navigation graph, one waypoint list, one set of entry points to its "
             "neighbours. Leave it empty and this module is its own node, which is what "
             "92% of retail objects are. Stored by name, like the Links list, so a "
-            "renamed or deleted master leaves a stale entry: the panel and Validate "
+            "renamed or deleted head leaves a stale entry: the panel and Validate "
             "Level both report it"),
         default="")
     bpy.types.Object.rif_module_airduct = bpy.props.BoolProperty(
-        name="Air duct",
+        name="Air Duct",
         description=(
             "An air duct. Aliens always crawl here, the far AI treats it as a "
             "duct rather than a room, and the clearance a bot needs is halved "
@@ -4080,7 +4086,7 @@ def register_placeables():
             "hack, so mark only actual staircases"),
         default=False)
     bpy.types.Object.rif_video_screen = bpy.props.BoolProperty(
-        name="Video screen",
+        name="Video Screen",
         description=(
             "Makes this object an I_BehaviourVideoScreen, the only type that "
             "reaches `add_videoscreen` (Objsetup.cpp:2092). That is what lets the "
@@ -4106,7 +4112,7 @@ def register_placeables():
             "on an unlocked door"),
         default=True)
     bpy.types.Object.rif_module_door_proximity = bpy.props.BoolProperty(
-        name="Opens on approach",
+        name="Opens on Approach",
         description=(
             "Opens when something comes near (Objsetup.cpp:1919). This is the "
             "branch taken when Locked is OFF; a locked door ignores it. 136 of "
@@ -4114,7 +4120,7 @@ def register_placeables():
             "takes effect only once the door is unlocked"),
         default=True)
     bpy.types.Object.rif_module_door_open = bpy.props.BoolProperty(
-        name="Starts open",
+        name="Starts Open",
         description=(
             "The door begins in the open state. Objsetup.cpp:1870 reads this "
             "bit as exactly that: state = I_door_open when it is set, I_door "
@@ -4125,7 +4131,7 @@ def register_placeables():
     # path with no proximity test, and a door is a module that only morphs in
     # place, so nothing rides a car and nothing lifts.
     bpy.types.Object.rif_module_door_lift = bpy.props.BoolProperty(
-        name="Switch only",
+        name="Switch Only",
         description=(
             "DoorFlag_Lift (Objsetup.cpp:1915). Opened only by RequestState from "
             "a switch, a trigger or a lift: this path has no proximity test, so "
@@ -4143,14 +4149,14 @@ def register_placeables():
             "the 417 retail doors carry it"),
         default=False)
     bpy.types.Object.rif_module_door_open_seconds = bpy.props.FloatProperty(
-        name="Open time (s)",
+        name="Open Time (s)",
         description=(
             "How long it takes to open. Retail uses 1.0 for 74 per cent of "
             "its doors. The field is one byte of tenths, so 25.5 s is the "
             "ceiling"),
         default=1.0, min=0.0, max=25.5)
     bpy.types.Object.rif_module_door_close_seconds = bpy.props.FloatProperty(
-        name="Close time (s)",
+        name="Close Time (s)",
         description=(
             "How long it takes to close. Retail uses 0.5 for 89 per cent of "
             "its doors"),

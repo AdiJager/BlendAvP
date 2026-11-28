@@ -2488,6 +2488,80 @@ def test_visibility_link_to_a_missing_module_is_reported():
     print(f"    zgloszono {len(problems)} problem(ow), m.in. martwy link")
 
 
+def _title_case(phrase):
+    """Return the Title Case form of a phrase, by the panel's text contract."""
+    small = {"a", "an", "and", "as", "at", "but", "by", "for", "from", "in",
+             "into", "nor", "of", "on", "onto", "or", "per", "the", "to", "up",
+             "via", "with"}
+    acronyms = {"AI", "AvP", "FMV", "NPC", "RIM", "UV", "SMK", "RIF", "HUD", "ID"}
+    words = phrase.split()
+    last = len(words) - 1
+    result = []
+    for index, word in enumerate(words):
+        bare = word.strip("()[]")
+        if bare.upper() in acronyms:
+            result.append(word.replace(bare, bare.upper()))
+        elif 0 < index < last and word.lower() in small:
+            result.append(word.lower())
+        elif word[:1].isupper() or not word[:1].isalpha():
+            result.append(word)
+        else:
+            result.append(word[:1].upper() + word[1:])
+    return " ".join(result)
+
+
+@test
+def test_panel_titles_follow_the_text_contract():
+    """Titles are Title Case, plain, and carry an icon.
+
+    A label that opens a box is a title; everything else is a status or help line and is
+    free to be a sentence. Checked on the source rather than through `draw()`, because
+    the panel needs a real context and the contract is about the text itself.
+    """
+    import pathlib
+    import re
+
+    module = load_package_module("placeables")
+    source = pathlib.Path(module.__file__).read_text(encoding="utf-8")
+    lines = source.splitlines()
+    box = re.compile(r"^\s*(\w+)\s*=\s*(\w+)\.box\(\)")
+    label = re.compile(r'^\s*(\w+)\.label\(\s*text="([^"]+)"(.*)$')
+    dynamic = re.compile(r'^\s*\w+\.label\(\s*text=f"')
+
+    boxes = []
+    titles = []
+    for number, line in enumerate(lines, 1):
+        match = box.match(line)
+        if match:
+            boxes.append(number)
+            continue
+        if dynamic.match(line) and boxes and boxes[-1] == number - 1:
+            titles.append((number, "<f-string>", line))
+            continue
+        match = label.match(line)
+        if match and boxes and boxes[-1] == number - 1:
+            titles.append((number, match.group(2), match.group(3)))
+
+    assert titles, "no box titles found: the pattern is out of date"
+    problems = []
+    for number, phrase, rest in titles:
+        if _title_case(phrase) != phrase:
+            problems.append(f"{number}: {phrase!r} is not Title Case "
+                            f"({_title_case(phrase)!r})")
+        if phrase == "<f-string>":
+            problems.append(f"{number}: a title must be a constant, not an f-string")
+            continue
+        if any(character.isdigit() or character in "?:"
+               for character in phrase) or phrase.endswith("."):
+            problems.append(f"{number}: {phrase!r} carries a number or punctuation")
+        # A label may put its icon on the next line, so the call is read as a whole.
+        call = rest + (lines[number] if number < len(lines) else "")
+        if "icon=" not in call:
+            problems.append(f"{number}: {phrase!r} has no icon")
+    assert not problems, "\n    ".join(problems)
+    print(f"    {len(titles)} tytulow spelnia kontrakt")
+
+
 def _ensure_link_properties():
     """Give `bpy.types.Object` the Links collection the addon normally registers."""
     if hasattr(bpy.types.Object, "rif_module_links"):
