@@ -40,6 +40,22 @@ DEATH_VOLUME_COLLISION_NOT_REQUIRED = 0x00000002
 STRAT_DEATH_VOLUME = 77
 
 
+def object_id(level_name, name):
+    """Return the ObjectID a real object carries.
+
+    `Object_Chunk::CalculateID` (`OBCHUNK.CPP:394-425`) glues the level's `RIFFNAME` to the
+    object's name, hashes it with MD5 and zeroes the eighth byte. The console prefixes
+    (`psx`, `sat`) are stripped first, which does not apply to a level we write.
+
+    A switch target holds this id, not the virtual-object one: measured across retail, 1 673
+    targets match a real object and 3 match a virtual object.
+    """
+    digest = bytearray(hashlib.md5(
+        (str(level_name) + str(name)).encode("latin-1")).digest())
+    digest[7] = 0
+    return bytes(digest[:8])
+
+
 def virtual_object_id(name):
     """Return the ObjectID the engine computes for a virtual object.
 

@@ -499,10 +499,11 @@ class RIF_OT_export(bpy.types.Operator, ExportHelper):
                     "the object's scale and ignores the rotation, so it will "
                     "not match the rotated cube on screen: "
                     + ", ".join(rotated_waypoints[:4]))
+            level_name = (self.level_name if self.use_custom_name
+                          else context.scene.name)
             return build_rif_level(
                 objs,
-                (self.level_name if self.use_custom_name
-                 else context.scene.name),
+                level_name,
                 texture_paths=tex_paths,
                 texture_sizes=texture_sizes,
                 player_start=player_start,
@@ -533,8 +534,10 @@ class RIF_OT_export(bpy.types.Operator, ExportHelper):
                     context, objs)[0],
                 mission_objective=_collect_mission_objective(
                     context, objs)[0],
-                area_switches=_collect_area_switches(context, objs)[0],
-                multi_switches=_collect_multi_switches(context, objs)[0],
+                area_switches=_collect_area_switches(context, objs,
+                                                  level_name)[0],
+                multi_switches=_collect_multi_switches(context, objs,
+                                                   level_name)[0],
                 self_destructs=_collect_self_destructs(context, objs)[0],
                 messages=_collect_messages(context, objs)[0],
                 particles=_collect_particles(context, objs)[0],
@@ -2249,7 +2252,7 @@ def _collect_self_destructs(context, objs):
     return found, problems
 
 
-def _collect_multi_switches(context, objs):
+def _collect_multi_switches(context, objs, level_name):
     """Return (switches, problems) for the scene's MultiSwitch objects.
 
     A marker rather than a volume, so its position comes from `matrix_world`.
@@ -2262,7 +2265,7 @@ def _collect_multi_switches(context, objs):
                              PLACEABLE_PROP)
     from .rif.chunks.switch import (MultiSwitch, SwitchTarget, MODE_WAIT,
                                     TIMED_MODES)
-    from .rif.chunks.trigger import virtual_object_id
+    from .rif.chunks.trigger import object_id
 
     addressable = set()
     for obj in context.scene.objects:
@@ -2296,7 +2299,7 @@ def _collect_multi_switches(context, objs):
                     f"a kill volume, mission objective or switch in this scene. "
                     f"The engine matches on an id derived from the name, so this "
                     f"target would never be found")
-            targets.append(SwitchTarget(virtual_object_id(name),
+            targets.append(SwitchTarget(object_id(level_name, name),
                                         int(entry.target_request)))
 
         mode = int(settings.switch_mode)
@@ -2313,7 +2316,7 @@ def _collect_multi_switches(context, objs):
     return switches, problems
 
 
-def _collect_area_switches(context, objs):
+def _collect_area_switches(context, objs, level_name):
     """Return (switches, problems) for the scene's AreaSwitch objects.
 
     A switch names its targets, and the name becomes an object id here. Whether
@@ -2327,16 +2330,16 @@ def _collect_area_switches(context, objs):
                              PLACEABLE_PROP)
     from .rif.chunks.switch import (AreaSwitch, SwitchTarget, REQUEST_OFF,
                                     MODE_WAIT, TIMED_MODES)
-    from .rif.chunks.trigger import virtual_object_id
+    from .rif.chunks.trigger import object_id
 
-    # Everything a switch may aim at, by the name the artist sees.
+    # Everything a switch may aim at, by the name the artist sees. A lamp is the
+    # commonest target in retail (872 of 1 673), so every exported object counts:
+    # in shipped levels switches also drive doors and plain objects, and the engine
+    # simply ignores a request its target has no use for.
     addressable = {}
     for obj in context.scene.objects:
-        kind = obj.get(PLACEABLE_PROP)
-        if kind in (KIND_DEATH_VOLUME, KIND_MISSION_OBJECTIVE,
-                    KIND_AREA_SWITCH, KIND_MULTI_SWITCH, KIND_SELF_DESTRUCT,
-                    KIND_MESSAGE):
-            addressable[obj.name] = kind
+        if obj.type == "MESH":
+            addressable[obj.name] = obj.get(PLACEABLE_PROP) or "object"
 
     switches = []
     problems = []
@@ -2375,7 +2378,7 @@ def _collect_area_switches(context, objs):
                     f"a kill volume, mission objective or switch in this scene. "
                     f"The engine matches on an id derived from the name, so this "
                     f"target would never be found")
-            targets.append(SwitchTarget(virtual_object_id(name),
+            targets.append(SwitchTarget(object_id(level_name, name),
                                         int(entry.target_request)))
 
         mode = int(settings.switch_mode)

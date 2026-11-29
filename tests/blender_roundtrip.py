@@ -2582,6 +2582,118 @@ def test_fragment_pieces_still_build_after_the_animated_split():
     print("    SHPFRAGS zbudowane")
 
 
+@test
+def test_switch_target_uses_the_object_id():
+    """A target carries MD5(level + name), not the virtual-object id.
+
+    `Object_Chunk::CalculateID` (`OBCHUNK.CPP:394-425`) glues the level's RIFFNAME to the
+    object's name and zeroes the eighth byte. Getting this wrong makes every switch point at
+    an id no object has, so the request is delivered to nobody.
+    """
+    import hashlib
+
+    trigger = load_package_module("rif.chunks.trigger")
+    expected = bytearray(hashlib.md5(b"BugoutLamp").digest()[:8])
+    expected[7] = 0
+    actual = trigger.object_id("Bugout", "Lamp")
+    assert actual == bytes(expected), actual.hex()
+    assert actual != trigger.virtual_object_id("Lamp"), \
+        "the target still uses the virtual-object id"
+    print(f"    id = {actual.hex()}")
+
+
+@test
+def test_area_switch_can_target_a_lamp():
+    """A lamp is addressable and the switch stores the lamp's own id.
+
+    Retail switches drive lamps 872 times, so a lamp must be in the addressable set; an
+    exporter that only offered kill volumes and other switches could not express the
+    commonest trigger in the game.
+    """
+    placeables = load_package_module("placeables")
+    group = placeables.RIF_PlaceableSettings
+    bpy.utils.register_class(placeables.RIF_SwitchTarget)
+    bpy.utils.register_class(group)
+    bpy.types.Object.rif_placeable = bpy.props.PointerProperty(type=group)
+    try:
+        switch, lamp = _cubes_at([(0.0, 0.0, 0.0), (2.0, 0.0, 0.0)])
+        switch.name = "AreaSwitch"
+        lamp.name = "Lamp"
+        switch[placeables.PLACEABLE_PROP] = placeables.KIND_AREA_SWITCH
+        switch.rif_placeable.kind = placeables.KIND_AREA_SWITCH
+        entry = switch.rif_placeable.switch_targets.add()
+        entry.target_name = "Lamp"
+        entry.target_request = "1"
+
+        operators = load_operators()
+        objs = operators._gather_meshes(bpy.context, False)
+        switches, problems = operators._collect_area_switches(bpy.context, objs,
+                                                             "Bugout")
+        assert not problems, problems
+        assert switches, "the area switch was not collected"
+        trigger = load_package_module("rif.chunks.trigger")
+        stored = switches[0].targets[0].target_id
+        assert stored == trigger.object_id("Bugout", "Lamp"), stored.hex()
+        print(f"    cel = {stored.hex()}")
+    finally:
+        del bpy.types.Object.rif_placeable
+
+
+def _ensure_trigger_properties():
+    """Register the destruction fields the strategy reads, as the addon does."""
+    if not hasattr(bpy.types.Object, "rif_destructible"):
+        bpy.types.Object.rif_destructible = bpy.props.BoolProperty(default=False)
+    if not hasattr(bpy.types.Object, "rif_integrity"):
+        bpy.types.Object.rif_integrity = bpy.props.IntProperty(default=1)
+    if not hasattr(bpy.types.Object, "rif_trigger_explosion"):
+        bpy.types.Object.rif_trigger_explosion = bpy.props.StringProperty(
+            default="0")
+
+
+def _strategy_fields(chunk):
+    """Return (strategy_type, type_id, mass, integrity) from an AVPSTRAT chunk."""
+    payload = chunk.payload()
+    integrity = _read_i32(payload, 32) & 0x7FFFFFFF
+    return (_read_i32(payload, 8), _read_i32(payload, 20),
+            _read_i32(payload, 28), integrity)
+
+
+@test
+def test_plain_object_is_static_and_indestructible():
+    """A placed object with no options is written as type 0 with integrity 21.
+
+    Without the chunk the engine takes `add_default_object`, which is furniture with
+    mass 5 and two hit points -- so the object could be shot across the room and broken.
+    """
+    _ensure_trigger_properties()
+    builder = load_package_module("rif.builder")
+    obj = _make_cube()
+    chunk = builder._trigger_strategy(obj)
+    assert chunk is not None, "a plain object still produces no strategy"
+    strategy_type, type_id, mass, integrity = _strategy_fields(chunk)
+    assert strategy_type == 62, strategy_type
+    assert type_id == 0, f"type {type_id} is not IOT_Static"
+    assert mass == 0, f"mass {mass} would let physics move it"
+    assert integrity == 21, f"integrity {integrity} is not above 20 (indestructible)"
+    print(f"    type={type_id} mass={mass} integrity={integrity}")
+
+
+@test
+def test_destructible_object_keeps_its_hit_count():
+    """Destructible keeps the author's integrity and a normal mass."""
+    _ensure_trigger_properties()
+    builder = load_package_module("rif.builder")
+    obj = _make_cube()
+    obj.rif_destructible = True
+    obj.rif_integrity = 3
+    chunk = builder._trigger_strategy(obj)
+    _strategy_type, type_id, mass, integrity = _strategy_fields(chunk)
+    assert type_id == 0, type_id
+    assert mass != 0, "a destructible object should keep a mass"
+    assert integrity == 3, f"integrity {integrity} lost the author's hit count"
+    print(f"    mass={mass} integrity={integrity}")
+
+
 def _ensure_anim_properties():
     """Give `bpy.types.Material` the animation properties the addon registers."""
     if hasattr(bpy.types.Material, "rif_anim_frames"):
@@ -2603,6 +2715,7 @@ def _ensure_anim_properties():
 def _animated_cube(frame_uvs, speed=2.0):
     """Return a cube whose only material carries `frame_uvs` as its animation."""
     _ensure_anim_properties()
+    _ensure_trigger_properties()
     obj = _make_cube()
     material = bpy.data.materials.new("Animated")
     material.use_nodes = True
