@@ -74,6 +74,7 @@ from .chunks.header import ShapeHeaderChunk
 from .chunks.vertex import ShapeVertexChunk
 from .chunks.vnormal import ShapeVertexNormalChunk
 from .chunks.pnormal import ShapePolygonNormalChunk
+from .chunks.anim import TextureAnimationChunk
 from .chunks.polygon import ShapePolygonChunk
 from .chunks.uv import ShapeUVCoordChunk
 from .chunks.centre import ShapeCentreChunk
@@ -988,8 +989,9 @@ def _attach_door_morph(shape, module, leaf, texture_paths, slot_sizes=None):
     from .chunks.morph import build_morph_chunk
 
     slots = _resolve_bitmap_indices(leaf.data, texture_paths)
-    verts, vert_normals, polys, poly_normals, uv_lists = \
-        _extract_geometry(leaf.data, slots, _rotation_scale_matrix(leaf), None, slot_sizes)
+    verts, vert_normals, polys, poly_normals, uv_lists, _anim = \
+        _extract_geometry(leaf.data, slots, _rotation_scale_matrix(leaf), None,
+                          slot_sizes, split_animated=False)
     if not verts or not polys:
         raise ValueError(f"door leaf {leaf.name!r} has no geometry")
 
@@ -1089,7 +1091,7 @@ def _build_shape_chunk(mesh, object_name, file_id_num, slot_bitmaps,
     if shape_flags is None:
         shape_flags = SHAPE_FLAGS_DEFAULT
 
-    verts_int, vert_normals, polys, poly_normals, uv_lists = \
+    verts_int, vert_normals, polys, poly_normals, uv_lists, animated = \
         _extract_geometry(mesh, slot_bitmaps, matrix,
                           slot_flags if slot_flags is not None
                           else _slot_flags(mesh), slot_sizes)
@@ -1126,8 +1128,40 @@ def _build_shape_chunk(mesh, object_name, file_id_num, slot_bitmaps,
         ShapePolygonChunk(polys),
         ShapeUVCoordChunk(uv_pixels),
     ])
+    if animated:
+        chunk.children.append(_build_texture_animation(animated))
     chunk.origin_offset = offset
     return chunk
+
+
+def _build_texture_animation(animated):
+    """Return the TEXTANIM chunk for one shape's animated triangles.
+
+    Frame zero is the resting pose. Every triangle keeps its own UVs for that frame, so
+    what the file stores per frame is the triangle's UVs plus how far the frame moved from
+    frame zero -- one animation then fits every triangle of the material instead of pulling
+    them all onto the same corner of the texture.
+    """
+    polygons = []
+    for item in animated:
+        frames = item["frames"]
+        base = frames[0]
+        uvs = []
+        for frame in frames:
+            for index in range(6):
+                uvs.append(int(round(item["uv"][index] + frame[index]
+                                     - base[index])))
+        polygons.append({
+            "poly": item["poly"],
+            "num_verts": 3,
+            "sequences": [{
+                "speed": item["speed"],
+                "flags": item["flags"],
+                "textures": [item["bitmap"]] * len(frames),
+                "uvs": uvs,
+            }],
+        })
+    return TextureAnimationChunk(polygons)
 
 
 def _placed_light_strategy(obj):
@@ -1333,9 +1367,9 @@ def _fragments_for(obj):
         if mesh is None or getattr(mesh, "vertices", None) is None:
             continue
 
-        verts, _normals, polys, _pn, _uv = _extract_geometry(
+        verts, _normals, polys, _pn, _uv, _anim = _extract_geometry(
             mesh, _resolve_bitmap_indices(mesh),
-            _rotation_scale_matrix(child))
+            _rotation_scale_matrix(child), split_animated=False)
         if not verts:
             continue
         bounds = _compute_bounds(verts)
@@ -1945,8 +1979,57 @@ def _planar_loop_uvs(verts, indices, normal, low, high, width, height):
     return uvs
 
 
-def _extract_geometry(mesh, slot_bitmaps, matrix=None, slot_flags=None, slot_sizes=None):
-    """Return (verts_int, vert_normals, polys, poly_normals, uv_lists).
+#: The file stores `Speed` in 16.16, and 65536 is one frame per second (`Kshape.c:2919`).
+ANIM_SPEED_SCALE = 65536
+
+#: `txa_flag_interpolate_uvs` and `txa_flag_noloop` (`shape.h:958-962`).
+ANIM_FLAG_SMOOTH = 0x00000008
+ANIM_FLAG_STOP = 0x00000004
+
+
+def _material_animation(material):
+    """Return the texture animation stored on `material`, or None.
+
+    The frames are held in Blender's normalised UV space; `_frames_in_pixels` converts them
+    with the size of the slot's own material, the same size the polygon UVs use. Read with
+    `getattr` because the builder runs in tests without the add-on registered.
+    """
+    frames = getattr(material, "rif_anim_frames", None)
+    if not frames:
+        return None
+    uvs = [tuple(float(value) for value in frame.uv) for frame in frames]
+    if not uvs or len(uvs[0]) != 6:
+        return None
+    flags = 0
+    if getattr(material, "rif_anim_smooth", False):
+        flags |= ANIM_FLAG_SMOOTH
+    if getattr(material, "rif_anim_stop", False):
+        flags |= ANIM_FLAG_STOP
+    speed = int(round(float(getattr(material, "rif_anim_speed", 2.0))
+                       * ANIM_SPEED_SCALE))
+    return {"speed": speed, "flags": flags, "frames": uvs}
+
+
+def _frames_in_pixels(frames, width, height):
+    """Return each frame's six UV values in texture pixels."""
+    converted = []
+    for frame in frames:
+        converted.append(tuple(
+            value for index in (0, 2, 4)
+            for value in uv_to_rif_pixels(frame[index], frame[index + 1],
+                                          width, height)))
+    return converted
+
+
+def _extract_geometry(mesh, slot_bitmaps, matrix=None, slot_flags=None,
+                     slot_sizes=None, split_animated=True):
+    """Return (verts_int, vert_normals, polys, poly_normals, uv_lists, animated).
+
+    `animated` lists the triangles whose material carries a texture animation, with the
+    UVs and the frame table the `TEXTANIM` chunk needs. `split_animated=False` turns
+    both off, which is what the door leaf and the fragment pieces want: neither
+    carries an animation of its own, and a door leaf is vertex-blended into its
+    module, so its polygon list must stay as authored.
 
     `matrix` is the object's rotation and scale, without translation. It must be
     applied here or the geometry ignores a scaled or rotated object while the
@@ -1980,6 +2063,9 @@ def _extract_geometry(mesh, slot_bitmaps, matrix=None, slot_flags=None, slot_siz
     polys = []
     poly_normals = []
     uv_lists = []
+    animated = []
+    animations = ([_material_animation(material) for material in mesh.materials]
+                  if split_animated else [None] * len(mesh.materials))
 
     poly_index = 0
     for poly in mesh.polygons:
@@ -2016,7 +2102,11 @@ def _extract_geometry(mesh, slot_bitmaps, matrix=None, slot_flags=None, slot_siz
 
         bitmap_idx = slot_bitmaps[slot] if slot < len(slot_bitmaps) else 0
 
-        if len(indices) > 4:
+        animation = animations[slot] if slot < len(animations) else None
+
+        # An animated quad is split like an n-gon: the engine's animation setup writes
+        # three UVs per polygon, and the quad path needs merge data we do not write.
+        if len(indices) > 4 or (animation is not None and len(indices) == 4):
             for i in range(1, len(indices) - 1):
                 tri = [indices[0], indices[i], indices[i + 1]]
                 tri_uvs = [loop_uvs[0], loop_uvs[i], loop_uvs[i + 1]]
@@ -2026,6 +2116,16 @@ def _extract_geometry(mesh, slot_bitmaps, matrix=None, slot_flags=None, slot_siz
             else None))
                 poly_normals.append(face_normal)
                 uv_lists.append(tri_uvs)
+                if animation is not None:
+                    animated.append({
+                        "poly": poly_index,
+                        "bitmap": bitmap_idx,
+                        "uv": [value for pair in tri_uvs for value in pair],
+                        "speed": animation["speed"],
+                        "flags": animation["flags"],
+                        "frames": _frames_in_pixels(animation["frames"],
+                                                    width, height),
+                    })
                 poly_index += 1
         else:
             polys.append(_make_poly_record(
@@ -2034,9 +2134,19 @@ def _extract_geometry(mesh, slot_bitmaps, matrix=None, slot_flags=None, slot_siz
                 else None))
             poly_normals.append(face_normal)
             uv_lists.append(loop_uvs)
+            if animation is not None:
+                animated.append({
+                    "poly": poly_index,
+                    "bitmap": bitmap_idx,
+                    "uv": [value for pair in loop_uvs for value in pair],
+                    "speed": animation["speed"],
+                    "flags": animation["flags"],
+                    "frames": _frames_in_pixels(animation["frames"],
+                                                width, height),
+                })
             poly_index += 1
 
-    return verts_int, vert_normals, polys, poly_normals, uv_lists
+    return verts_int, vert_normals, polys, poly_normals, uv_lists, animated
 
 
 def _make_poly_record(vert_indices, poly_index, bitmap_idx=0, flags=None):

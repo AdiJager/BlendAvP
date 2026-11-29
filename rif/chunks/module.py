@@ -17,9 +17,13 @@ all go through MODULEDT. An RBOBJECT without MODULEDT is invisible to
 physics — the player falls through it and projectiles pass straight
 through, because there is no module to query.
 
-The OBJHEAD1.flags field must have bit 0x200 (OBJECT_FLAG_BASE_OBJECT)
-set for the object to participate in the module system. Without it the
-loader silently ignores MODULEDT.
+Bit 0x200 (OBJECT_FLAG_MODULE_OBJECT) is what retail writes for a module -- 12 728 of
+its 12 813 carry exactly that -- but **nothing in the loader reads it**:
+`OBJECT_FLAG_MODULE_OBJECT` appears only in its own `#define` (`OBCHUNK.HPP:13`), and 3
+retail modules carry flags 0 and still load. What decides the path is the *other* bit,
+`0x400` (`OBJECT_FLAG_PLACED_OBJECT`): an object carrying it is read as a placed object
+and its `MODULEDT` is never used (`Projload.cpp:1896`, `:1999`, `:2078`,
+`chnkload.cpp:802`). Retail has 2 such objects, and in them the module data is dead.
 """
 import struct
 
