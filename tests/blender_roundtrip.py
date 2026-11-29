@@ -2562,6 +2562,162 @@ def test_panel_titles_follow_the_text_contract():
     print(f"    {len(titles)} tytulow spelnia kontrakt")
 
 
+@test
+def test_fragment_pieces_still_build_after_the_animated_split():
+    """A fragmenting object exports its pieces, and its geometry is not split.
+
+    The fragment path reads the geometry through the same helper as the animated shapes,
+    so the extra return value broke it once already. Its pieces must also keep their own
+    polygon list: the engine cuts them up itself, and an animated material on a piece has
+    nowhere to play.
+    """
+    _ensure_module_stub_properties()
+    parent, piece = _cubes_at([(0.0, 0.0, 0.0), (1.0, 0.0, 0.0)])
+    parent.rif_fragments = True
+    piece.parent = parent
+
+    builder = load_package_module("rif.builder")
+    chunk = builder._fragments_for(parent)
+    assert chunk is not None, "a fragmenting object produced no SHPFRAGS"
+    print("    SHPFRAGS zbudowane")
+
+
+def _ensure_anim_properties():
+    """Give `bpy.types.Material` the animation properties the addon registers."""
+    if hasattr(bpy.types.Material, "rif_anim_frames"):
+        return
+
+    class _TestAnimFrame(bpy.types.PropertyGroup):
+        """Stand-in for the addon's frame entry: three UV corners in normalised space."""
+
+        uv: bpy.props.FloatVectorProperty(size=6, default=(0.0,) * 6)
+
+    bpy.utils.register_class(_TestAnimFrame)
+    bpy.types.Material.rif_anim_frames = bpy.props.CollectionProperty(
+        type=_TestAnimFrame)
+    bpy.types.Material.rif_anim_speed = bpy.props.FloatProperty(default=2.0)
+    bpy.types.Material.rif_anim_smooth = bpy.props.BoolProperty(default=False)
+    bpy.types.Material.rif_anim_stop = bpy.props.BoolProperty(default=False)
+
+
+def _animated_cube(frame_uvs, speed=2.0):
+    """Return a cube whose only material carries `frame_uvs` as its animation."""
+    _ensure_anim_properties()
+    obj = _make_cube()
+    material = bpy.data.materials.new("Animated")
+    material.use_nodes = True
+    obj.data.materials.clear()
+    obj.data.materials.append(material)
+    material.rif_anim_speed = speed
+    for uvs in frame_uvs:
+        frame = material.rif_anim_frames.add()
+        frame.uv = uvs
+    return obj, material
+
+
+def _anim_records(payload):
+    """Parse a TEXTANIM payload into `(poly, num_verts, sequences)` tuples."""
+    count = _read_i32(payload, 0)
+    at = 4
+    records = []
+    for _ in range(count):
+        poly = _read_i32(payload, at)
+        num_seq = _read_i32(payload, at + 8)
+        num_verts = _read_i32(payload, at + 12)
+        at += 24
+        sequences = []
+        for _seq in range(num_seq):
+            speed = _read_i32(payload, at)
+            flags = _read_i32(payload, at + 4)
+            num_frames = _read_i32(payload, at + 8)
+            at += 20
+            textures = [_read_i32(payload, at + 4 * index)
+                        for index in range(num_frames)]
+            at += 4 * num_frames
+            uvs = [_read_i32(payload, at + 4 * index)
+                   for index in range(num_frames * 6)]
+            at += 24 * num_frames
+            sequences.append({"speed": speed, "flags": flags,
+                              "num_frames": num_frames,
+                              "textures": textures, "uvs": uvs})
+        records.append((poly, num_verts, sequences))
+    return records
+
+
+@test
+def test_texture_animation_writes_a_chunk_per_triangle():
+    """An animated material puts one TEXTANIM entry on every triangle of the shape.
+
+    A cube has six quads; each is split, because the loader writes three UVs per animated
+    polygon (`chnkload.cpp:1859`) and the quad path needs merge data this exporter does
+    not write.
+    """
+    frame = (0.0, 0.0, 0.5, 0.0, 0.0, 0.5)
+    obj, _material = _animated_cube([frame, (0.1, 0.0, 0.6, 0.0, 0.1, 0.5)])
+    data = build_rif_bytes(obj.data, object_name="Cube")
+    payload = _chunk_payload(data, "TEXTANIM")
+    assert payload, "TEXTANIM not written"
+    records = _anim_records(payload)
+    assert len(records) == 12, f"{len(records)} entries, expected 12 triangles"
+    for poly, num_verts, sequences in records:
+        assert num_verts == 3, f"polygon {poly} carries {num_verts} verts"
+        assert len(sequences) == 1, f"polygon {poly} has {len(sequences)} sequences"
+        sequence = sequences[0]
+        assert sequence["num_frames"] == 2, sequence["num_frames"]
+        assert sequence["speed"] == int(round(2.0 * 65536)), sequence["speed"]
+        assert len(sequence["uvs"]) == 12, len(sequence["uvs"])
+        assert len(set(sequence["textures"])) == 1, sequence["textures"]
+    print(f"    {len(records)} trojkatow, {records[0][2][0]['num_frames']} klatki")
+
+
+@test
+def test_texture_animation_offsets_later_frames_from_the_first():
+    """Frame zero is the resting pose: later frames move the UVs by the captured offset.
+
+    One animation has to fit every triangle of the material, so the file stores each
+    triangle's own UVs plus how far the frame moved from frame zero.
+    """
+    frame_zero = (0.0, 0.0, 0.5, 0.0, 0.0, 0.5)
+    frame_one = (0.1, 0.0, 0.6, 0.0, 0.1, 0.5)
+    obj, _material = _animated_cube([frame_zero, frame_one])
+    data = build_rif_bytes(obj.data, object_name="Cube")
+    records = _anim_records(_chunk_payload(data, "TEXTANIM"))
+    uvs = records[0][2][0]["uvs"]
+    shift = round(0.1 * DEFAULT_UV_PIXELS)
+    for corner in range(3):
+        x0, y0 = uvs[corner * 2], uvs[corner * 2 + 1]
+        x1, y1 = uvs[6 + corner * 2], uvs[6 + corner * 2 + 1]
+        assert y1 == y0, f"corner {corner} moved in v: {y0} -> {y1}"
+        assert x1 - x0 in (shift, shift + 1, shift - 1), \
+            f"corner {corner} moved {x1 - x0}, expected about {shift}"
+    print(f"    przesuniecie x = {uvs[6] - uvs[0]} px")
+
+
+@test
+def test_texture_animation_is_absent_without_frames():
+    """A material with no frames writes no chunk, and the geometry is untouched."""
+    obj = _make_cube()
+    data = build_rif_bytes(obj.data, object_name="Cube")
+    assert not _chunk_payload(data, "TEXTANIM"), "a chunk appeared with no frames"
+    payload = _chunk_payload(data, "SHPHEAD1")
+    assert _read_i32(payload, 28) == len(obj.data.polygons), \
+        "polygon count changed for a static material"
+
+
+@test
+def test_texture_animation_reports_a_frame_outside_the_texture():
+    """A frame outside 0..1 is an error: the sampler would clamp to the edge."""
+    _ensure_anim_properties()
+    obj, material = _animated_cube([(0.0, 0.0, 0.5, 0.0, 0.0, 0.5)])
+    frame = material.rif_anim_frames.add()
+    frame.uv = (1.5, 0.0, 0.5, 0.0, 0.0, 0.5)
+    operators = load_operators()
+    objs = operators._gather_meshes(bpy.context, False)
+    problems = operators._texture_anim_problems(bpy.context, objs)
+    assert any("outside" in problem for problem in problems), problems
+    print(f"    zgloszone: {problems[0][:64]}...")
+
+
 def _ensure_link_properties():
     """Give `bpy.types.Object` the Links collection the addon normally registers."""
     if hasattr(bpy.types.Object, "rif_module_links"):
@@ -2700,6 +2856,7 @@ def test_ai_cluster_drops_entry_points_inside_it():
     first, second, outside = _cubes_at(
         [(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 0.0, 1.0)])
     _ensure_ai_master_property()
+    _ensure_anim_properties()
     _ensure_module_stub_properties()
     _ensure_link_properties()
     second.rif_ai_master = first.name

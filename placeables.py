@@ -228,6 +228,102 @@ class RIF_ModuleLink(bpy.types.PropertyGroup):
         default="")
 
 
+def _first_animated_polygon(material, context):
+    """Return the active mesh's first polygon that uses `material`, or None."""
+    obj = context.active_object
+    if obj is None or obj.type != "MESH" or obj.data is None:
+        return None
+    mesh = obj.data
+    for slot_index, slot_material in enumerate(mesh.materials):
+        if slot_material != material:
+            continue
+        for polygon in mesh.polygons:
+            if polygon.material_index == slot_index:
+                return polygon
+    return None
+
+
+def _polygon_uvs(polygon, mesh):
+    """Return the polygon's UVs in normalised space, or None without a UV layer."""
+    layer = mesh.uv_layers.active
+    if layer is None or len(layer.data) < len(mesh.loops):
+        return None
+    return [tuple(layer.data[index].uv) for index in polygon.loop_indices]
+
+
+class RIF_OT_anim_frame_add(bpy.types.Operator):
+    """Append a frame, copied from the last one so it can be nudged into place."""
+
+    bl_idname = "rif.anim_frame_add"
+    bl_label = "Add Frame"
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context):
+        """Add one frame to the material's animation."""
+        material = context.material
+        if material is None:
+            return {"CANCELLED"}
+        frame = material.rif_anim_frames.add()
+        existing = material.rif_anim_frames
+        if len(existing) > 1:
+            previous = existing[len(existing) - 2]
+            frame.uv = previous.uv
+        material.rif_anim_frame_index = len(existing) - 1
+        return {"FINISHED"}
+
+
+class RIF_OT_anim_frame_remove(bpy.types.Operator):
+    """Drop the last frame of the material's animation."""
+
+    bl_idname = "rif.anim_frame_remove"
+    bl_label = "Remove Frame"
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context):
+        """Remove one frame."""
+        material = context.material
+        if material is None or not material.rif_anim_frames:
+            return {"CANCELLED"}
+        material.rif_anim_frames.remove(len(material.rif_anim_frames) - 1)
+        material.rif_anim_frame_index = max(
+            0, min(material.rif_anim_frame_index,
+                   len(material.rif_anim_frames) - 1))
+        return {"FINISHED"}
+
+
+class RIF_OT_anim_frame_capture(bpy.types.Operator):
+    """Copy the UVs of the selected frame from the first triangle using this material."""
+
+    bl_idname = "rif.anim_frame_capture"
+    bl_label = "Capture"
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context):
+        """Write the captured UVs into the frame the panel is showing."""
+        material = context.material
+        if material is None or not material.rif_anim_frames:
+            return {"CANCELLED"}
+        polygon = _first_animated_polygon(material, context)
+        if polygon is None:
+            self.report({"ERROR"},
+                        "No polygon of the active mesh uses this material")
+            return {"CANCELLED"}
+        uvs = _polygon_uvs(polygon, context.active_object.data)
+        if uvs is None or len(uvs) < 3:
+            self.report({"ERROR"},
+                        "The animated face has no UVs; unwrap it first")
+            return {"CANCELLED"}
+        # A quad is fine: the exporter splits it into (0,1,2) and (0,2,3), so its first
+        # three corners are the UVs of the first triangle it produces.
+        uvs = uvs[:3]
+        index = min(material.rif_anim_frame_index,
+                    len(material.rif_anim_frames) - 1)
+        frame = material.rif_anim_frames[index]
+        frame.uv = (uvs[0][0], uvs[0][1], uvs[1][0], uvs[1][1],
+                    uvs[2][0], uvs[2][1])
+        return {"FINISHED"}
+
+
 class RIF_OT_module_link_add(bpy.types.Operator):
     """Append an empty link row to the active module."""
 
@@ -427,6 +523,60 @@ def _pickup_variant_items(self, context):
 FILM_NUMBERS = []
 
 
+#: Cache for the film catalogue: the key it was built for, the numbers and the names.
+_FILM_CACHE = {"key": None, "numbers": [], "names": {}}
+
+
+def _stamp(path):
+    """Return `(mtime_ns, size)` for `path`, or None when it is not there."""
+    try:
+        info = path.stat()
+    except OSError:
+        return None
+    return (info.st_mtime_ns, info.st_size)
+
+
+def _film_catalog(game_directory):
+    """Return `(numbers, names)` for the game's films, cached on the file stamps.
+
+    The panel draws on every redraw, so this must not touch the disk beyond two `stat`
+    calls: reading and decompressing `language.txt` took 241 ms, which is what made the
+    message object feel slow. Keying on the mtimes still notices a reinstalled game.
+    """
+    if not game_directory:
+        FILM_NUMBERS.clear()
+        _FILM_CACHE.update(key=None, numbers=[], names={})
+        return [], {}
+
+    folder = Path(game_directory) / "FMVs"
+    language = Path(game_directory) / "language.txt"
+    key = (game_directory, _stamp(folder), _stamp(language))
+    if _FILM_CACHE["key"] == key:
+        return _FILM_CACHE["numbers"], _FILM_CACHE["names"]
+
+    numbers = _read_film_numbers(folder)
+    names = _read_film_names(language)
+    _FILM_CACHE.update(key=key, numbers=numbers, names=names)
+    FILM_NUMBERS[:] = numbers
+    return numbers, names
+
+
+def _read_film_numbers(folder):
+    """Return the sorted film numbers found in `folder`."""
+    if not folder.is_dir():
+        return []
+    pattern = re.compile(r"^message(\d+)\.smk$", re.IGNORECASE)
+    numbers = []
+    for path in folder.iterdir():
+        if not path.is_file():
+            continue
+        match = pattern.match(path.name)
+        if match:
+            numbers.append(int(match.group(1)))
+    numbers.sort()
+    return numbers
+
+
 def _scan_films(game_directory):
     """Fill `FILM_NUMBERS` from the game's FMVs folder and return how many.
 
@@ -436,21 +586,7 @@ def _scan_films(game_directory):
     list empty rather than raising, because the field still accepts a number
     typed by hand.
     """
-    FILM_NUMBERS.clear()
-    if not game_directory:
-        return 0
-    folder = Path(game_directory) / "FMVs"
-    if not folder.is_dir():
-        return 0
-    pattern = re.compile(r"^message(\d+)\.smk$", re.IGNORECASE)
-    for path in folder.iterdir():
-        if not path.is_file():
-            continue
-        match = pattern.match(path.name)
-        if match:
-            FILM_NUMBERS.append(int(match.group(1)))
-    FILM_NUMBERS.sort()
-    return len(FILM_NUMBERS)
+    return len(_film_catalog(game_directory)[0])
 
 
 def _game_directory(context):
@@ -468,17 +604,19 @@ def _film_numbers_hint(limit=12):
 
 
 def _scan_film_names(game_directory):
-    """Return {number: "Level - text"} for the game's own message strings.
+    """Return {number: "Level - text"} for the game's own message strings, cached.
 
     The numbering is the order of the quoted entries, which is what the
     `TEXTSTRING_LEVELMSG_001` tags say, so entry 1 is the first quoted line. The
     level comment above each entry is the part worth showing: it says which
     story beat a film belongs to, which a bare number cannot.
     """
+    return _film_catalog(game_directory)[1]
+
+
+def _read_film_names(source):
+    """Return {number: "Level - text"} parsed from the game's text table."""
     names = {}
-    if not game_directory:
-        return names
-    source = Path(game_directory) / "language.txt"
     if not source.is_file():
         return names
     try:
@@ -2515,6 +2653,43 @@ bpy.types.Material.rif_material_invisible = bpy.props.BoolProperty(
         "straight through"),
     default=False)
 
+# ---- texture animation belongs to the material, not the object ----------
+class RIF_AnimFrame(bpy.types.PropertyGroup):
+    """One frame of a texture animation: a triangle's UVs in normalised space."""
+
+    uv: bpy.props.FloatVectorProperty(
+        name="UV",
+        description="The three UV corners of the captured triangle, in the same "
+                    "order as its vertices",
+        size=6, default=(0.0, 0.0, 0.0, 0.0, 0.0, 0.0))
+
+
+bpy.types.Material.rif_anim_speed = bpy.props.FloatProperty(
+    name="Speed (fps)",
+    description=(
+        "Frames per second. The file stores the speed in 16.16 fixed point, and "
+        "65536 there is exactly one frame per second. Retail uses half, one, two, "
+        "three and four"),
+    default=2.0, min=0.25, max=30.0)
+
+bpy.types.Material.rif_anim_smooth = bpy.props.BoolProperty(
+    name="Smooth UVs",
+    description=(
+        "txa_flag_interpolate_uvs: blend the UV rectangle between frames instead "
+        "of snapping. A texture that scrolls wants this; a switch or a lamp that "
+        "blinks does not"),
+    default=False)
+
+bpy.types.Material.rif_anim_stop = bpy.props.BoolProperty(
+    name="Stop at End",
+    description=(
+        "txa_flag_noloop: play through once and hold the last frame instead of "
+        "looping"),
+    default=False)
+
+bpy.types.Material.rif_anim_frame_index = bpy.props.IntProperty(
+    name="Frame", default=0, min=0)
+
 bpy.types.Object.rif_placed_switch = bpy.props.BoolProperty(
     name="Lever",
     description=(
@@ -3743,8 +3918,10 @@ class RIF_PT_placeable(bpy.types.Panel):
                 box.label(text=f"Films in the game: {shown}", icon="FILE_MOVIE")
                 # The game's own text table is the only description a film has:
                 # `message25.smk` says nothing, but the line and the level it
-                # belongs to do.
-                name = _scan_film_names(game_directory).get(int(settings.film))
+                # belongs to do. Only looked up once a film is chosen -- the table
+                # is cached, but there is no reason to ask for it otherwise.
+                name = (_scan_film_names(game_directory).get(int(settings.film))
+                        if settings.film else None)
                 if name:
                     box.label(text=name[:78], icon="TEXT")
             elif game_directory:
@@ -3928,6 +4105,28 @@ class RIF_PT_material_avp(bpy.types.Panel):
             box.label(text="Players and NPCs stop at it; bullets pass through",
                       icon="INFO")
 
+        box = layout.box()
+        box.label(text="Texture Animation", icon="TEXTURE")
+        frames = getattr(material, "rif_anim_frames", ())
+        if not frames:
+            box.label(text="Static: this texture never animates", icon="INFO")
+        else:
+            box.label(text=f"{len(frames)} frame(s) of UV animation", icon="INFO")
+        box.prop(material, "rif_anim_speed")
+        box.prop(material, "rif_anim_smooth")
+        box.prop(material, "rif_anim_stop")
+        row = box.row(align=True)
+        row.operator("rif.anim_frame_add", icon="ADD", text="Add Frame")
+        row.operator("rif.anim_frame_remove", icon="REMOVE", text="Remove Frame")
+        if frames:
+            box.prop(material, "rif_anim_frame_index")
+            row = box.row(align=True)
+            row.operator("rif.anim_frame_capture", icon="EYEDROPPER",
+                         text="Capture")
+            box.label(text="Frame 0 is the resting pose", icon="INFO")
+            box.label(text="Move the UVs, then Capture the next frame",
+                      icon="INFO")
+
 
 class RIF_PT_world_audio(bpy.types.Panel):
     """Audio settings for the current level, kept on the scene's World.
@@ -3976,6 +4175,10 @@ class RIF_PT_world_audio(bpy.types.Panel):
 
 
 CLASSES = (
+    RIF_AnimFrame,
+    RIF_OT_anim_frame_add,
+    RIF_OT_anim_frame_remove,
+    RIF_OT_anim_frame_capture,
     RIF_PT_module,
     # Before the settings that carry a collection of them.
     RIF_SwitchTarget,
@@ -4009,6 +4212,13 @@ def register_placeables():
             "Modules this one is linked to, used when Link Mode is By List. A "
             "link is mutual: the engine derives the visibility graph from the "
             "tree, so a one-sided entry still joins both ways"))
+    # Same reason: RIF_AnimFrame has no rna type until it is registered.
+    bpy.types.Material.rif_anim_frames = bpy.props.CollectionProperty(
+        type=RIF_AnimFrame,
+        description=(
+            "Frames of a UV animation for this material, captured from a triangle "
+            "that uses it. Frame 0 is the resting pose; the exporter writes the "
+            "others as offsets from it"))
     # The sound folder belongs to the level, and a .blend holds several scenes,
     # so it lives on the World rather than in the addon preferences.
     bpy.types.World.rif_sky_colour = bpy.props.FloatVectorProperty(
@@ -4167,6 +4377,7 @@ def register_placeables():
 
 def unregister_placeables():
     """Undo everything register_placeables() did."""
+    del bpy.types.Material.rif_anim_frames
     del bpy.types.World.rif_sound_directory
     del bpy.types.Object.rif_placeable
     # The module flags, in the reverse order to their creation.

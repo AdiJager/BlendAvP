@@ -2643,6 +2643,64 @@ def _ai_cluster_problems(context, objs):
     return problems
 
 
+def _texture_anim_problems(context, objs):
+    """Return what is wrong with the materials' UV animations, worst first.
+
+    Every failure here is silent in the game. `SetupAnimOnTriangle` returns without a word
+    when the polygon has no UVs (`chnkload.cpp:1823`), a material with no texture has
+    nothing to sample, and a frame outside the texture reads whatever the sampler clamps
+    to. Nothing else in the pipeline would tell the author.
+    """
+    from .rif.builder import rim_name_for_material
+
+    problems = []
+    animated = set()
+
+    for material in bpy.data.materials:
+        frames = getattr(material, "rif_anim_frames", None)
+        if not frames:
+            continue
+        animated.add(material.name)
+
+        if not rim_name_for_material(material):
+            problems.append(
+                f"material {material.name!r} animates but has no texture, so there is "
+                f"nothing to sample")
+
+        if len(frames) > 255:
+            problems.append(
+                f"material {material.name!r} has {len(frames)} frames; retail never "
+                f"uses more than 6 and the runtime's frame counter may not hold them")
+
+        for index, frame in enumerate(frames):
+            values = list(frame.uv)
+            if len(values) != 6:
+                problems.append(
+                    f"frame {index} of {material.name!r} does not hold three UV "
+                    f"corners")
+                continue
+            outside = [value for value in values if value < 0.0 or value > 1.0]
+            if outside:
+                problems.append(
+                    f"frame {index} of {material.name!r} samples outside its "
+                    f"texture ({outside[0]:.2f})")
+
+    for obj in objs:
+        mesh = getattr(obj, "data", None)
+        if mesh is None or not getattr(mesh, "materials", None):
+            continue
+        if getattr(mesh, "uv_layers", None) and mesh.uv_layers.active:
+            continue
+        for material in mesh.materials:
+            if material is not None and material.name in animated:
+                problems.append(
+                    f"{obj.name!r} uses animated material {material.name!r} but has no "
+                    f"UV layer, so the loader skips the animation")
+                break
+
+    return problems
+
+
 def _visibility_link_problems(context, objs, hierarchy):
     """Return what is wrong with the Links lists, worst first.
 
@@ -3229,6 +3287,7 @@ class RIF_OT_validate_level(bpy.types.Operator):
         visibility = _visibility_links(objs, "LIST")
         problems.extend(_module_layout_problems(objs, hierarchy,
                                               visibility))
+        problems.extend(_texture_anim_problems(context, objs))
         problems.extend(_ai_cluster_problems(context, objs))
         problems.extend(_visibility_link_problems(context, objs,
                                                   hierarchy))
