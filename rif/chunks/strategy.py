@@ -97,6 +97,10 @@ def compose_integrity(value):
     return SPARES_MARKER | (value & INTEGRITY_MASK)
 
 
+# `PVISIBLE.C:1144`: an integrity above 20 marks the object `Indestructable`. Retail's
+# own way of saying it is 21, which appears on 320 static decorations.
+INDESTRUCTIBLE_INTEGRITY = 21
+
 # What retail uses for a pickup: mass 50 and this integrity, in 96%+ of cases.
 DEFAULT_MASS = 50
 DEFAULT_INTEGRITY = 0x80000002

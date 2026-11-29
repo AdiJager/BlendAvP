@@ -473,6 +473,9 @@ def build_rif_level(objects, level_name, texture_paths=None, texture_sizes=None,
         0x1000 on a module shape (see the SHAPE_FLAG_EXTERNALFILE note at
         the top of this module).
     """
+
+    global _LEVEL_NAME
+    _LEVEL_NAME = str(level_name)
     objects = list(objects)
     # No shell is a legal level: a scene holding only placed objects still has a
     # world, a texture table and an environment, which is everything the engine
@@ -1195,12 +1198,29 @@ def _pickup_strategy(obj):
     )
 
 
-def _trigger_strategy(obj):
-    """Return a SimpleObject strategy carrying this object's trigger.
+#: Level name of the build in progress, so a target id can be computed deep inside the
+#: object writers. `build_rif_level` sets it before anything is written; the exporter is
+#: single-threaded, so one module-level slot is enough.
+_LEVEL_NAME = ""
 
-    Only when something would actually be sent: a strategy with no target and
-    no flags is dead weight, and 6987 of the shipped objects carry exactly
-    that.
+
+def _target_object_id(name):
+    """Return the id `name` will carry in the level being built."""
+    from .chunks.trigger import object_id
+
+    return object_id(_LEVEL_NAME, name)
+
+
+def _trigger_strategy(obj):
+    """Return the SimpleObject strategy for a placed object, always.
+
+    A placed object with no strategy is not passive: `add_default_object`
+    (`Objsetup.cpp:843-847`) gives it type `IOT_Furniture`, mass 5 and integrity 2, so it
+    is dynamic and breaks in two hits -- which is what made plain decorations slide and
+    shatter when shot at. Retail writes a strategy for 8 833 of its 9 112 placed objects.
+
+    Type 0 (`IOT_Static`) selects `DYNAMICS_TEMPLATE_STATIC`, so the object cannot be
+    pushed, and an integrity above 20 sets `Indestructable` (`PVISIBLE.C:1132-1156`).
     """
     on_destroy = bool(getattr(obj, "rif_trigger_on_destroy", False))
     on_pickup = bool(getattr(obj, "rif_trigger_on_pickup", False))
@@ -1209,9 +1229,9 @@ def _trigger_strategy(obj):
     # A video screen needs a strategy even with nothing to trigger: its type is
     # what makes the engine give it the behaviour that lights the room.
     video_screen = bool(getattr(obj, "rif_video_screen", False))
-    if not (on_destroy or on_pickup or destructible or explosion
-            or video_screen):
-        return None
+    # A notification of destruction, or an explosion, only means something if the
+    # object can actually be destroyed, so those count as breakable too.
+    breakable = destructible or on_destroy or explosion != 0
 
     # A target is only needed to send a message to something else. The
     # explosion is about this object being destroyed, and the engine reads it
@@ -1219,18 +1239,25 @@ def _trigger_strategy(obj):
     # still needs a strategy, or it cannot blow up at all.
     target = getattr(obj, "rif_trigger_target", None)
 
-    from .chunks.strategy import (AVPStrategyChunk, IOT_VIDEO_SCREEN,
-                                  compose_integrity, trigger_flags)
+    from .chunks.strategy import (AVPStrategyChunk, DEFAULT_MASS,
+                                  IOT_VIDEO_SCREEN,
+                                  INDESTRUCTIBLE_INTEGRITY, compose_integrity,
+                                  trigger_flags)
     from .chunks.trigger import virtual_object_id
 
-    # Integrity 0 means indestructible, so a Destructible object left at the
-    # default 0 could never be destroyed and its explosion would never fire.
-    # One is the weakest thing that still breaks, and the spares marker goes on
-    # the way it does for every other SimpleStrategy this exporter writes.
+    # An integrity of 0 is not "immune": `PVISIBLE.C:1149` reads anything below 1 as
+    # "die immediately". Immunity is written as 21, which the engine reads as
+    # `Indestructable`; a breakable object takes its own hit count, with One as the
+    # weakest thing that still breaks.
     integrity = (compose_integrity(max(1, int(getattr(obj, "rif_integrity", 1))))
-                 if destructible else 0)
+                 if breakable
+                 else compose_integrity(INDESTRUCTIBLE_INTEGRITY))
+    # A static, indestructible decoration carries no mass in retail; a breakable one
+    # keeps the mass a placed object normally has.
+    mass = DEFAULT_MASS if breakable else 0
     return AVPStrategyChunk(
         type_id=IOT_VIDEO_SCREEN if video_screen else 0,
+        mass=mass,
         integrity=integrity,
         flags=trigger_flags(
             on_destroy if target is not None else False,
@@ -1241,7 +1268,7 @@ def _trigger_strategy(obj):
                         else 0),
         # The chunk stores the id as one 64-bit word, so the bytes the
         # trigger writer produces are packed little-endian. Zero means "nobody".
-        target_id=(int.from_bytes(virtual_object_id(target.name), "little")
+        target_id=(int.from_bytes(_target_object_id(target.name), "little")
                    if target is not None else 0),
     )
 
@@ -1267,11 +1294,9 @@ def _bin_switch_strategy(obj):
     target = getattr(obj, "rif_switch_target", None)
     target_id = b"\x00" * 8
     if target is not None:
-        # The same object id the target itself carries.
-        # The id the target itself will carry: the engine matches by it,
-        # and the virtual-object scheme is the one the trigger writer uses.
-        from .chunks.trigger import virtual_object_id
-        target_id = virtual_object_id(target.name)
+        # The id the target itself carries, which is the level name glued to its
+        # own name (`OBCHUNK.CPP:394-425`), not the virtual-object one.
+        target_id = _target_object_id(target.name)
 
     return BinSwitchStrategyChunk(
         flags=flags,
