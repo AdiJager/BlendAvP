@@ -2189,10 +2189,10 @@ class RIF_PT_module(bpy.types.Panel):
                 else:
                     box.label(text="AI cluster: none (its own AI node)",
                               icon="INFO")
-            # A search over the scene's objects rather than a pointer: the pointer's
-            # dropdown listed the whole .blend and rebuilding it hung the viewport.
-            box.prop_search(obj, "rif_ai_master", context.scene, "objects",
-                            text="Master")
+            # A plain text field, the way the Links list works: the field holds the
+            # head module's name, and a search widget over the scene's objects was
+            # both slower to open and no more accurate.
+            box.prop(obj, "rif_ai_master", text="Cluster Head")
 
             box.label(text="These change how bots move, not how it looks",
                       icon="INFO")
@@ -2344,6 +2344,18 @@ class RIF_PT_module(bpy.types.Panel):
                 # with the switch that makes the object destructible at all.
                 box.prop(obj, "rif_integrity")
                 box.prop(obj, "rif_trigger_explosion")
+                box.prop(obj, "rif_fragment_sound")
+                from . import sounds
+                if not getattr(obj, "rif_fragments", False):
+                    box.label(text="Needs fragments: without pieces it does not "
+                                   "break into anything", icon="INFO")
+                elif (getattr(obj, "rif_fragment_sound", "") or "") in (
+                        "", sounds.NONE_CHOICE):
+                    box.label(text="No sound: the engine plays its own explosion",
+                              icon="INFO")
+                else:
+                    box.label(text="Resolves through the level's Sound Directory",
+                              icon="INFO")
                 box.prop(obj, "rif_trigger_on_destroy")
             box.prop(obj, "rif_trigger_on_pickup")
             if (getattr(obj, "rif_trigger_on_destroy", False)
@@ -2764,6 +2776,17 @@ bpy.types.Object.rif_destructible = bpy.props.BoolProperty(
         "The object can be destroyed. Off means it takes no damage at all, "
         "which is what 2453 of the shipped objects are"),
     default=False)
+
+bpy.types.Object.rif_fragment_sound = bpy.props.EnumProperty(
+    name="Sound",
+    description=(
+        "Sound played where the pieces land when this object breaks, resolved "
+        "through the level's Sound Directory. Its list is the game's own, ordered "
+        "so the sounds retail uses most come first; type to filter it. With none, "
+        "the engine plays its generic explosion instead"),
+    # Deferred: `_sound_items` is defined further down. Its first entry is the
+    # explicit empty choice, which is what `sounds.NONE_CHOICE` marks.
+    items=lambda self, context: _sound_items(self, context))
 
 bpy.types.Object.rif_integrity = bpy.props.IntProperty(
     name="Integrity",

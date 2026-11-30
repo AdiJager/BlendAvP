@@ -2646,6 +2646,36 @@ def _ai_cluster_problems(context, objs):
     return problems
 
 
+def _fragment_sound_problems(context, objs):
+    """Return what is wrong with the sounds of breaking objects, worst first.
+
+    A `FRGSOUND` naming a file the level's Sound Directory cannot resolve plays nothing at
+    all: `Bh_debri.c:683` tests `sound_loaded` before playing, and the generic explosion
+    only covers a *missing* chunk. So a typo is silent, which is exactly what a validator
+    is for.
+    """
+    from . import sounds
+
+    problems = []
+    root = sounds.game_root(context)
+    directory = sounds.directory_of(context)
+    available = set(sounds.sound_names(root, directory)) if root else set()
+
+    for obj in objs:
+        name = (getattr(obj, "rif_fragment_sound", "") or "").strip()
+        if not name or name == sounds.NONE_CHOICE:
+            continue
+        if not root:
+            continue
+        if name not in available:
+            problems.append(
+                f"{obj.name!r} breaks with the sound {name!r}, which is not in the "
+                f"level's Sound Directory. The engine only falls back to its own "
+                f"explosion when no sound is set, so this one plays nothing")
+
+    return problems
+
+
 def _texture_anim_problems(context, objs):
     """Return what is wrong with the materials' UV animations, worst first.
 
@@ -3290,6 +3320,7 @@ class RIF_OT_validate_level(bpy.types.Operator):
         visibility = _visibility_links(objs, "LIST")
         problems.extend(_module_layout_problems(objs, hierarchy,
                                               visibility))
+        problems.extend(_fragment_sound_problems(context, objs))
         problems.extend(_texture_anim_problems(context, objs))
         problems.extend(_ai_cluster_problems(context, objs))
         problems.extend(_visibility_link_problems(context, objs,

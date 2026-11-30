@@ -143,17 +143,49 @@ class SubShapeChunk(Chunk):
         return b"".join(child.serialize() for child in self.children)
 
 
+class FragmentSoundChunk(Chunk):
+    """FRGSOUND — the sound played when the object breaks.
+
+    Layout from `fragchnk.cpp:226-254`: five ints, then the file name padded so that
+    `chunk_size == 32 + ((strlen(name) + 4) & ~3)`. Retail's own numbers are the
+    defaults: 5 m of full volume, silence by 40 m, volume 127, no pitch shift.
+    """
+
+    identifier = "FRGSOUND"
+
+    def __init__(self, wav_name, inner_range=5000, outer_range=40000,
+                 max_volume=127, pitch=0):
+        self.wav_name = str(wav_name)
+        self.inner_range = int(inner_range)
+        self.outer_range = int(outer_range)
+        self.max_volume = int(max_volume)
+        self.pitch = int(pitch)
+
+    def payload(self) -> bytes:
+        """Serialise the five ints and the padded file name."""
+        buf = bytearray(struct.pack("<5i", self.inner_range, self.outer_range,
+                                    self.max_volume, self.pitch, 0))
+        name = self.wav_name.encode("latin-1")
+        length = (len(name) + 4) & ~3
+        buf += name.ljust(length, b"\x00")
+        return bytes(buf)
+
+
 class ShapeFragmentsChunk(Chunk):
     """SHPFRAGS — the piece table hanging off the parent's REBSHAPE."""
 
     identifier = "SHPFRAGS"
 
-    def __init__(self, pieces=None):
+    def __init__(self, pieces=None, sound=None):
         self.pieces = list(pieces or [])
+        self.sound = sound
 
     def payload(self) -> bytes:
-        """Concatenate the pieces."""
-        return b"".join(piece.serialize() for piece in self.pieces)
+        """Concatenate the pieces, then the sound if there is one."""
+        payload = b"".join(piece.serialize() for piece in self.pieces)
+        if self.sound is not None:
+            payload += self.sound.serialize()
+        return payload
 
 
 def build_piece(name, file_id_num, num_verts, num_polys, radius, maximum,
@@ -201,6 +233,6 @@ def build_piece(name, file_id_num, num_verts, num_polys, radius, maximum,
     return SubShapeChunk(children)
 
 
-def build_fragments_chunk(pieces):
-    """Build the SHPFRAGS chunk from a list of SUBSHAPE chunks."""
-    return ShapeFragmentsChunk(pieces)
+def build_fragments_chunk(pieces, sound=None):
+    """Build the SHPFRAGS chunk from a list of SUBSHAPE chunks, plus its sound."""
+    return ShapeFragmentsChunk(pieces, sound=sound)

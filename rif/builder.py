@@ -1384,7 +1384,8 @@ def _fragments_for(obj):
     if not getattr(obj, "rif_fragments", False):
         return None
 
-    from .chunks.fragments import build_fragments_chunk, build_piece
+    from .chunks.fragments import (FragmentSoundChunk, build_fragments_chunk,
+                                   build_piece)
 
     pieces = []
     for child in obj.children:
@@ -1429,7 +1430,25 @@ def _fragments_for(obj):
 
     if not pieces:
         return None
-    return build_fragments_chunk(pieces)
+    sound = _fragment_sound_for(obj)
+    return build_fragments_chunk(pieces, sound=sound)
+
+
+def _fragment_sound_for(obj):
+    """Return the FRGSOUND chunk for this object, or None.
+
+    Without it the engine plays `SID_EXPLOSION` (`Bh_debri.c:678`), so one is written
+    whenever the artist named a file.
+    """
+    # `sounds.NONE_CHOICE`, spelled out: the builder is loaded without the package
+    # around it in the tests, and it should not depend on a UI constant anyway.
+    name = (getattr(obj, "rif_fragment_sound", "") or "").strip()
+    if not name or name == "__none__":
+        return None
+
+    from .chunks.fragments import FragmentSoundChunk
+
+    return FragmentSoundChunk(name)
 
 
 def _track_for(obj):

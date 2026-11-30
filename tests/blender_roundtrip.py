@@ -2639,6 +2639,28 @@ def test_area_switch_can_target_a_lamp():
         del bpy.types.Object.rif_placeable
 
 
+@test
+def test_a_level_with_no_sound_choice_keeps_the_engine_explosion():
+    """With "none" chosen, the exported level carries no FRGSOUND at all.
+
+    That is the fallback: `Bh_debri.c:676-679` plays `SID_EXPLOSION` when the shape has no
+    fragment sound, and plays nothing when a chunk names a file it cannot load.
+    """
+    _ensure_trigger_properties()
+    _ensure_module_stub_properties()
+    sounds = load_package_module("sounds")
+    parent, piece = _cubes_at([(0.0, 0.0, 0.0), (1.0, 0.0, 0.0)])
+    parent.rif_fragments = True
+    piece.parent = parent
+    if hasattr(parent, "rif_fragment_sound"):
+        parent.rif_fragment_sound = sounds.NONE_CHOICE
+
+    data = build_rif_level([parent], "lvl")
+    assert b"SHPFRAGS" in data, "the pieces were not written at all"
+    assert b"FRGSOUND" not in data, "a sound chunk was written for the none choice"
+    print("    brak FRGSOUND, gra zagra SID_EXPLOSION")
+
+
 def _ensure_trigger_properties():
     """Register the destruction fields the strategy reads, as the addon does."""
     if not hasattr(bpy.types.Object, "rif_destructible"):
@@ -2648,6 +2670,9 @@ def _ensure_trigger_properties():
     if not hasattr(bpy.types.Object, "rif_trigger_explosion"):
         bpy.types.Object.rif_trigger_explosion = bpy.props.StringProperty(
             default="0")
+    if not hasattr(bpy.types.Object, "rif_fragment_sound"):
+        bpy.types.Object.rif_fragment_sound = bpy.props.StringProperty(
+            default="")
 
 
 def _strategy_fields(chunk):
@@ -2692,6 +2717,145 @@ def test_destructible_object_keeps_its_hit_count():
     assert mass != 0, "a destructible object should keep a mass"
     assert integrity == 3, f"integrity {integrity} lost the author's hit count"
     print(f"    mass={mass} integrity={integrity}")
+
+
+@test
+def test_fragment_sound_chunk_matches_the_engine_layout():
+    """FRGSOUND is five ints then a padded name (`fragchnk.cpp:226-254`).
+
+    `chunk_size` is 32 + ((len + 4) & ~3), so the payload is 20 + that much. Retail's own
+    numbers are the defaults: 5 m of full volume, silence by 40 m, volume 127, pitch 0.
+    """
+    fragments = load_package_module("rif.chunks.fragments")
+    chunk = fragments.FragmentSoundChunk("litebreak.wav")
+    payload = chunk.payload()
+    name_length = (len("litebreak.wav") + 4) & ~3
+    assert len(payload) == 20 + name_length, len(payload)
+    inner, outer, volume, pitch, pad = _read_i32(payload, 0), _read_i32(payload, 4), \
+        _read_i32(payload, 8), _read_i32(payload, 12), _read_i32(payload, 16)
+    assert (inner, outer, volume, pitch, pad) == (5000, 40000, 127, 0, 0), \
+        (inner, outer, volume, pitch, pad)
+    assert payload[20:].split(b"\x00")[0] == b"litebreak.wav", payload[20:]
+    print(f"    FRGSOUND {len(payload)} B")
+
+
+@test
+def test_fragments_carry_a_sound_when_one_is_given():
+    """A SHPFRAGS chunk carries its FRGSOUND after the pieces.
+
+    The field is a list over the game's sound library, so the test reaches the writer
+    directly: what matters is that the chunk lands inside `SHPFRAGS`, which is where
+    `chnkload.cpp:940` looks for it.
+    """
+    fragments = load_package_module("rif.chunks.fragments")
+    sound = fragments.FragmentSoundChunk("chairbreak.wav")
+    chunk = fragments.build_fragments_chunk([], sound=sound)
+    payload = chunk.payload()
+    assert b"FRGSOUND" in payload, "the sound chunk is missing"
+    at = payload.index(b"FRGSOUND") + 12
+    name = payload[at + 20:].split(b"\x00")[0]
+    assert name == b"chairbreak.wav", name
+    print(f"    dzwiek w SHPFRAGS: {name.decode('latin-1')}")
+
+
+@test
+def test_the_empty_sound_choice_writes_nothing():
+    """The list's empty entry means "no sound", not a file called __none__.
+
+    An EnumProperty always holds something, so the writer has to compare against
+    `sounds.NONE_CHOICE`; without that the engine would look for a file by that name,
+    fail to load it, and play nothing at all instead of its own explosion.
+    """
+    _ensure_trigger_properties()
+    _ensure_module_stub_properties()
+    sounds = load_package_module("sounds")
+    parent, piece = _cubes_at([(0.0, 0.0, 0.0), (1.0, 0.0, 0.0)])
+    parent.rif_fragments = True
+    piece.parent = parent
+
+    builder = load_package_module("rif.builder")
+    if hasattr(parent, "rif_fragment_sound"):
+        parent.rif_fragment_sound = sounds.NONE_CHOICE
+    payload = builder._fragments_for(parent).payload()
+    assert b"FRGSOUND" not in payload, "the empty choice still wrote a sound chunk"
+
+
+def _ensure_trigger_properties():
+    """Register the destruction fields the strategy reads, as the addon does."""
+    if not hasattr(bpy.types.Object, "rif_destructible"):
+        bpy.types.Object.rif_destructible = bpy.props.BoolProperty(default=False)
+    if not hasattr(bpy.types.Object, "rif_integrity"):
+        bpy.types.Object.rif_integrity = bpy.props.IntProperty(default=1)
+    if not hasattr(bpy.types.Object, "rif_trigger_explosion"):
+        bpy.types.Object.rif_trigger_explosion = bpy.props.StringProperty(
+            default="0")
+    if not hasattr(bpy.types.Object, "rif_fragment_sound"):
+        bpy.types.Object.rif_fragment_sound = bpy.props.StringProperty(
+            default="")
+
+
+def _strategy_fields(chunk):
+    """Return (strategy_type, type_id, mass, integrity) from an AVPSTRAT chunk."""
+    payload = chunk.payload()
+    integrity = _read_i32(payload, 32) & 0x7FFFFFFF
+    return (_read_i32(payload, 8), _read_i32(payload, 20),
+            _read_i32(payload, 28), integrity)
+
+
+@test
+def test_plain_object_is_static_and_indestructible():
+    """A placed object with no options is written as type 0 with integrity 21.
+
+    Without the chunk the engine takes `add_default_object`, which is furniture with
+    mass 5 and two hit points -- so the object could be shot across the room and broken.
+    """
+    _ensure_trigger_properties()
+    builder = load_package_module("rif.builder")
+    obj = _make_cube()
+    chunk = builder._trigger_strategy(obj)
+    assert chunk is not None, "a plain object still produces no strategy"
+    strategy_type, type_id, mass, integrity = _strategy_fields(chunk)
+    assert strategy_type == 62, strategy_type
+    assert type_id == 0, f"type {type_id} is not IOT_Static"
+    assert mass == 0, f"mass {mass} would let physics move it"
+    assert integrity == 21, f"integrity {integrity} is not above 20 (indestructible)"
+    print(f"    type={type_id} mass={mass} integrity={integrity}")
+
+
+@test
+def test_destructible_object_keeps_its_hit_count():
+    """Destructible keeps the author's integrity and a normal mass."""
+    _ensure_trigger_properties()
+    builder = load_package_module("rif.builder")
+    obj = _make_cube()
+    obj.rif_destructible = True
+    obj.rif_integrity = 3
+    chunk = builder._trigger_strategy(obj)
+    _strategy_type, type_id, mass, integrity = _strategy_fields(chunk)
+    assert type_id == 0, type_id
+    assert mass != 0, "a destructible object should keep a mass"
+    assert integrity == 3, f"integrity {integrity} lost the author's hit count"
+    print(f"    mass={mass} integrity={integrity}")
+
+
+@test
+def test_fragment_sound_chunk_matches_the_engine_layout():
+    """FRGSOUND is five ints then a padded name (`fragchnk.cpp:226-254`).
+
+    `chunk_size` is 32 + ((len + 4) & ~3), so the payload is 20 + that much. Retail's own
+    numbers are the defaults: 5 m of full volume, silence by 40 m, volume 127, pitch 0.
+    """
+    fragments = load_package_module("rif.chunks.fragments")
+    chunk = fragments.FragmentSoundChunk("litebreak.wav")
+    payload = chunk.payload()
+    name_length = (len("litebreak.wav") + 4) & ~3
+    assert len(payload) == 20 + name_length, len(payload)
+    inner, outer, volume, pitch, pad = _read_i32(payload, 0), _read_i32(payload, 4), \
+        _read_i32(payload, 8), _read_i32(payload, 12), _read_i32(payload, 16)
+    assert (inner, outer, volume, pitch, pad) == (5000, 40000, 127, 0, 0), \
+        (inner, outer, volume, pitch, pad)
+    assert payload[20:].split(b"\x00")[0] == b"litebreak.wav", payload[20:]
+    print(f"    FRGSOUND {len(payload)} B")
 
 
 def _ensure_anim_properties():
