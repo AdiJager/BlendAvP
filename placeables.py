@@ -1752,12 +1752,6 @@ PLACEABLES = (
             "a second one is a mistake - the game reads a single chunk."),
         "EMPTY_AXIS", CAT_GENERATOR, KIND_GLOBAL_GENERATOR),
     _PlaceableSpec(
-        "pickup_weapon", "Weapon  (choose none)", (
-            "Placeholder entry kept for the category; use one of the specific "
-            "weapons below, which preset the sub_type"),
-        "MESH_CUBE", CAT_PICKUP, KIND_PICKUP, pickup_type=2,
-        flags={"sub_type": 0}),
-    _PlaceableSpec(
         "pickup_weapon_pulserifle", "Weapon: Pulse Rifle", (
             "IOT_Weapon (2), sub_type 0. Only the eight marine weapons "
             "appear in retail - the Predator and Alien start armed, so no "
@@ -2343,6 +2337,10 @@ class RIF_PT_module(bpy.types.Panel):
                 # Destruction is the event these three belong to, so they live
                 # with the switch that makes the object destructible at all.
                 box.prop(obj, "rif_integrity")
+                box.prop(obj, "rif_object_mass")
+                if int(getattr(obj, "rif_object_mass", 50)) == 0:
+                    box.label(text="Mass 0: it breaks but never moves",
+                              icon="INFO")
                 box.prop(obj, "rif_trigger_explosion")
                 box.prop(obj, "rif_fragment_sound")
                 from . import sounds
@@ -2392,6 +2390,12 @@ class RIF_PT_module(bpy.types.Panel):
                 inner.prop(obj, "rif_light_colour")
                 inner.prop(obj, "rif_light_off_colour")
                 inner.prop(obj, "rif_light_on_at_start")
+                # No mass here: a lamp has no physics body (`add_placed_light`),
+                # so a mass field would promise something the engine ignores. No hit
+                # count either: off is one hit, on is immunity.
+                inner.prop(obj, "rif_light_indestructible")
+                if not getattr(obj, "rif_light_indestructible", False):
+                    inner.label(text="One hit breaks it", icon="INFO")
 
                 shape = box.box()
                 shape.label(text="Behavior", icon="PLAY")
@@ -2583,6 +2587,24 @@ bpy.types.Object.rif_light_range = bpy.props.FloatProperty(
     name="Range",
     description="How far the light reaches, in meters",
     default=10.0, min=0.1, soft_max=100.0, precision=2)
+
+# A lamp's own strategy numbers. Retail's are 50 g and two hits in 2 843 of its
+# 2 846 lamps, and the builder used to read both from properties that never existed.
+bpy.types.Object.rif_light_mass = bpy.props.IntProperty(
+    name="Mass",
+    description=(
+        "SimpleStrategy.mass of a lamp, in grams. Retail writes 50, and the engine "
+        "ignores it: `add_placed_light` gives a lamp no physics body, so nothing can "
+        "push it. Kept only so the record matches retail"),
+    default=50, min=0, max=1000000)
+
+bpy.types.Object.rif_light_indestructible = bpy.props.BoolProperty(
+    name="Indestructible",
+    description=(
+        "The lamp cannot be destroyed. Off means one hit is enough, which is what "
+        "a breakable lamp wants and what 269 of retail's own lamps do. On writes an "
+        "integrity above 20, which the engine reads as indestructible"),
+    default=False)
 
 bpy.types.Object.rif_light_colour = bpy.props.FloatVectorProperty(
     name="Color",
@@ -2788,11 +2810,22 @@ bpy.types.Object.rif_fragment_sound = bpy.props.EnumProperty(
     # explicit empty choice, which is what `sounds.NONE_CHOICE` marks.
     items=lambda self, context: _sound_items(self, context))
 
+bpy.types.Object.rif_object_mass = bpy.props.IntProperty(
+    name="Mass",
+    description=(
+        "SimpleStrategy.mass in grams: how much a shot pushes this object. 0 keeps "
+        "it where it stands. Retail uses 50 for most things and 1000-2000 for "
+        "furniture it wants knocked over"),
+    default=50, min=0, max=1000000)
+
 bpy.types.Object.rif_integrity = bpy.props.IntProperty(
     name="Integrity",
-    description=("How many hits it takes. 16 is what every lamp in the "
-                 "shipped levels uses"),
-    default=1, min=1, soft_max=100)
+    description=(
+        "How many hits it takes. 20 is the most the engine allows a breakable "
+        "object: above that it marks the object indestructible instead, which is why "
+        "the slider stops at 20. 0 breaks it on the first hit. Retail's own lamps use "
+        "between 0 and 15"),
+    default=1, min=0, max=20)
 
 bpy.types.Object.rif_trigger_on_destroy = bpy.props.BoolProperty(
     name="Notify When Destroyed",
@@ -3533,7 +3566,24 @@ DORMANT_NPC_TYPES = (1, 5, 8)
 #: what every generator below it may produce, so it sits above them all.
 #: `preset` holds the named emitters, which belong below the plain Particle
 #: Generator they are shortcuts for.
-GROUP_ORDER = ("budget", "preset", "generator", "alien", "solo")
+#: Order of the sections inside a category. A group missing from this tuple sorts
+#: above every other one, which is how a stray entry used to jump to the top of the
+#: menu, so every group a category can produce has to be listed here.
+GROUP_ORDER = ("key", "orb", "ammo", "weapon", "sustain",
+               "budget", "preset", "generator", "alien", "solo")
+
+#: `INANIMATEOBJECT_TYPE` to the section it belongs in, for the Pickups menu. The
+#: security pass and the energy orb are one of a kind, so each gets its own rule;
+#: weapons and ammunition are the long lists; a medkit, armour and the field charge
+#: are the things that top the player up.
+PICKUP_GROUPS = {
+    13: "key",      # IOT_SpecialPickupObject -- Security Pass
+    15: "orb",      # IOT_FieldCharge -- Energy Orb
+    3: "ammo",      # IOT_Ammo
+    2: "weapon",    # IOT_Weapon
+    4: "sustain",   # IOT_Health -- Medkit
+    5: "sustain",   # IOT_Armour
+}
 
 
 def _entry_group(spec):
@@ -3548,6 +3598,8 @@ def _entry_group(spec):
         # The named emitters are shortcuts for the plain entry above them, so
         # they come after it, below a rule.
         return "any" if spec.key == "particle_generator" else "preset"
+    if spec.category == CAT_PICKUP:
+        return PICKUP_GROUPS.get(spec.pickup_type, "weapon")
     if spec.category != CAT_GENERATOR:
         return "solo" if "(single player)" in spec.label else "any"
     if spec.kind == KIND_GLOBAL_GENERATOR:
@@ -4406,6 +4458,9 @@ def unregister_placeables():
     # The module flags, in the reverse order to their creation.
     del bpy.types.Object.rif_module_sky
     del bpy.types.Object.rif_module_fog
+    del bpy.types.Object.rif_object_mass
+    del bpy.types.Object.rif_light_indestructible
+    del bpy.types.Object.rif_light_mass
     del bpy.types.Object.rif_ai_master
     del bpy.types.Object.rif_module_airduct
     del bpy.types.Object.rif_module_stairs
