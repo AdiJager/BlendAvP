@@ -2661,6 +2661,148 @@ def test_a_level_with_no_sound_choice_keeps_the_engine_explosion():
     print("    brak FRGSOUND, gra zagra SID_EXPLOSION")
 
 
+@test
+def test_a_plain_module_carries_no_simple_strategy():
+    """A module is architecture: only a door, a track or a video screen gets a strategy.
+
+    Writing a SimpleStrategy on every module shadowed the door's own strategy, so the
+    loader never registered a single door in the level.
+    """
+    builder = load_package_module("rif.builder")
+
+    class _Stub:
+        """A module with nothing switched on."""
+
+        rif_placed_light = False
+        rif_placed_switch = False
+        rif_pickup = False
+        rif_module_plat_lift = False
+        rif_module_fan = False
+        rif_track_enabled = False
+        rif_trigger_on_destroy = False
+        rif_trigger_on_pickup = False
+        rif_destructible = False
+        rif_trigger_explosion = "0"
+        rif_video_screen = False
+        rif_trigger_target = None
+        rif_switch_target = None
+
+    assert builder._placed_object_strategy(_Stub(), placed=False) is None, \
+        "a plain module should carry no strategy"
+
+    class _Screen(_Stub):
+        """A video screen needs its strategy even as a module."""
+
+        rif_video_screen = True
+
+    assert builder._placed_object_strategy(_Screen(), placed=False) is not None, \
+        "a video screen needs its strategy even as a module"
+    print("    modul bez strategii, ekran z strategia")
+
+
+@test
+def test_a_virtual_target_keeps_its_virtual_id():
+    """A message is a VIOBJECT, so a switch aimed at it uses the virtual hash.
+
+    Everything else -- a lamp, a door, a module -- is identified by the level name glued to
+    the object name, which is why one rule for both sent the message trigger nowhere.
+    """
+    trigger = load_package_module("rif.chunks.trigger")
+
+    assert (trigger.target_id("Bugout", "Play_FMV", "MESSAGE")
+            == trigger.virtual_object_id("Play_FMV"))
+    assert (trigger.target_id("Bugout", "Lamp.011", None)
+            == trigger.object_id("Bugout", "Lamp.011"))
+    assert (trigger.target_id("Bugout", "AreaSwitch", "AREA_SWITCH")
+            == trigger.virtual_object_id("AreaSwitch"))
+    print("    wiadomosc i przelacznik po wirtualnym, lampa po obiektowym")
+
+
+@test
+def test_both_switch_collectors_resolve_their_targets():
+    """An area switch and a multi switch each find a lamp, and a message by its own id.
+
+    Retail switches drive lamps 872 times, so a lamp has to be addressable; a message is a
+    VIOBJECT and carries the virtual id. Both collectors share one addressable map, which is
+    what a `set` in one of them used to break.
+    """
+    placeables = load_package_module("placeables")
+    group = placeables.RIF_PlaceableSettings
+    for cls in (placeables.RIF_SwitchTarget, group):
+        if not cls.is_registered:
+            bpy.utils.register_class(cls)
+    bpy.types.Object.rif_placeable = bpy.props.PointerProperty(type=group)
+    try:
+        lamp, area, multi, message = _cubes_at([
+            (0.0, 0.0, 0.0), (2.0, 0.0, 0.0), (4.0, 0.0, 0.0), (6.0, 0.0, 0.0)])
+        lamp.name = "Lamp"
+        area.name = "AreaSwitch"
+        multi.name = "MultiSwitch"
+        message.name = "Play_FMV"
+        for obj, kind, target in ((area, placeables.KIND_AREA_SWITCH, "Lamp"),
+                                  (multi, placeables.KIND_MULTI_SWITCH, "Lamp"),
+                                  (multi, placeables.KIND_MULTI_SWITCH,
+                                   "Play_FMV")):
+            obj[placeables.PLACEABLE_PROP] = kind
+            obj.rif_placeable.kind = kind
+            entry = obj.rif_placeable.switch_targets.add()
+            entry.target_name = target
+            entry.target_request = "1"
+        message[placeables.PLACEABLE_PROP] = placeables.KIND_MESSAGE
+
+        operators = load_operators()
+        trigger = load_package_module("rif.chunks.trigger")
+        objs = operators._gather_meshes(bpy.context, False)
+        area_switches, area_problems = operators._collect_area_switches(
+            bpy.context, objs, "Bugout")
+        multi_switches, multi_problems = operators._collect_multi_switches(
+            bpy.context, objs, "Bugout")
+        assert not area_problems, area_problems
+        assert not multi_problems, multi_problems
+        assert area_switches[0].targets[0].target_id == \
+            trigger.object_id("Bugout", "Lamp")
+        ids = [target.target_id for target in multi_switches[0].targets]
+        assert ids[0] == trigger.object_id("Bugout", "Lamp"), ids[0].hex()
+        assert ids[1] == trigger.virtual_object_id("Play_FMV"), ids[1].hex()
+        print("    przelaczniki: lampa po obiektowym, wiadomosc po wirtualnym")
+    finally:
+        del bpy.types.Object.rif_placeable
+
+
+@test
+def test_destructible_integrity_is_clamped_to_twenty():
+    """Above 20 the engine marks the object indestructible, so 50 hits must not be written.
+
+    `PVISIBLE.C:1144` reads an integrity above 20 as `Indestructable = Yes`, which is the
+    opposite of what the Destructible checkbox asks for; a crate set to 50 hits never broke.
+    """
+    _ensure_trigger_properties()
+    builder = load_package_module("rif.builder")
+
+    obj = _make_cube()
+    obj.rif_destructible = True
+    obj.rif_integrity = 50
+    _strategy_type, _type_id, _mass, integrity = _strategy_fields(
+        builder._trigger_strategy(obj))
+    assert integrity == 20, f"50 hits exported as {integrity}"
+
+    obj.rif_integrity = 3
+    _strategy_type, _type_id, _mass, integrity = _strategy_fields(
+        builder._trigger_strategy(obj))
+    assert integrity == 3, integrity
+
+    obj.rif_integrity = 0
+    _strategy_type, _type_id, _mass, integrity = _strategy_fields(
+        builder._trigger_strategy(obj))
+    assert integrity == 0, f"zero should mean one hit, got {integrity}"
+
+    obj.rif_integrity = 20
+    _strategy_type, _type_id, _mass, integrity = _strategy_fields(
+        builder._trigger_strategy(obj))
+    assert integrity == 20, integrity
+    print("    0 i 20 zapisane bez zmian, 50 -> 20")
+
+
 def _ensure_trigger_properties():
     """Register the destruction fields the strategy reads, as the addon does."""
     if not hasattr(bpy.types.Object, "rif_destructible"):
@@ -2673,6 +2815,13 @@ def _ensure_trigger_properties():
     if not hasattr(bpy.types.Object, "rif_fragment_sound"):
         bpy.types.Object.rif_fragment_sound = bpy.props.StringProperty(
             default="")
+    if not hasattr(bpy.types.Object, "rif_object_mass"):
+        bpy.types.Object.rif_object_mass = bpy.props.IntProperty(default=50)
+    if not hasattr(bpy.types.Object, "rif_video_screen"):
+        bpy.types.Object.rif_video_screen = bpy.props.BoolProperty(default=False)
+    if not hasattr(bpy.types.Object, "rif_light_indestructible"):
+        bpy.types.Object.rif_light_indestructible = bpy.props.BoolProperty(
+            default=False)
 
 
 def _strategy_fields(chunk):
@@ -2856,6 +3005,56 @@ def test_fragment_sound_chunk_matches_the_engine_layout():
         (inner, outer, volume, pitch, pad)
     assert payload[20:].split(b"\x00")[0] == b"litebreak.wav", payload[20:]
     print(f"    FRGSOUND {len(payload)} B")
+
+
+@test
+def test_object_mass_comes_from_the_field():
+    """A destructible object's mass is the artist's number, and 0 keeps it still.
+
+    `SimpleStrategy.mass` becomes `DynPtr->Mass` (`PVISIBLE.C:1167`), so this is what
+    decides whether a shot shifts the object. Retail uses 50 for most things and
+    1000-2000 for furniture.
+    """
+    _ensure_trigger_properties()
+    builder = load_package_module("rif.builder")
+    obj = _make_cube()
+    obj.rif_destructible = True
+
+    obj.rif_object_mass = 1500
+    _strategy_type, _type_id, mass, _integrity = _strategy_fields(
+        builder._trigger_strategy(obj))
+    assert mass == 1500, mass
+
+    obj.rif_object_mass = 0
+    _strategy_type, _type_id, mass, _integrity = _strategy_fields(
+        builder._trigger_strategy(obj))
+    assert mass == 0, "mass 0 should leave a breakable object where it stands"
+    print("    1500 g i 0 g zapisane")
+
+
+@test
+def test_a_lamp_breaks_in_one_hit_or_not_at_all():
+    """The lamp's two states: integrity 0 (one hit) or 21 (indestructible).
+
+    `add_placed_light` keeps only `integrity & 0xff`, and the loader reads 0 as "die
+    immediately" and anything above 20 as indestructible, so a hit count would be a
+    setting with no middle ground worth showing.
+    """
+    _ensure_trigger_properties()
+    builder = load_package_module("rif.builder")
+    obj = _make_cube()
+    obj.rif_placed_light = True
+
+    _strategy_type, type_id, mass, integrity = _strategy_fields(
+        builder._placed_light_strategy(obj))
+    assert integrity == 0, f"a breakable lamp should break in one hit, got {integrity}"
+    assert mass == 50, mass
+
+    obj.rif_light_indestructible = True
+    _strategy_type, type_id, mass, integrity = _strategy_fields(
+        builder._placed_light_strategy(obj))
+    assert integrity == 21, f"indestructible should write 21, got {integrity}"
+    print("    jedno trafienie (0) i niezniszczalna (21)")
 
 
 def _ensure_anim_properties():

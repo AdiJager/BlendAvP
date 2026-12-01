@@ -2252,6 +2252,22 @@ def _collect_self_destructs(context, objs):
     return found, problems
 
 
+def _addressable_objects(context):
+    """Return {name: placeable kind or "object"} for everything a switch may aim at.
+
+    Every mesh counts. Retail's switch targets are 872 lamps, 474 modules and 327 other
+    objects, so restricting the list to kill volumes and other switches excluded the
+    commonest target of all; the engine ignores a request its target has no use for.
+    """
+    from .placeables import PLACEABLE_PROP
+
+    # A mesh is exported for its geometry; a placeable is exported whatever its type,
+    # and messages, switches, kill volumes and objectives are empties.
+    return {obj.name: obj.get(PLACEABLE_PROP) or "object"
+            for obj in context.scene.objects
+            if obj.type == "MESH" or obj.get(PLACEABLE_PROP)}
+
+
 def _collect_multi_switches(context, objs, level_name):
     """Return (switches, problems) for the scene's MultiSwitch objects.
 
@@ -2265,15 +2281,9 @@ def _collect_multi_switches(context, objs, level_name):
                              PLACEABLE_PROP)
     from .rif.chunks.switch import (MultiSwitch, SwitchTarget, MODE_WAIT,
                                     TIMED_MODES)
-    from .rif.chunks.trigger import object_id
+    from .rif.chunks.trigger import target_id
 
-    addressable = set()
-    for obj in context.scene.objects:
-        if obj.get(PLACEABLE_PROP) in (KIND_DEATH_VOLUME,
-                                       KIND_MISSION_OBJECTIVE,
-                                       KIND_AREA_SWITCH, KIND_MULTI_SWITCH,
-                                       KIND_SELF_DESTRUCT, KIND_MESSAGE):
-            addressable.add(obj.name)
+    addressable = _addressable_objects(context)
 
     switches = []
     problems = []
@@ -2295,12 +2305,12 @@ def _collect_multi_switches(context, objs, level_name):
                 continue
             if name not in addressable:
                 problems.append(
-                    f"Multi switch {obj.name!r} sends to {name!r}, which is not "
-                    f"a kill volume, mission objective or switch in this scene. "
-                    f"The engine matches on an id derived from the name, so this "
-                    f"target would never be found")
-            targets.append(SwitchTarget(object_id(level_name, name),
-                                        int(entry.target_request)))
+                    f"Multi switch {obj.name!r} sends to {name!r}, and no mesh "
+                    f"of this scene has that name. The engine matches on an id "
+                    f"derived from the name, so this target would never be found")
+            targets.append(SwitchTarget(
+                target_id(level_name, name, addressable.get(name)),
+                int(entry.target_request)))
 
         mode = int(settings.switch_mode)
         switches.append(MultiSwitch(
@@ -2330,16 +2340,9 @@ def _collect_area_switches(context, objs, level_name):
                              PLACEABLE_PROP)
     from .rif.chunks.switch import (AreaSwitch, SwitchTarget, REQUEST_OFF,
                                     MODE_WAIT, TIMED_MODES)
-    from .rif.chunks.trigger import object_id
+    from .rif.chunks.trigger import target_id
 
-    # Everything a switch may aim at, by the name the artist sees. A lamp is the
-    # commonest target in retail (872 of 1 673), so every exported object counts:
-    # in shipped levels switches also drive doors and plain objects, and the engine
-    # simply ignores a request its target has no use for.
-    addressable = {}
-    for obj in context.scene.objects:
-        if obj.type == "MESH":
-            addressable[obj.name] = obj.get(PLACEABLE_PROP) or "object"
+    addressable = _addressable_objects(context)
 
     switches = []
     problems = []
@@ -2374,12 +2377,12 @@ def _collect_area_switches(context, objs, level_name):
                 continue
             if name not in addressable:
                 problems.append(
-                    f"Area switch {obj.name!r} sends to {name!r}, which is not "
-                    f"a kill volume, mission objective or switch in this scene. "
-                    f"The engine matches on an id derived from the name, so this "
-                    f"target would never be found")
-            targets.append(SwitchTarget(object_id(level_name, name),
-                                        int(entry.target_request)))
+                    f"Area switch {obj.name!r} sends to {name!r}, and no mesh "
+                    f"of this scene has that name. The engine matches on an id "
+                    f"derived from the name, so this target would never be found")
+            targets.append(SwitchTarget(
+                target_id(level_name, name, addressable.get(name)),
+                int(entry.target_request)))
 
         mode = int(settings.switch_mode)
         switches.append(AreaSwitch(
@@ -2673,6 +2676,28 @@ def _fragment_sound_problems(context, objs):
                 f"level's Sound Directory. The engine only falls back to its own "
                 f"explosion when no sound is set, so this one plays nothing")
 
+    return problems
+
+
+def _integrity_problems(context, objs):
+    """Return a warning for a destructible object whose integrity cannot break it.
+
+    The engine reads anything above 20 as indestructible (`PVISIBLE.C:1144`), so the
+    exporter clamps it. Saying so is better than silently giving the object fewer hit
+    points than the number in its own panel.
+    """
+    from .rif.chunks.strategy import MAX_BREAKABLE_INTEGRITY
+
+    problems = []
+    for obj in objs:
+        if not getattr(obj, "rif_destructible", False):
+            continue
+        hits = int(getattr(obj, "rif_integrity", 1))
+        if hits > MAX_BREAKABLE_INTEGRITY:
+            problems.append(
+                f"{obj.name!r} asks for {hits} hits, but the engine treats anything "
+                f"above {MAX_BREAKABLE_INTEGRITY} as indestructible. It is exported "
+                f"with {MAX_BREAKABLE_INTEGRITY} so it still breaks")
     return problems
 
 
@@ -3320,6 +3345,7 @@ class RIF_OT_validate_level(bpy.types.Operator):
         visibility = _visibility_links(objs, "LIST")
         problems.extend(_module_layout_problems(objs, hierarchy,
                                               visibility))
+        problems.extend(_integrity_problems(context, objs))
         problems.extend(_fragment_sound_problems(context, objs))
         problems.extend(_texture_anim_problems(context, objs))
         problems.extend(_ai_cluster_problems(context, objs))

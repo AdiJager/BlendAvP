@@ -97,6 +97,11 @@ def compose_integrity(value):
     return SPARES_MARKER | (value & INTEGRITY_MASK)
 
 
+#: The largest integrity that still breaks. `PVISIBLE.C:1144` reads anything above
+#: 20 as `Indestructable`, so a destructible object is clamped here rather than
+#: written as the author typed it.
+MAX_BREAKABLE_INTEGRITY = 20
+
 # `PVISIBLE.C:1144`: an integrity above 20 marks the object `Indestructable`. Retail's
 # own way of saying it is 21, which appears on 320 static decorations.
 INDESTRUCTIBLE_INTEGRITY = 21

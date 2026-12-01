@@ -766,8 +766,11 @@ def build_rif_level(objects, level_name, texture_paths=None, texture_sizes=None,
             # strategy comes straight from the object. Written as an if-chain
             # rather than an `or` chain of conditionals: `A or B if C else D`
             # parses as `(A or B) if C else D`, which silently skipped the lamp.
-            strategy=_placed_object_strategy(obj)
-                     or (module_data or {}).get("door"),
+            # The door strategy comes first: it is what makes a module a door, and
+            # an always-present generic strategy used to shadow it, so every door
+            # reached the loader as a plain placed object.
+            strategy=(module_data or {}).get("door")
+                     or _placed_object_strategy(obj, placed=as_placed),
             track=_track_for(obj),
             light=_placed_light_for(obj),
         ))
@@ -1172,13 +1175,16 @@ def _placed_light_strategy(obj):
     if not getattr(obj, "rif_placed_light", False):
         return None
 
-    from .chunks.strategy import AVPStrategyChunk
+    from .chunks.strategy import AVPStrategyChunk, INDESTRUCTIBLE_INTEGRITY
 
-    # `integrity` is the lamp's hit points, one byte in the loader.
+    # `integrity` is the only number a lamp keeps, one byte in the loader. Zero reads as
+    # "die immediately" (`PVISIBLE.C:1149`), and anything above 20 as indestructible
+    # (`PVISIBLE.C:1144`), so the two states are all the panel offers.
+    indestructible = bool(getattr(obj, "rif_light_indestructible", False))
     return AVPStrategyChunk(
         type_id=0,
-        integrity=int(getattr(obj, "rif_light_integrity", 1)) & 0xFF,
-        mass=int(getattr(obj, "rif_light_mass", 10)),
+        integrity=(INDESTRUCTIBLE_INTEGRITY if indestructible else 0),
+        mass=int(getattr(obj, "rif_light_mass", 50)),
     )
 
 
@@ -1204,14 +1210,18 @@ def _pickup_strategy(obj):
 _LEVEL_NAME = ""
 
 
-def _target_object_id(name):
-    """Return the id `name` will carry in the level being built."""
-    from .chunks.trigger import object_id
+def _target_object_id(target):
+    """Return the id the target will carry in the level being built.
 
-    return object_id(_LEVEL_NAME, name)
+    A `VIOBJECT` -- a message, a kill volume, a switch -- is identified by the virtual
+    hash, everything else by the level name glued to the object name.
+    """
+    from .chunks.trigger import target_id
+
+    return target_id(_LEVEL_NAME, target.name, target.get("rif_placeable"))
 
 
-def _trigger_strategy(obj):
+def _trigger_strategy(obj, placed=True):
     """Return the SimpleObject strategy for a placed object, always.
 
     A placed object with no strategy is not passive: `add_default_object`
@@ -1232,6 +1242,11 @@ def _trigger_strategy(obj):
     # A notification of destruction, or an explosion, only means something if the
     # object can actually be destroyed, so those count as breakable too.
     breakable = destructible or on_destroy or explosion != 0
+    # A module that is not a video screen has nothing this strategy can do: its
+    # geometry is architecture, and the module path reads a strategy only for doors,
+    # tracks and screens.
+    if not placed and not video_screen and not breakable and not on_pickup:
+        return None
 
     # A target is only needed to send a message to something else. The
     # explosion is about this object being destroyed, and the engine reads it
@@ -1241,7 +1256,8 @@ def _trigger_strategy(obj):
 
     from .chunks.strategy import (AVPStrategyChunk, DEFAULT_MASS,
                                   IOT_VIDEO_SCREEN,
-                                  INDESTRUCTIBLE_INTEGRITY, compose_integrity,
+                                  INDESTRUCTIBLE_INTEGRITY,
+                                  MAX_BREAKABLE_INTEGRITY, compose_integrity,
                                   trigger_flags)
     from .chunks.trigger import virtual_object_id
 
@@ -1249,12 +1265,16 @@ def _trigger_strategy(obj):
     # "die immediately". Immunity is written as 21, which the engine reads as
     # `Indestructable`; a breakable object takes its own hit count, with One as the
     # weakest thing that still breaks.
-    integrity = (compose_integrity(max(1, int(getattr(obj, "rif_integrity", 1))))
-                 if breakable
+    # The slider keeps this inside 0..20, and the clamp still covers a .blend saved
+    # before it existed: anything above 20 would make the object indestructible.
+    hits = min(MAX_BREAKABLE_INTEGRITY,
+               max(0, int(getattr(obj, "rif_integrity", 1))))
+    integrity = (compose_integrity(hits) if breakable
                  else compose_integrity(INDESTRUCTIBLE_INTEGRITY))
-    # A static, indestructible decoration carries no mass in retail; a breakable one
-    # keeps the mass a placed object normally has.
-    mass = DEFAULT_MASS if breakable else 0
+    # An indestructible decoration carries no mass, so nothing can push it; a
+    # breakable one uses the artist's number, which defaults to retail's 50 g and can
+    # be 0 for something that shatters where it stands.
+    mass = int(getattr(obj, "rif_object_mass", DEFAULT_MASS)) if breakable else 0
     return AVPStrategyChunk(
         type_id=IOT_VIDEO_SCREEN if video_screen else 0,
         mass=mass,
@@ -1268,7 +1288,7 @@ def _trigger_strategy(obj):
                         else 0),
         # The chunk stores the id as one 64-bit word, so the bytes the
         # trigger writer produces are packed little-endian. Zero means "nobody".
-        target_id=(int.from_bytes(_target_object_id(target.name), "little")
+        target_id=(int.from_bytes(_target_object_id(target), "little")
                    if target is not None else 0),
     )
 
@@ -1296,7 +1316,7 @@ def _bin_switch_strategy(obj):
     if target is not None:
         # The id the target itself carries, which is the level name glued to its
         # own name (`OBCHUNK.CPP:394-425`), not the virtual-object one.
-        target_id = _target_object_id(target.name)
+        target_id = _target_object_id(target)
 
     return BinSwitchStrategyChunk(
         flags=flags,
@@ -1310,11 +1330,15 @@ def _bin_switch_strategy(obj):
     )
 
 
-def _placed_object_strategy(obj):
+def _placed_object_strategy(obj, placed=True):
     """Return the strategy for a placed object, or None.
 
     One object carries at most one: a lamp, a lift, a fan and a track are
     different things, and the panel's type keeps them from overlapping.
+
+    `placed` is False for a module. A module carries a strategy only when it is a door,
+    a track or a video screen -- the rest of this chain would put a SimpleStrategy on
+    architecture, which the loader's module path does not expect.
     """
     strategy = _placed_light_strategy(obj)
     if strategy is not None:
@@ -1322,7 +1346,7 @@ def _placed_object_strategy(obj):
     strategy = _bin_switch_strategy(obj)
     if strategy is not None:
         return strategy
-    strategy = _trigger_strategy(obj)
+    strategy = _trigger_strategy(obj, placed=placed)
     if strategy is not None:
         return strategy
     strategy = _pickup_strategy(obj)
