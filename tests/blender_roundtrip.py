@@ -3057,6 +3057,67 @@ def test_a_lamp_breaks_in_one_hit_or_not_at_all():
     print("    jedno trafienie (0) i niezniszczalna (21)")
 
 
+def _ensure_surface_properties():
+    """Give `bpy.types.Material` the surface flags the addon registers."""
+    for name in ("rif_material_transparent", "rif_material_two_sided",
+                 "rif_material_unlit", "rif_material_invisible"):
+        if not hasattr(bpy.types.Material, name):
+            setattr(bpy.types.Material, name, bpy.props.BoolProperty(default=False))
+
+
+@test
+def test_surface_flags_reach_the_polygons():
+    """Transparent, Two-Sided and Unlit set their bits on that material's polygons only.
+
+    `iflag_transparent` is 0x10, `iflag_no_bfc` 0x20 and `iflag_nolight` 0x2
+    (`shape.h:548-559`); the material that does not ask for them must stay untouched.
+    """
+    _ensure_surface_properties()
+    builder = load_package_module("rif.builder")
+    obj = _make_cube()
+    glass = bpy.data.materials.new("Glass")
+    glass.rif_material_transparent = True
+    glass.rif_material_two_sided = True
+    plain = bpy.data.materials.new("Plain")
+    obj.data.materials.clear()
+    obj.data.materials.append(glass)
+    obj.data.materials.append(plain)
+
+    flags = builder._slot_flags(obj.data)
+    assert flags[0] & 0x10, "iflag_transparent missing"
+    assert flags[0] & 0x20, "iflag_no_bfc missing"
+    assert not flags[0] & 0x02, "unlit was not asked for"
+    assert not flags[1] & 0x30, f"the plain slot inherited {flags[1]:#x}"
+
+    glass.rif_material_unlit = True
+    assert builder._slot_flags(obj.data)[0] & 0x02, "iflag_nolight missing"
+    print(f"    szklo 0x{flags[0]:08X}, zwykly 0x{flags[1]:08X}")
+
+
+@test
+def test_invisible_wins_over_transparent():
+    """A polygon that is never drawn has nothing to blend.
+
+    `iflag_notvis` removes it from the draw list entirely, so keeping the transparent bit
+    would only mislead the author: the panel hides the option and the builder drops it.
+    """
+    _ensure_surface_properties()
+    builder = load_package_module("rif.builder")
+    obj = _make_cube()
+    material = bpy.data.materials.new("Both")
+    material.rif_material_invisible = True
+    material.rif_material_transparent = True
+    material.rif_material_two_sided = True
+    obj.data.materials.clear()
+    obj.data.materials.append(material)
+
+    flags = builder._slot_flags(obj.data)[0]
+    assert flags & 0x01, "iflag_notvis missing"
+    assert not flags & 0x10, "iflag_transparent survived invisibility"
+    assert not flags & 0x20, "iflag_no_bfc survived invisibility"
+    print(f"    niewidoczny: 0x{flags:08X}")
+
+
 def _ensure_anim_properties():
     """Give `bpy.types.Material` the animation properties the addon registers."""
     if hasattr(bpy.types.Material, "rif_anim_frames"):
@@ -3078,6 +3139,7 @@ def _ensure_anim_properties():
 def _animated_cube(frame_uvs, speed=2.0):
     """Return a cube whose only material carries `frame_uvs` as its animation."""
     _ensure_anim_properties()
+    _ensure_surface_properties()
     _ensure_trigger_properties()
     obj = _make_cube()
     material = bpy.data.materials.new("Animated")
