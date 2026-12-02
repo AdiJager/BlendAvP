@@ -3057,6 +3057,74 @@ def test_a_lamp_breaks_in_one_hit_or_not_at_all():
     print("    jedno trafienie (0) i niezniszczalna (21)")
 
 
+@test
+def test_lever_time_is_written_as_fixed_point_seconds():
+    """Five seconds is 327680 in the chunk, not 5000.
+
+    The engine counts `Time` in 65536ths of a second (`bh_binsw.c:682` subtracts
+    `NormalFrameTime` from it), and retail's non-zero values are whole seconds. Writing
+    milliseconds through unchanged made every delay 65 536 times too short.
+    """
+    _ensure_surface_properties()
+    builder = load_package_module("rif.builder")
+    obj = _make_cube()
+    obj.rif_placed_switch = True
+    obj.rif_switch_mode = "4"
+    obj.rif_switch_time = 5.0
+
+    chunk = builder._bin_switch_strategy(obj)
+    assert chunk is not None, "a lever needs its strategy"
+    assert chunk.time == 327680, f"5.0 s wrote {chunk.time}"
+
+    obj.rif_switch_time = 0.25
+    assert builder._bin_switch_strategy(obj).time == 16384
+    obj.rif_switch_time = 0.0
+    assert builder._bin_switch_strategy(obj).time == 0
+    print("    5 s -> 327680, 0.25 s -> 16384, 0 s -> 0")
+
+
+@test
+def test_a_stale_autoexec_lever_is_written_as_time_delay():
+    """The lever's list stops at four modes, and an older .blend holding a 5 writes 4.
+
+    The engine maps 5 to 4 and starts the timer at load (`BH_BINSW.C:210-215`), so writing
+    4 is the same behaviour without an identifier the panel cannot show. Retail uses
+    autoexec only on the invisible Multi and Area switches, where a timer makes sense.
+    """
+    _ensure_surface_properties()
+    payload = bpy.types.Object.bl_rna.properties.get("rif_switch_mode")
+    if payload is not None and payload.type == "ENUM":
+        used = [item.identifier for item in payload.enum_items]
+        assert "5" not in used, f"the lever still offers autoexec: {used}"
+        assert used == ["1", "2", "0", "4"], used
+
+    class _Lever:
+        """A lever carrying the value a pre-split .blend could hold."""
+
+        rif_placed_switch = True
+        rif_switch_mode = "5"
+        rif_switch_time = 2.0
+        rif_switch_security = 0
+        rif_switch_starts_on = False
+        rif_switch_off_same = False
+        rif_switch_off_none = False
+        rif_switch_press_state = False
+        rif_switch_extra = 0
+        rif_switch_target = None
+
+    builder = load_package_module("rif.builder")
+    chunk = builder._bin_switch_strategy(_Lever())
+    assert chunk.mode == 4, f"a stale autoexec wrote mode {chunk.mode}"
+    assert chunk.time == 131072, chunk.time
+
+    _Lever.rif_switch_mode = "1"
+    _Lever.rif_switch_time = 3.0
+    chunk = builder._bin_switch_strategy(_Lever())
+    assert chunk.mode == 1, chunk.mode
+    assert chunk.time == 196608, chunk.time
+    print("    dzwignia: 1, 2, 0, 4; stary 5 -> 4")
+
+
 def _ensure_surface_properties():
     """Give `bpy.types.Material` the surface flags the addon registers."""
     for name in ("rif_material_transparent", "rif_material_two_sided",
