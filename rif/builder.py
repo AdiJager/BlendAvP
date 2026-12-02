@@ -1315,6 +1315,7 @@ def _bin_switch_strategy(obj):
     from .chunks.bin_switch import (
         BIN_SWITCH_FLAG_OFF_MESSAGE_NONE, BIN_SWITCH_FLAG_OFF_MESSAGE_SAME,
         BIN_SWITCH_FLAG_STARTS_ON, BinSwitchStrategyChunk, encode_request,
+        seconds_to_fixed,
     )
 
     flags = 0
@@ -1334,8 +1335,13 @@ def _bin_switch_strategy(obj):
 
     return BinSwitchStrategyChunk(
         flags=flags,
-        mode=int(getattr(obj, "rif_switch_mode", "1")),
-        time=getattr(obj, "rif_switch_time", 0),
+        # The lever's list no longer offers 5; a .blend saved before the split
+        # can still hold it, and the engine would remap it to 4 anyway
+        # (`BH_BINSW.C:210-215`). Writing 4 keeps the file honest.
+        mode=(4 if int(getattr(obj, "rif_switch_mode", "1")) == 5
+              else int(getattr(obj, "rif_switch_mode", "1"))),
+        # The panel holds seconds; the chunk holds 65536ths of one.
+        time=seconds_to_fixed(getattr(obj, "rif_switch_time", 0.0)),
         security=getattr(obj, "rif_switch_security", 0),
         target_id=target_id,
         request=encode_request(

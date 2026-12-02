@@ -755,21 +755,32 @@ class RIF_PlaceableSettings(bpy.types.PropertyGroup):
     switch_mode: bpy.props.EnumProperty(
         name="Mode",
         description=(
-            "Wait is the commonest in the game (548 of 690) and simply turns "
-            "on and stays on. Toggle lets the player work it. The other three "
-            "are the time-based modes and use the Duration below"),
-        items=[("1", "Wait", "Turns on and stays on"),
-               ("2", "Toggle", "The player can work it"),
-               ("0", "Timer", "Sends on, waits, then sends off"),
-               ("4", "Time Delay", "Waits, then sends on, and resets"),
+            "How the switch responds to being triggered. Wait turns it on and leaves "
+            "it on, Toggle flips it, and the other three count and use the Duration "
+            "below. A Multi or Area Switch is invisible and has nothing to press, so "
+            "this is the only place where the autoexec delay -- a timer that starts "
+            "with the level -- makes sense"),
+        items=[("1", "Wait",
+                "Turn on and stay on when triggered, one shot until something sends "
+                "it off"),
+               ("2", "Toggle",
+                "Flip on every request, so the next trigger sends the opposite state"),
+               ("0", "Timer",
+                "Send on at once, then off when Time runs out: a pulse rather than a "
+                "switch"),
+               ("4", "Time Delay",
+                "Wait Time, then send once. An off request during the countdown "
+                "cancels it and sends nothing"),
                ("5", "Time Delay (Autoexec)",
-                "A time delay that starts counting when the level loads")],
+                "The same as Time Delay, but the countdown starts with the level, so "
+                "nothing has to trigger it: how a level opens with a message or "
+                "starts its machinery")],
         default="1")
     switch_time: bpy.props.FloatProperty(
         name="Duration (s)",
         description=(
-            "How long the time-based modes count for. Retail's switches use "
-            "whole seconds: one, two, three, five. Ignored by Wait and Toggle"),
+            "How long the time-based modes count for, in seconds. Ignored by Wait "
+            "and Toggle"),
         default=2.0, min=0.0, max=600.0)
     switch_rest_on: bpy.props.BoolProperty(
         name="On at Rest",
@@ -2261,10 +2272,13 @@ class RIF_PT_module(bpy.types.Panel):
                 state_one = obj.rif_switch_press_state
                 first, second = (pressed, released) if state_one \
                     else (released, pressed)
-                acts.label(text=f"Press sends:   {first}", icon="FORWARD")
-                acts.label(text=f"Release sends: {second}", icon="BACK")
-                acts.prop(obj, "rif_switch_press_state",
-                          text=f"Press sends state 1 ({pressed})")
+                # A lever has no key-up event: the second activation is the off one
+                # (`bh_binsw.c:575-613`), and in Wait mode it is blocked until something
+                # resets the switch (`:547-548`). Calling that "release" was a lie the
+                # engine never supported.
+                acts.label(text=f"First activation sends:  {first}", icon="FORWARD")
+                acts.label(text=f"Second activation sends: {second}", icon="BACK")
+                acts.prop(obj, "rif_switch_press_state")
                 acts.prop(obj, "rif_switch_extra")
                 # For a message the number is not free-form: the engine reads it
                 # as an instruction, and only one value can make an inactive
@@ -2287,9 +2301,14 @@ class RIF_PT_module(bpy.types.Panel):
                 timing = box.box()
                 timing.label(text="Behavior", icon="TIME")
                 timing.prop(obj, "rif_switch_mode")
-                if obj.rif_switch_mode != "1":
+                if obj.rif_switch_mode in ("0", "4"):
                     timing.prop(obj, "rif_switch_time")
-                timing.prop(obj, "rif_switch_security")
+                # `Security` is not drawn: the check is `securityClearances & (1 <<
+                # level)` (`Inventry.c:1446-1453`), the pickup that would grant one
+                # has its call commented out (`Inventry.c:114`), the campaign
+                # function that would hand them out returns at the top
+                # (`gameflow.c:106-107`), and all 1 856 retail switches leave it 0.
+                # A slider that can only lock a switch for good is not an option.
 
                 flags = box.box()
                 flags.label(text="Flags", icon="OPTIONS")
@@ -2764,11 +2783,14 @@ bpy.types.Object.rif_switch_target = bpy.props.PointerProperty(
     type=bpy.types.Object)
 
 bpy.types.Object.rif_switch_press_state = bpy.props.BoolProperty(
-    name="Press Sends State 1",
+    name="First activation sends state 1",
     description=(
-        "The state bit sent when the lever is pressed. The release always "
-        "sends the opposite. 0 and 1 are not off and on: each target reads "
-        "them its own way, so the labels above are what matters"),
+        "Send state 1 on the first activation and state 0 on the second. Off sends "
+        "state 0 first and state 1 second -- the two are always opposites "
+        "(`bh_binsw.c:569` and `:608`). There is no key-up event: the second "
+        "activation is the off one, and in Wait mode it is blocked until something "
+        "resets the switch. 0 and 1 are not off and on either: each target reads "
+        "them its own way, so the two lines above are what matters"),
     default=False)
 
 bpy.types.Object.rif_switch_extra = bpy.props.IntProperty(
@@ -2777,43 +2799,65 @@ bpy.types.Object.rif_switch_extra = bpy.props.IntProperty(
                  "unchanged; 0 in every retail switch"),
     default=0, min=0, soft_max=255)
 
+# The lever's own list. `Time delay, autoexec` is not offered: it starts counting when the
+# level loads, which a lever cannot use -- nothing presses it, so it would fire once by
+# itself and only flip its texture. Retail's four levers are all `Wait`. The virtual
+# switches keep the full list, because that is where the engine's own timer lives.
 bpy.types.Object.rif_switch_mode = bpy.props.EnumProperty(
     name="Mode",
-    description="How the switch responds to being operated",
+    description=(
+        "How the lever responds to being operated. A lever needs an operator, so the "
+        "autoexec time delay -- which starts at level load -- is only offered on an Area "
+        "or Multi Switch"),
     items=(
-        ("1", "Wait", "Wait for a request, then act -- what all four retail "
-               "switches do"),
-        ("0", "Timer", "Fire once a timer expires"),
-        ("2", "Toggle", "Flip state on every press"),
-        ("4", "Time delay", "Act after a delay"),
-        ("5", "Time delay, autoexec", "The delay starts when the level loads"),
+        ("1", "Wait",
+         "Act once when a request arrives and stay set until something sends it "
+         "off. One press, one effect: a second press does nothing until the lever "
+         "is reset (bh_binsw.c:537-646)"),
+        ("2", "Toggle",
+         "Flip state on every press and send the new state, so the second press "
+         "sends the opposite. Starts On decides which state the first press sends "
+         "(bh_binsw.c:462-536)"),
+        ("0", "Timer",
+         "Send the request at once, then the opposite one when Time runs out: the "
+         "lever turns itself off after a while (bh_binsw.c:387, :445)"),
+        ("4", "Time delay",
+         "Send the request only after Time, once. An off request during the "
+         "countdown cancels it and sends nothing, so it can be stopped "
+         "(bh_binsw.c:683-690)"),
     ), default="1")
 
-bpy.types.Object.rif_switch_time = bpy.props.IntProperty(
-    name="Time",
-    description=("Milliseconds, used by the timer modes. Zero in a timed "
-                 "mode means it never fires"),
-    default=0, min=0, soft_max=60000)
+bpy.types.Object.rif_switch_time = bpy.props.FloatProperty(
+    name="Time (seconds)",
+    description=(
+        "Seconds used by the timer modes. The engine counts the field in 65536ths of "
+        "a second (`Objsetup.cpp:1483`), so the exporter converts. Zero in a timed "
+        "mode means it never fires"),
+    default=0.0, min=0.0, soft_max=60.0, precision=2)
 
 bpy.types.Object.rif_switch_security = bpy.props.IntProperty(
     name="Security",
-    description=("Clearance needed to operate it. Zero means anyone can; "
-                 "the clearance comes from the Security Pass pickup"),
-    default=0, min=0, max=255)
+    description=(
+        "Clearance bit needed to operate it -- not a level: the engine tests "
+        "`securityClearances & (1 << value)` (Inventry.c:1446-1453). Not shown in the "
+        "panel: in the shipped game nothing can set a clearance, so any value above 0 "
+        "locks the switch for good. Zero in all 1 856 retail switches"),
+    default=0, min=0, max=31)
 
 bpy.types.Object.rif_switch_starts_on = bpy.props.BoolProperty(
     name="Starts On",
     description="The switch begins in its unusual state", default=False)
 
 bpy.types.Object.rif_switch_off_same = bpy.props.BoolProperty(
-    name="Release Sends the Same",
-    description=("Send the same request on release instead of the opposite. "
-                 "BinSwitchFlag_OffMessageSame"),
+    name="Second activation sends the same",
+    description=("Send the same request on the second activation instead of the "
+                 "opposite one. BinSwitchFlag_OffMessageSame"),
     default=False)
 
 bpy.types.Object.rif_switch_off_none = bpy.props.BoolProperty(
-    name="Release Sends Nothing",
-    description="Send no request on release. BinSwitchFlag_OffMessageNone",
+    name="Second activation sends nothing",
+    description=("Send no request on the second activation. "
+                 "BinSwitchFlag_OffMessageNone"),
     default=False)
 
 bpy.types.Object.rif_destructible = bpy.props.BoolProperty(
