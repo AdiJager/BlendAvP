@@ -202,6 +202,11 @@ POLY_FLAG_LIGHT_CORONA = 0x20000000
 # static textured quad next to the flare, with whatever alpha its texture had.
 POLY_FLAG_NOT_VISIBLE = 0x00000001
 
+# Surface bits, `shape.h:548-559`.
+POLY_FLAG_NOLIGHT = 0x00000002
+POLY_FLAG_TRANSPARENT = 0x00000010
+POLY_FLAG_NO_BFC = 0x00000020
+
 
 def _slot_flags(mesh):
     """Return the polygon flags each material slot asks for."""
@@ -211,13 +216,22 @@ def _slot_flags(mesh):
         if material is not None and getattr(
                 material, "rif_material_light_corona", False):
             value |= POLY_FLAG_LIGHT_CORONA | POLY_FLAG_NOT_VISIBLE
-        if material is not None and getattr(
-                material, "rif_material_invisible", False):
+        invisible = bool(material is not None and getattr(
+            material, "rif_material_invisible", False))
+        if invisible:
             # Not drawn, still solid: `Dynamics.c:2699` only steps over a notvis
             # polygon when the moving object carries `IgnoresNotVisPolys`, and the
             # only thing that sets it is a weapon (`bh_weap.c:1066`). So players
             # and NPCs collide, shots pass through.
             value |= POLY_FLAG_NOT_VISIBLE
+        if material is not None and not invisible:
+            # Invisible wins: a polygon that is never drawn has nothing to blend.
+            if getattr(material, "rif_material_transparent", False):
+                value |= POLY_FLAG_TRANSPARENT
+            if getattr(material, "rif_material_two_sided", False):
+                value |= POLY_FLAG_NO_BFC
+            if getattr(material, "rif_material_unlit", False):
+                value |= POLY_FLAG_NOLIGHT
         flags.append(value)
     return flags
 

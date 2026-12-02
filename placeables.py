@@ -2677,6 +2677,30 @@ bpy.types.Material.rif_material_light_corona = bpy.props.BoolProperty(
     default=False)
 
 # ---- an invisible surface still stops the player ------------------------
+bpy.types.Material.rif_material_transparent = bpy.props.BoolProperty(
+    name="Transparent",
+    description=(
+        "iflag_transparent: the polygons are drawn half see-through. The engine "
+        "hard-codes the blend at 50 % (`Kshape.c:1390-1393`), so there is no other "
+        "value to offer, and they are drawn after everything else, sorted by depth. "
+        "A texture whose palette has a key colour also punches holes in them"),
+    default=False)
+
+bpy.types.Material.rif_material_two_sided = bpy.props.BoolProperty(
+    name="Two-Sided",
+    description=(
+        "iflag_no_bfc: no back-face culling, so the surface is drawn from both "
+        "sides. Glass needs it when the player can walk round it; 30 % of the "
+        "transparent polygons in retail's levels set it"),
+    default=False)
+
+bpy.types.Material.rif_material_unlit = bpy.props.BoolProperty(
+    name="Unlit",
+    description=(
+        "iflag_nolight: the texture is drawn with its own colours instead of being "
+        "lit by the level, which is what fire and glowing panels want"),
+    default=False)
+
 bpy.types.Material.rif_material_invisible = bpy.props.BoolProperty(
     name="Invisible",
     description=(
@@ -4181,6 +4205,20 @@ class RIF_PT_material_avp(bpy.types.Panel):
                       icon="INFO")
 
         box = layout.box()
+        box.label(text="Surface", icon="IMAGE_RGB_ALPHA")
+        invisible = bool(getattr(material, "rif_material_invisible", False))
+        if invisible:
+            box.label(text="Invisible: nothing is drawn, so nothing to blend",
+                      icon="INFO")
+        else:
+            box.prop(material, "rif_material_transparent")
+            if getattr(material, "rif_material_transparent", False):
+                box.label(text="Blended at 50 %: the engine has no other value",
+                          icon="INFO")
+            box.prop(material, "rif_material_two_sided")
+            box.prop(material, "rif_material_unlit")
+
+        box = layout.box()
         box.label(text="Texture Animation", icon="TEXTURE")
         frames = getattr(material, "rif_anim_frames", ())
         if not frames:
@@ -4458,6 +4496,9 @@ def unregister_placeables():
     # The module flags, in the reverse order to their creation.
     del bpy.types.Object.rif_module_sky
     del bpy.types.Object.rif_module_fog
+    del bpy.types.Material.rif_material_unlit
+    del bpy.types.Material.rif_material_two_sided
+    del bpy.types.Material.rif_material_transparent
     del bpy.types.Object.rif_object_mass
     del bpy.types.Object.rif_light_indestructible
     del bpy.types.Object.rif_light_mass
