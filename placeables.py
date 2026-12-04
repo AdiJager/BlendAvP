@@ -1013,9 +1013,14 @@ class RIF_PlaceableSettings(bpy.types.PropertyGroup):
         max=1000,
     )
     object_heavy: bpy.props.BoolProperty(
-        name="Too Heavy to Move",
+        name="Small Explosion (hidden)",
         description=(
-            "Sets flag 0x10. Retail uses it on furniture of 1000 g and above"),
+            "Not shown in the panel, because it never meant what it was called: this "
+            "sets bit 0x10 of SimpleStrategy.flags, which is SimStratFlag_SmallExplosion "
+            "(Strachnk.hpp:175). The loader turns it into explosionType 1 "
+            "(Objsetup.cpp:2135) and the object explodes when destroyed "
+            "(PVISIBLE.C:1636-1653). Weight comes from Mass, not from a flag. Kept so "
+            "an older .blend keeps exporting the same bytes"),
         default=False,
     )
     pickup_type: bpy.props.IntProperty(
@@ -4189,7 +4194,12 @@ class RIF_PT_placeable(bpy.types.Panel):
                 box.prop(settings, "pickup_variant")
             box.prop(settings, "object_mass")
             box.prop(settings, "object_integrity")
-            box.prop(settings, "object_heavy")
+            # `object_heavy` is not drawn: it writes bit 0x10 of the strategy flags,
+            # which is `SimStratFlag_SmallExplosion` (`Strachnk.hpp:175`), so ticking
+            # it made the object explode when destroyed. No retail pickup carries an
+            # explosion bit -- the flamethrower and its fuel explode because the
+            # engine sets the type itself (`PVISIBLE.C:1192`, `:1209`). The property
+            # stays so old .blend files export the same bytes they always did.
 
         if kind == KIND_PATROL_PATH:
             layout.prop(settings, "patrol_closed")
