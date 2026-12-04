@@ -2679,6 +2679,46 @@ def _fragment_sound_problems(context, objs):
     return problems
 
 
+def _virtual_switch_problems(context, objs=None):
+    """Return problems for virtual switches that cannot do what their panel says.
+
+    `On at Rest` is the field the loader turns into the switch's starting state for a Multi
+    or Area Switch (`Objsetup.cpp:1573`), and bit `0x1` in its flags is ignored -- unlike the
+    lever, where that bit is what `Starts On` writes (`:1478`). A volume-triggered switch
+    that starts on can never react, because a volume only sends `I_request_on`
+    (`bh_binsw.c:327`) and a switch already on ignores it (`:547-548`).
+    """
+    from .placeables import (KIND_AREA_SWITCH, KIND_MULTI_SWITCH,
+                             KIND_SELF_DESTRUCT, PLACEABLE_PROP)
+
+    problems = []
+    # Every object in the file by default, not the caller's meshes: a virtual switch is an
+    # empty, so a mesh-only walk would never see one.
+    for obj in (bpy.data.objects if objs is None else objs):
+        kind = obj.get(PLACEABLE_PROP)
+        if kind not in (KIND_AREA_SWITCH, KIND_MULTI_SWITCH):
+            continue
+        settings = obj.rif_placeable
+
+        if getattr(obj, "rif_placed_switch", False):
+            # Two strategies for one object: the lever wins in the object loop and the
+            # virtual switch is written again as a VIOBJECT of its own.
+            problems.append(
+                f"{obj.name!r} is both a lever and an "
+                f"{'Area' if kind == KIND_AREA_SWITCH else 'Multi'} Switch, so it is "
+                f"exported twice. Clear Lever or change the placeable type")
+            continue
+
+        if settings.switch_rest_on and settings.switch_mode == "1":
+            problems.append(
+                f"{obj.name!r} is an "
+                f"{'Area' if kind == KIND_AREA_SWITCH else 'Multi'} Switch that starts "
+                f"on while in Wait mode. A switch that is already on ignores the first "
+                f"request, so nothing will ever trigger it -- set On at Rest off, or "
+                f"use Toggle")
+    return problems
+
+
 def _integrity_problems(context, objs):
     """Return a warning for a destructible object whose integrity cannot break it.
 
@@ -3345,6 +3385,7 @@ class RIF_OT_validate_level(bpy.types.Operator):
         visibility = _visibility_links(objs, "LIST")
         problems.extend(_module_layout_problems(objs, hierarchy,
                                               visibility))
+        problems.extend(_virtual_switch_problems(context))
         problems.extend(_integrity_problems(context, objs))
         problems.extend(_fragment_sound_problems(context, objs))
         problems.extend(_texture_anim_problems(context, objs))

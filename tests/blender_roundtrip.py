@@ -3125,6 +3125,48 @@ def test_a_stale_autoexec_lever_is_written_as_time_delay():
     print("    dzwignia: 1, 2, 0, 4; stary 5 -> 4")
 
 
+@test
+def test_virtual_switch_rules_are_reported():
+    """On at Rest in Wait mode can never fire, and a lever that is also a switch is doubled.
+
+    A volume sends only `I_request_on` (`bh_binsw.c:327`) and a switch that starts on
+    ignores it (`:547-548`), so the first combination is a dead trigger. The second writes
+    strategy 52 on the object and strategy 68 again as a VIOBJECT of its own.
+    """
+    _ensure_surface_properties()
+    placeables = load_package_module("placeables")
+    group = placeables.RIF_PlaceableSettings
+    for cls in (placeables.RIF_SwitchTarget, group):
+        if not cls.is_registered:
+            bpy.utils.register_class(cls)
+    bpy.types.Object.rif_placeable = bpy.props.PointerProperty(type=group)
+    try:
+        dead, doubled = _cubes_at([(0.0, 0.0, 0.0), (2.0, 0.0, 0.0)])
+        dead.name = "DeadVolume"
+        doubled.name = "DoubledSwitch"
+        for obj, kind in ((dead, placeables.KIND_AREA_SWITCH),
+                          (doubled, placeables.KIND_MULTI_SWITCH)):
+            obj[placeables.PLACEABLE_PROP] = kind
+            obj.rif_placeable.kind = kind
+        dead.rif_placeable.switch_mode = "1"
+        dead.rif_placeable.switch_rest_on = True
+        doubled.rif_placed_switch = True
+
+        operators = load_operators()
+        problems = operators._virtual_switch_problems(bpy.context, [dead, doubled])
+        text = " | ".join(problems)
+        assert "starts on while in Wait mode" in text, text
+        assert "exported twice" in text, text
+
+        # Turning the rest state off clears the first one.
+        dead.rif_placeable.switch_rest_on = False
+        rest = operators._virtual_switch_problems(bpy.context, [dead])
+        assert not rest, rest
+        print("    dwie reguly: Wait + On at Rest, oraz dwoja strategia")
+    finally:
+        del bpy.types.Object.rif_placeable
+
+
 def _ensure_surface_properties():
     """Give `bpy.types.Material` the surface flags the addon registers."""
     for name in ("rif_material_transparent", "rif_material_two_sided",
