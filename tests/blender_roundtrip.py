@@ -3949,6 +3949,178 @@ def _restore_viewport_shading(saved):
             pass
 
 
+# ---------------------------------------------- pickups: fragments and sound
+
+def _ensure_fragment_sound_property():
+    """Give `bpy.types.Object` the fields the importer fills in.
+
+    The addon registers `rif_fragment_sound` as an enum and
+    `rif_fragment_sound_wav` as the plain string beside it; the tests import the
+    package by path, so a stand-in of each is registered here. The string stand-in
+    is enough for both, because the builder only ever reads them as text.
+    """
+    if not hasattr(bpy.types.Object, "rif_fragment_sound"):
+        bpy.types.Object.rif_fragment_sound = bpy.props.StringProperty(default="")
+    if not hasattr(bpy.types.Object, "rif_fragment_sound_wav"):
+        bpy.types.Object.rif_fragment_sound_wav = bpy.props.StringProperty(
+            default="")
+    if not hasattr(bpy.types.Object, "rif_fragment_copies"):
+        bpy.types.Object.rif_fragment_copies = bpy.props.IntProperty(default=1)
+
+
+def _shape_rifs_folder():
+    """Return the installed shape_rifs folder, or None when the game is absent."""
+    import os
+
+    root = os.environ.get("RIF_EXPORTER_ROOT") or os.getcwd()
+    folder = os.path.join(root, "game", "Aliens versus Predator Classic",
+                          "shape_rifs")
+    return folder if os.path.isdir(folder) else None
+
+
+@test
+def test_shape_reader_reads_the_models_fragments():
+    """A retail model arrives with its pieces and with its break sound.
+
+    `Pulse.RIF` ships eight pieces over 248 vertices and the wav
+    `WeaponDestruct_01.wav` -- the same numbers the level files carry, because a
+    level keeps no copy of its own. Reading only the parent is what made a pickup
+    break with the engine's generic explosion and leave nothing behind.
+    """
+    folder = _shape_rifs_folder()
+    if folder is None:
+        raise SkipTest("shape_rifs is not installed")
+    import os
+
+    shape_reader = load_package_module("rif.shape_reader")
+    shapes = shape_reader.read_shapes(os.path.join(folder, "Pulse.RIF"))
+    assert shapes, "Pulse.RIF holds no usable shape"
+    shape = shapes[0]
+    pieces = shape.fragments
+    assert len(pieces) == 8, f"expected 8 pieces, got {len(pieces)}"
+    verts = sum(len(piece.shape.vertices) for piece in pieces)
+    assert verts == 248, f"expected 248 piece vertices, got {verts}"
+    assert shape.fragment_sound == "WeaponDestruct_01.wav", shape.fragment_sound
+    assert all(piece.copies >= 1 for piece in pieces), "a piece has no copy"
+    print(f"    8 kawalkow, 248 wierzcholkow, {shape.fragment_sound}")
+
+
+@test
+def test_model_without_fragments_reports_none():
+    """An ammo crate has no SHPFRAGS, and the reader says so instead of guessing.
+
+    Retail's ammo models mostly ship no fragment table, so the pickup has to fall
+    back to the engine's own explosion -- the same thing the shipped level does.
+    """
+    folder = _shape_rifs_folder()
+    if folder is None:
+        raise SkipTest("shape_rifs is not installed")
+    import os
+
+    shape_reader = load_package_module("rif.shape_reader")
+    shapes = shape_reader.read_shapes(os.path.join(folder, "Pulam.RIF"))
+    assert shapes, "Pulam.RIF holds no usable shape"
+    assert shapes[0].fragments == [], "an ammo crate grew fragments"
+    assert shapes[0].fragment_sound == "", shapes[0].fragment_sound
+
+
+@test
+def test_fragment_sound_prefers_the_name_the_model_carried():
+    """The imported wav wins over the list, which may not even offer that name.
+
+    The list is built from the scene's Sound Directory, so a retail wav can be
+    missing from it; an enum cannot hold an identifier it was never given, which
+    is why the model's own name travels in a plain string.
+    """
+    _ensure_module_stub_properties()
+    _ensure_fragment_sound_property()
+    builder = load_package_module("rif.builder")
+    parent = _cubes_at([(0.0, 0.0, 0.0)])[0]
+    parent.rif_fragment_sound = "__none__"
+    parent.rif_fragment_sound_wav = "WeaponDestruct_01.wav"
+    chunk = builder._fragment_sound_for(parent)
+    assert chunk is not None, "the carried wav was dropped"
+    assert b"WeaponDestruct_01.wav" in chunk.payload(), chunk.payload()
+    print("    nazwa z pliku wygrywa z lista")
+
+
+@test
+def test_fragment_sound_falls_back_to_the_chosen_one():
+    """With no name from the model, the sound the author picked is written.
+
+    A plain stand-in is used rather than a Blender object: the enum registered by
+    the add-on only offers what the game's own library contains, and the builder
+    reads the field with `getattr` either way.
+    """
+    builder = load_package_module("rif.builder")
+
+    class Stand_in:
+        pass
+
+    parent = Stand_in()
+    parent.rif_fragment_sound = "MedpackDestruct.wav"
+    parent.rif_fragment_sound_wav = ""
+    chunk = builder._fragment_sound_for(parent)
+    assert chunk is not None, "the chosen sound was dropped"
+    assert b"MedpackDestruct.wav" in chunk.payload(), chunk.payload()
+    parent.rif_fragment_sound = "__none__"
+    assert builder._fragment_sound_for(parent) is None, "an empty choice wrote a sound"
+
+
+@test
+def test_placed_object_exports_the_fragments_of_its_children():
+    """A pickup's pieces reach the level file as SHPFRAGS, sound included.
+
+    A placed object takes a different path through the builder than a module, and
+    that path wrote the shape alone: the pieces existed in Blender and never
+    reached the file, so the engine had nothing to shatter.
+    """
+    _ensure_module_stub_properties()
+    _ensure_fragment_sound_property()
+    _clear_scene()
+    parent = bpy.data.objects.new("Pulse", _new_cube_mesh("PulseMesh"))
+    bpy.context.collection.objects.link(parent)
+    parent.rif_fragments = True
+    parent.rif_fragment_sound_wav = "WeaponDestruct_01.wav"
+    piece = bpy.data.objects.new("Pulse piece 1", _new_cube_mesh("PieceMesh"))
+    bpy.context.collection.objects.link(piece)
+    piece.parent = parent
+    piece.location = (0.1, 0.0, 0.0)
+
+    spec = {
+        "mesh": parent.data,
+        "object": parent,
+        "name": "Pulse",
+        "location": (meters_to_rif(1.0), 0, 0),
+        "orientation": (0.0, 0.0, 0.0, 1.0),
+        "strategy": {"type_id": 2, "sub_type": 0,
+                     "integrity": 0x80000002, "mass": 50, "flags": 1},
+    }
+    data = build_rif_level([], "lvl", placed_objects=[spec])
+    assert b"SHPFRAGS" in data, "the placed object's pieces were not written"
+    assert b"WeaponDestruct_01.wav" in data, "the break sound was not written"
+    print("    SHPFRAGS i FRGSOUND trafily do pliku poziomu")
+
+
+@test
+def test_placed_object_without_an_object_still_exports_its_shape():
+    """An entry that names no Blender object exports the shape alone, as before."""
+    _ensure_module_stub_properties()
+    _clear_scene()
+    mesh = _new_cube_mesh("LoneMesh")
+    spec = {
+        "mesh": mesh,
+        "name": "Lone",
+        "location": (0, 0, 0),
+        "orientation": (0.0, 0.0, 0.0, 1.0),
+        "strategy": {"type_id": 2, "sub_type": 0,
+                     "integrity": 0x80000002, "mass": 50, "flags": 1},
+    }
+    data = build_rif_level([], "lvl", placed_objects=[spec])
+    assert b"RBOBJECT" in data, "the placed object is missing"
+    assert b"SHPFRAGS" not in data, "fragments appeared without children"
+
+
 def run_all():
     """Run all registered tests, printing PASS/FAIL/SKIP per test.
 

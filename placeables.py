@@ -2883,6 +2883,16 @@ bpy.types.Object.rif_fragment_sound = bpy.props.EnumProperty(
     # explicit empty choice, which is what `sounds.NONE_CHOICE` marks.
     items=lambda self, context: _sound_items(self, context))
 
+bpy.types.Object.rif_fragment_sound_wav = bpy.props.StringProperty(
+    name="Sound File",
+    description=(
+        "Sound file carried by the model itself, exactly as its FRGSOUND block "
+        "spells it. A model imported from shape_rifs gets this set for it, and it "
+        "wins over the Sound list because a retail wav has to reach the file "
+        "unchanged even when the scene's Sound Directory does not know the name"),
+    default="")
+
+
 bpy.types.Object.rif_object_mass = bpy.props.IntProperty(
     name="Mass",
     description=(
@@ -3262,6 +3272,24 @@ def _shape_mesh_for(spec, context, operator=None):
     over, because the entry still says "Pulse Rifle" and the cube that appears
     instead looks like a bug in the menu rather than a missing file.
     """
+    read = _read_shape_for(spec, context, operator)
+    if read is None:
+        return None
+    stem, shape = read
+    # One call builds geometry, winding, smoothing, UVs and materials together:
+    # doing only the geometry here is what made pickups arrive flat. The stem is
+    # the file that was actually found, not the whole candidate list, or the
+    # object would be called Bulb_0|Bulb and every material with it.
+    return _shape_reader_module().build_mesh(shape, stem, stem=stem)
+
+
+def _read_shape_for(spec, context, operator=None):
+    """Return `(stem, Shape)` read from shape_rifs for this entry, or None.
+
+    The shape is returned whole rather than only its mesh, because a model can
+    carry the pieces it breaks into: a pickup must arrive with its fragments and
+    its break sound, or it is not the object retail ships.
+    """
     if not spec.shape_file:
         return None
     preferences = context.preferences.addons.get(__package__)
@@ -3315,13 +3343,60 @@ def _shape_mesh_for(spec, context, operator=None):
         _warn_shape(operator, spec, f"{path.name} holds no usable shape")
         return None
 
-    shape = shapes[0]
-    # One call builds geometry, winding, smoothing, UVs and materials together:
-    # doing only the geometry here is what made pickups arrive flat. The stem is
-    # the file that was actually found, not the whole candidate list, or the
-    # object would be called Bulb_0|Bulb and every material with it.
-    stem = path.stem
-    return shape_reader.build_mesh(shape, stem, stem=stem)
+    return path.stem, shapes[0]
+
+
+def _shape_reader_module():
+    """Return the shape reader module, imported here so the top stays Blender-only."""
+    from .rif import shape_reader
+
+    return shape_reader
+
+
+def _add_fragment_pieces(context, parent, shape, stem):
+    """Create a model's fragment pieces as hidden children, and mark the parent.
+
+    A retail pickup breaks into the pieces its own model ships with: every
+    `shape_rifs` weapon carries `SHPFRAGS`, and the engine only shatters an
+    object whose shape has them (`PVISIBLE.C:1734` calls `MakeFragments`, which
+    returns without a fragment table and leaves the object to vanish in a puff).
+    Importing the model without its pieces is what produced pickups that simply
+    disappeared, so this runs as part of placing one: the author is not asked
+    about any of it.
+
+    Returns how many pieces were created.
+    """
+    if not shape.fragments:
+        return 0
+    reader = _shape_reader_module()
+    for index, piece in enumerate(shape.fragments, start=1):
+        mesh = reader.build_mesh(piece.shape, f"{stem} piece {index}", stem=stem)
+        child = bpy.data.objects.new(mesh.name, mesh)
+        context.collection.objects.link(child)
+        child.parent = parent
+        # FRAGLOCN is in RIF millimetres while the piece's geometry is metres,
+        # so the offset takes the same conversion the vertices took. It is the
+        # direction the piece flies in, not decoration (`Bh_debri.c:800`).
+        child.location = tuple(
+            value * 0.001 for value in reader.rif_to_blender(*piece.location))
+        child.rif_fragment_copies = piece.copies
+        # Hidden with `hide_set`, not `hide_viewport`: an object disabled in the
+        # viewport is skipped by the depsgraph, so its world matrix never leaves
+        # the origin and every piece would export with a zero offset -- which is
+        # the direction the piece flies in. `hide_set` only marks it hidden in
+        # this view layer, and the exporter reads children whether shown or not.
+        try:
+            child.hide_set(True)
+        except (AttributeError, RuntimeError):
+            child.hide_viewport = True
+        child.hide_render = True
+    parent.rif_fragments = True
+    if shape.fragment_sound:
+        # The wav goes into the plain string, not the enum: a retail name has to
+        # reach the file unchanged even when the scene's Sound Directory does
+        # not know it, which is the whole point of keeping both.
+        parent.rif_fragment_sound_wav = shape.fragment_sound
+    return len(shape.fragments)
 
 
 def _add_waterfall_emitters(context, parent):
@@ -3376,8 +3451,10 @@ def _make_operator(spec):
         empty it still has a real `bound_box`, so the exported size needs no
         guesswork about how Blender interprets a display size.
         """
-        shape_mesh = _shape_mesh_for(spec, context, self)
-        if shape_mesh is not None:
+        read = _read_shape_for(spec, context, self)
+        if read is not None:
+            stem, shape = read
+            shape_mesh = _shape_reader_module().build_mesh(shape, stem, stem=stem)
             # A pickup with a model is that mesh plus everything the ordinary
             # path sets. Leaving the marker off made it look like a plain mesh,
             # so the AvP Object panel appeared instead of the AvP Placeable one
@@ -3397,6 +3474,11 @@ def _make_operator(spec):
             if spec.scale:
                 obj.scale = spec.scale
             _sync_pickup_variant(obj, spec)
+            if spec.kind == KIND_PICKUP:
+                # The model's own fragments and break sound, so a pickup placed
+                # from the menu is the object retail ships rather than one that
+                # has to be finished by hand.
+                _add_fragment_pieces(context, obj, shape, stem)
             if spec.key == "particle_waterfall":
                 _add_waterfall_emitters(context, obj)
             for other in context.selected_objects:
@@ -4554,6 +4636,9 @@ def unregister_placeables():
     del bpy.types.Material.rif_material_two_sided
     del bpy.types.Material.rif_material_transparent
     del bpy.types.Object.rif_object_mass
+    # The fragment sound carried by an imported model, beside the enum the
+    # author picks from.
+    del bpy.types.Object.rif_fragment_sound_wav
     del bpy.types.Object.rif_light_indestructible
     del bpy.types.Object.rif_light_mass
     del bpy.types.Object.rif_ai_master

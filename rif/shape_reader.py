@@ -98,11 +98,36 @@ class Shape:
         # `uvs` list below is these divided by 128, which is only
         # right when the bitmap is 128 across.
         self.uvs_pixels = []
+        # What the shape breaks into, from SHPFRAGS. Each entry is a
+        # `FragmentPiece`: the piece's own geometry plus where it sits. Empty
+        # for the models retail does not shatter -- most ammo crates.
+        self.fragments = []
+        # The wav the break plays, from FRGSOUND. Empty means the engine's own
+        # explosion, which is what a shape with no fragment block gets.
+        self.fragment_sound = ""
 
     @property
     def is_empty(self):
         """True when the shape has no geometry worth importing."""
         return not self.vertices or not self.polygons
+
+
+class FragmentPiece:
+    """One piece a shape breaks into: geometry, name, offset and copies."""
+
+    def __init__(self, shape, name="", location=(0, 0, 0), copies=1):
+        self.shape = shape
+        # `SHPFNAME`, the piece's own name. Retail names pieces after the part
+        # they are, and the exporter writes the name back unchanged.
+        self.name = name
+        # `FRAGLOCN` in RIF millimetres, relative to the parent. The engine uses
+        # it as the piece's launch direction (`Bh_debri.c:800`), so it is data,
+        # not a hint.
+        self.location = location
+        # `FRAGDATA`, how many copies of the piece appear. Missing in the file
+        # means one, which is the loader's own default.
+        self.copies = copies
+
 
 
 def uv_index_from_colour(colour):
@@ -122,16 +147,24 @@ def uv_index_from_colour(colour):
     return colour >> 16
 
 
-def parse_shape(data, start, end, bitmaps):
-    """Parse one REBSHAPE payload into a Shape, or None if it is unusable."""
+# Where the vertex and polygon counts sit inside each header. `SHPHEAD1` puts
+# two words of housekeeping first; a piece's `SUBSHPHD` starts with the index
+# and the fragment-table number, so its counts are four bytes earlier.
+HEADER_COUNTS = {"SHPHEAD1": (24, 28), "SUBSHPHD": (8, 12)}
+
+
+def parse_shape(data, start, end, bitmaps, header_ident="SHPHEAD1",
+                read_fragments=True):
+    """Parse one REBSHAPE (or SUBSHAPE) payload into a Shape, or None."""
     header = None
     raw_verts = None
     poly_data = None
     uv_data = None
     normals = None
     vertex_normals = None
+    fragments = None
     for ident, pstart, pend in children(data, start, end):
-        if ident == "SHPHEAD1":
+        if ident == header_ident:
             header = (pstart, pend)
         elif ident == "SHPRAWVT":
             raw_verts = (pstart, pend)
@@ -143,11 +176,14 @@ def parse_shape(data, start, end, bitmaps):
             normals = (pstart, pend)
         elif ident == "SHPVNORM":
             vertex_normals = (pstart, pend)
+        elif ident == "SHPFRAGS":
+            fragments = (pstart, pend)
     if header is None or raw_verts is None or poly_data is None:
         return None
 
-    num_verts = _i32(data, header[0] + 24)
-    num_polys = _i32(data, header[0] + 28)
+    verts_at, polys_at = HEADER_COUNTS[header_ident]
+    num_verts = _i32(data, header[0] + verts_at)
+    num_polys = _i32(data, header[0] + polys_at)
     if num_verts <= 0 or num_polys <= 0:
         return None
 
@@ -214,7 +250,53 @@ def parse_shape(data, start, end, bitmaps):
                 shape.uvs.append([(0.0, 0.0)] * len(corners))
                 shape.uvs_pixels.append([(0.0, 0.0)] * len(corners))
 
+    if read_fragments and fragments is not None:
+        shape.fragments, shape.fragment_sound = parse_fragments(
+            data, fragments[0], fragments[1], bitmaps)
+
     return None if shape.is_empty else shape
+
+
+def parse_fragments(data, start, end, bitmaps):
+    """Return (pieces, sound name) for one SHPFRAGS payload.
+
+    A piece is a complete shape of its own -- `SUBSHAPE` carries the same
+    `SHPRAWVT`/`SHPPOLYS`/`SHPUVCRD` set the parent does -- so it is parsed with
+    the same function and only the header differs.
+    """
+    pieces = []
+    sound = ""
+    for ident, pstart, pend in children(data, start, end):
+        if ident == "FRGSOUND":
+            # Five words of range and volume first, then the padded file name.
+            sound = data[pstart + 20:pend].split(b"\x00")[0].decode("latin-1")
+        elif ident == "SUBSHAPE":
+            piece = _parse_piece(data, pstart, pend, bitmaps)
+            if piece is not None:
+                pieces.append(piece)
+    return pieces, sound
+
+
+def _parse_piece(data, start, end, bitmaps):
+    """Return one SUBSHAPE as a FragmentPiece, or None if it holds no geometry."""
+    shape = parse_shape(data, start, end, bitmaps, header_ident="SUBSHPHD",
+                        read_fragments=False)
+    if shape is None:
+        return None
+    name = ""
+    location = (0, 0, 0)
+    copies = 1
+    for ident, pstart, pend in children(data, start, end):
+        if ident == "SHPFNAME":
+            name = data[pstart:pend].split(b"\x00")[0].decode("latin-1")
+        elif ident == "FRAGDATA":
+            # A zero would mean no piece at all, so it is treated as the
+            # loader's own one-copy default rather than written back as zero.
+            copies = _i32(data, pstart) or 1
+        elif ident == "FRAGLOCN":
+            location = struct.unpack_from("<3i", data, pstart)
+    return FragmentPiece(shape, name=name, location=location, copies=copies)
+
 
 
 def _parse_uvs(data, start, end):
