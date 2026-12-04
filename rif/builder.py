@@ -796,14 +796,24 @@ def build_rif_level(objects, level_name, texture_paths=None, texture_sizes=None,
     for entry in (placed_objects or []):
         file_id = len(shapes) + 1
         bitmap_slots = _resolve_bitmap_indices(entry["mesh"], texture_paths)
+        # A placed object can break into pieces too: a pickup imported from
+        # shape_rifs carries the model's own fragment children, and without this
+        # the shape went out whole and the engine had nothing to shatter
+        # (`PVISIBLE.C:1734`). The entry names the Blender object for exactly
+        # this reason -- the mesh alone cannot say what its children are.
+        fragments = _fragments_for(entry["object"]) if entry.get("object") else None
         # Local vertices with the position in location is the retail
         # convention, so no recentring is wanted here: a pickup is small and
         # sits where the artist put it.
-        shapes.append(_build_shape_chunk(
+        shape = _build_shape_chunk(
             entry["mesh"], entry["name"], file_id, bitmap_slots,
             slot_sizes=_slot_sizes_for(bitmap_slots, texture_paths,
                                        texture_sizes),
-        ))
+        )
+        if fragments is not None:
+            shape.children.append(fragments)
+        shapes.append(shape)
+
         objs.append(_build_object_chunk(
             name=entry["name"],
             location_rif=entry["location"],
@@ -1483,16 +1493,24 @@ def _fragment_sound_for(obj):
 
     Without it the engine plays `SID_EXPLOSION` (`Bh_debri.c:678`), so one is written
     whenever the artist named a file.
+
+    Two sources, in order: the name a model carried in its own `FRGSOUND`, then
+    the sound the artist picked from the list. The first wins because a model
+    imported from `shape_rifs` has to keep the wav retail ships -- the list is
+    built from the scene's Sound Directory and may not even contain that name,
+    and an enum cannot hold an identifier it was not offered.
     """
     # `sounds.NONE_CHOICE`, spelled out: the builder is loaded without the package
     # around it in the tests, and it should not depend on a UI constant anyway.
-    name = (getattr(obj, "rif_fragment_sound", "") or "").strip()
+    carried = (getattr(obj, "rif_fragment_sound_wav", "") or "").strip()
+    name = carried or (getattr(obj, "rif_fragment_sound", "") or "").strip()
     if not name or name == "__none__":
         return None
 
     from .chunks.fragments import FragmentSoundChunk
 
     return FragmentSoundChunk(name)
+
 
 
 def _track_for(obj):

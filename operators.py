@@ -1792,6 +1792,10 @@ def _collect_placed_objects(context, objs):
         _, rotation, _scale = obj.matrix_world.decompose()
         specs.append({
             "mesh": obj.data,
+            # The object itself, because its children are what the shape breaks
+            # into: a pickup placed from the menu arrives with the model's own
+            # fragment pieces, and the builder needs them to write SHPFRAGS.
+            "object": obj,
             "name": obj.name,
             "location": (meters_to_rif(bx), meters_to_rif(by),
                          meters_to_rif(bz)),
@@ -2665,7 +2669,10 @@ def _fragment_sound_problems(context, objs):
     available = set(sounds.sound_names(root, directory)) if root else set()
 
     for obj in objs:
-        name = (getattr(obj, "rif_fragment_sound", "") or "").strip()
+        # A model imported from shape_rifs carries its own wav name, which wins
+        # over the list, so both are checked: whichever the exporter would write.
+        name = ((getattr(obj, "rif_fragment_sound_wav", "") or "").strip()
+                or (getattr(obj, "rif_fragment_sound", "") or "").strip())
         if not name or name == sounds.NONE_CHOICE:
             continue
         if not root:
