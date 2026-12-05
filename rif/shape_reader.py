@@ -153,6 +153,22 @@ def uv_index_from_colour(colour):
 HEADER_COUNTS = {"SHPHEAD1": (24, 28), "SUBSHPHD": (8, 12)}
 
 
+# The SHPHEAD1 payload carries its own name after the fixed fields: flags(4),
+# lock user(16), seven words, then a NUL-terminated tag. `SUBSHPHD` has no such
+# field, so a piece keeps the name its parent gave it.
+SHAPE_NAME_OFFSET = 68
+SHAPE_NAME_BYTES = 48
+
+
+def shape_name_of(data, header_start, header_end):
+    """Return the tag a SHPHEAD1 header stores, or an empty string."""
+    start = header_start + SHAPE_NAME_OFFSET
+    if start >= header_end:
+        return ""
+    blob = data[start:min(header_end, start + SHAPE_NAME_BYTES)]
+    return blob.split(b"\x00")[0].decode("latin-1", "replace")
+
+
 def parse_shape(data, start, end, bitmaps, header_ident="SHPHEAD1",
                 read_fragments=True):
     """Parse one REBSHAPE (or SUBSHAPE) payload into a Shape, or None."""
@@ -187,7 +203,8 @@ def parse_shape(data, start, end, bitmaps, header_ident="SHPHEAD1",
     if num_verts <= 0 or num_polys <= 0:
         return None
 
-    shape = Shape("")
+    shape = Shape(shape_name_of(data, header[0], header[1])
+                  if header_ident == "SHPHEAD1" else "")
     shape.bitmaps = bitmaps
 
     span = raw_verts[1] - raw_verts[0]
