@@ -4002,6 +4002,9 @@ def test_shape_reader_reads_the_models_fragments():
     assert verts == 248, f"expected 248 piece vertices, got {verts}"
     assert shape.fragment_sound == "WeaponDestruct_01.wav", shape.fragment_sound
     assert all(piece.copies >= 1 for piece in pieces), "a piece has no copy"
+    # The shape carries its own tag in SHPHEAD1; leaving it empty made shapes
+    # indistinguishable in every listing.
+    assert shape.name == "pulse rifle", shape.name
     print(f"    8 kawalkow, 248 wierzcholkow, {shape.fragment_sound}")
 
 
@@ -4119,6 +4122,107 @@ def test_placed_object_without_an_object_still_exports_its_shape():
     data = build_rif_level([], "lvl", placed_objects=[spec])
     assert b"RBOBJECT" in data, "the placed object is missing"
     assert b"SHPFRAGS" not in data, "fragments appeared without children"
+
+
+# --------------------------------------------------- texture library images
+
+def _write_png(path, colour):
+    """Write a 1x1 PNG at `path` with the given RGBA bytes."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    image = bpy.data.images.new(path.stem + "_src", width=1, height=1, alpha=True)
+    image.pixels = [value / 255.0 for value in colour]
+    image.filepath_raw = str(path)
+    image.file_format = "PNG"
+    image.save()
+    bpy.data.images.remove(image)
+
+
+def _image_filepath(material):
+    """Return the resolved file a material's image node points at, or ''."""
+    node = next((entry for entry in material.node_tree.nodes
+                 if entry.type == "TEX_IMAGE"), None)
+    image = node.image if node is not None else None
+    if image is None or not image.filepath:
+        return ""
+    return str(Path(bpy.path.abspath(image.filepath)).resolve())
+
+
+@test
+def test_library_keeps_same_named_textures_from_different_folders_apart():
+    """Two `Apc01.png` files in different folders stay two different images.
+
+    `Envrnmts\\Caverns\\Apc01.RIM` and `Envrnmts\\Invasion\\Apc01.RIM` are
+    different pictures with the same file name, and 109 names in the game are
+    like that. Matching loaded images by name handed the Invasion material the
+    Caverns skin, which is exactly what the level then drew.
+    """
+    import tempfile
+
+    texture_import = load_package_module("rif.texture_import")
+    root = Path(tempfile.mkdtemp(prefix="rif_lib_"))
+    try:
+        _write_png(root / "graphics" / "Env" / "Caverns" / "Apc01.png",
+                   (255, 0, 0, 255))
+        _write_png(root / "graphics" / "Env" / "Invasion" / "Apc01.png",
+                   (0, 0, 255, 255))
+        report, materials = texture_import.import_texture_library(root)
+        assert len(materials) == 2, len(materials)
+        files = {_image_filepath(material) for material in materials}
+        assert len(files) == 2, f"one image served both textures: {files}"
+        by_name = {material.name.lower(): _image_filepath(material)
+                   for material in materials}
+        caverns = next(path for name, path in by_name.items()
+                       if "caverns" in name)
+        invasion = next(path for name, path in by_name.items()
+                        if "invasion" in name)
+        assert "caverns" in caverns.lower(), caverns
+        assert "invasion" in invasion.lower(), invasion
+        print(f"    dwa obrazy: {len(files)}")
+    finally:
+        import shutil
+
+        shutil.rmtree(root, ignore_errors=True)
+
+
+@test
+def test_library_relinks_a_material_that_points_at_the_wrong_file():
+    """A library built by an older version is repaired on the next run.
+
+    Reused materials are not rebuilt -- that would reload a thousand textures --
+    so the image is checked against the material's own file and corrected when
+    it disagrees.
+    """
+    import tempfile
+
+    texture_import = load_package_module("rif.texture_import")
+    root = Path(tempfile.mkdtemp(prefix="rif_lib_"))
+    try:
+        _write_png(root / "graphics" / "Env" / "Caverns" / "Apc01.png",
+                   (255, 0, 0, 255))
+        _write_png(root / "graphics" / "Env" / "Invasion" / "Apc01.png",
+                   (0, 0, 255, 255))
+        texture_import.import_texture_library(root)
+        found = {material.name.lower(): material
+                 for material in bpy.data.materials
+                 if "apc01" in material.name.lower()}
+        invasion = next(material for name, material in found.items()
+                        if "invasion" in name)
+        caverns = next(material for name, material in found.items()
+                       if "caverns" in name)
+        # Simulate the old bug: the Invasion material shows the Caverns picture.
+        node = next(entry for entry in invasion.node_tree.nodes
+                    if entry.type == "TEX_IMAGE")
+        node.image = next(entry for entry in caverns.node_tree.nodes
+                          if entry.type == "TEX_IMAGE").image
+        report, _materials = texture_import.import_texture_library(root)
+        assert report.images_relinked == 1, report
+        assert "invasion" in _image_filepath(invasion).lower(), \
+            _image_filepath(invasion)
+        print("    material przelaczony na wlasciwy plik")
+    finally:
+        import shutil
+
+        shutil.rmtree(root, ignore_errors=True)
 
 
 def run_all():
