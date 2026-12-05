@@ -40,24 +40,53 @@ class ImportReport:
         self.materials_reused = 0
         self.images_loaded = 0
         self.images_missing = 0
+        # Materials whose picture was corrected on reuse: a library built by an
+        # older version had same-named textures from different folders pointing
+        # at one image.
+        self.images_relinked = 0
         self.failed = []              # (logical_path, reason)
         self.over_long_names = []
 
     def __repr__(self):
         return (f"ImportReport(materials={self.materials_created}, "
                 f"reused={self.materials_reused}, images={self.images_loaded}, "
+                f"relinked={self.images_relinked}, "
                 f"missing={self.images_missing}, failed={len(self.failed)})")
 
 
 def load_image(png_path):
-    """Return a Blender image for ``png_path``, reusing one already loaded."""
+    """Return a Blender image for ``png_path``, reusing one already loaded.
+
+    The lookup is by **resolved file path**, not by file name: 109 of the game's
+    717 texture names exist under several environment folders with different
+    pixels (`Envrnmts\Caverns\Apc01.RIM` and `Envrnmts\Invasion\Apc01.RIM` are
+    both `apc01.png`), and matching on the name handed the second one the first
+    one's image -- so the Invasion APC was drawn with the Caverns skin. The name
+    is only a label, and Blender suffixes it when it is taken.
+    """
     png_path = Path(png_path)
-    existing = bpy.data.images.get(png_path.name)
-    if existing is not None:
-        return existing
-    image = bpy.data.images.load(str(png_path), check_existing=True)
-    image.name = png_path.name
+    try:
+        wanted = png_path.resolve()
+    except OSError:
+        wanted = png_path
+
+    for image in bpy.data.images:
+        if not image.filepath or image.source != "FILE":
+            continue
+        try:
+            loaded = Path(bpy.path.abspath(image.filepath)).resolve()
+        except OSError:
+            continue
+        if loaded == wanted:
+            return image
+
+    image = bpy.data.images.load(str(wanted), check_existing=False)
+    # Keep the readable file name when it is free; a second `apc01.png` gets
+    # `apc01.png.001` from Blender, which is honest about being another file.
+    if bpy.data.images.get(png_path.name) is None:
+        image.name = png_path.name
     return image
+
 
 
 def build_material(name, image, rim_path):
@@ -165,6 +194,11 @@ def import_texture_library(unpacked_root, progress=None):
         if existing is not None and existing.get(RIM_LIBRARY_PROP):
             materials.append(existing)
             report.materials_reused += 1
+            # A library built before the image lookup used full paths carries the
+            # wrong picture wherever two folders hold the same file name, so a
+            # reuse is also the moment to put it right. Cheap: one comparison.
+            if _relink_image(existing, png):
+                report.images_relinked += 1
         else:
             try:
                 image = load_image(png)
@@ -189,6 +223,34 @@ def import_texture_library(unpacked_root, progress=None):
             progress(index, total, logical)
 
     return report, materials
+
+
+def _relink_image(material, png):
+    """Point a reused library material's image at ``png``; True if it moved.
+
+    Returns False when the material already shows that file, which is the normal
+    case and must stay a no-op -- rebuilding an image on every run would reload
+    a thousand textures for nothing.
+    """
+    try:
+        wanted = Path(png).resolve()
+    except OSError:
+        return False
+    if not material.use_nodes or material.node_tree is None:
+        return False
+    for node in material.node_tree.nodes:
+        if node.type != "TEX_IMAGE":
+            continue
+        current = node.image
+        if current is not None and current.filepath:
+            try:
+                if Path(bpy.path.abspath(current.filepath)).resolve() == wanted:
+                    return False
+            except OSError:
+                pass
+        node.image = load_image(png)
+        return True
+    return False
 
 
 def _plane_mesh(name, size):
