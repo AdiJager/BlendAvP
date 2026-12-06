@@ -55,7 +55,7 @@ class ImportReport:
 
 
 def load_image(png_path):
-    """Return a Blender image for ``png_path``, reusing one already loaded.
+    r"""Return a Blender image for ``png_path``, reusing one already loaded.
 
     The lookup is by **resolved file path**, not by file name: 109 of the game's
     717 texture names exist under several environment folders with different

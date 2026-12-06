@@ -3882,20 +3882,22 @@ class RIF_PT_light(bpy.types.Panel):
         layout.separator()
     
 
-class RIF_OT_launch_game(bpy.types.Operator):
-    """Start Aliens versus Predator from the configured game folder."""
+class RIF_OT_show_directory(bpy.types.Operator):
+    """Open the configured game folder in the system file browser."""
 
-    bl_idname = "object.rif_launch_game"
-    bl_label = "Launch Game"
+    bl_idname = "object.rif_show_directory"
+    bl_label = "Show Directory"
     bl_description = (
-        "Start the game so the exported level can be tested. Uses the "
-        "game directory set in preferences and prefers the bin_Crossplay "
-        "build, which is the one the game ships and runs")
+        "Open the game directory from the preferences in the system file "
+        "browser, so the exported level and its textures can be inspected "
+        "there")
     bl_options = {"REGISTER"}
 
     def execute(self, context):
-        """Find the executable and launch it detached."""
+        """Open the folder, or explain which setting is missing."""
+        import os
         import subprocess
+        import sys
 
         from . import sounds
 
@@ -3905,26 +3907,27 @@ class RIF_OT_launch_game(bpy.types.Operator):
                         "Set the game directory in preferences first")
             return {"CANCELLED"}
 
-        found = sorted(pathlib.Path(root).rglob("AvP_Classic.exe"))
-        if not found:
-            self.report({"ERROR"},
-                        f"No AvP_Classic.exe under {root}")
+        folder = pathlib.Path(root)
+        if not folder.is_dir():
+            self.report({"ERROR"}, f"{folder} is not a folder")
             return {"CANCELLED"}
-        # Prefer the Crossplay build. It is the one the game ships and runs
-        # today; the plain bin build beside it is the older executable.
-        found.sort(key=lambda path: ("Crossplay" not in str(path), str(path)))
 
-        executable = found[0]
         try:
-            # Detached: the editor must not wait for the game, and the game
-            # must outlive the operator.
-            subprocess.Popen([str(executable)], cwd=str(executable.parent))
+            if sys.platform == "win32":
+                # `startfile` is the shell's own "open", and unlike spawning
+                # explorer.exe it selects the folder instead of leaving a
+                # stray file window behind.
+                os.startfile(str(folder))
+            elif sys.platform == "darwin":
+                subprocess.Popen(["open", str(folder)])
+            else:
+                subprocess.Popen(["xdg-open", str(folder)])
         except OSError as error:
-            self.report({"ERROR"}, f"Could not start {executable.name}: {error}")
+            self.report({"ERROR"}, f"Could not open {folder}: {error}")
             return {"CANCELLED"}
 
-        self.report({"INFO"}, f"Launched {executable}")
-        print(f"[RIF] launched {executable}")
+        self.report({"INFO"}, f"Opened {folder}")
+        print(f"[RIF] opened {folder}")
         return {"FINISHED"}
 
 
@@ -3942,25 +3945,28 @@ class RIF_MT_add_avp(bpy.types.Menu):
         the single-player-only ones because a skirmish map can never spawn the
         latter. See `placeables.py`.
 
-        Placing is all this menu does. Validation and launching sit below a rule
-        at the end, because they are what happens once the placing is finished.
+        Placing is all this menu does. Validation and the folder shortcut sit
+        below a rule at the end, because they are what happens once the placing
+        is finished.
         """
         from . import placeables
 
         placeables.menu_draw(self, context)
-        # Checking and running are the two things done after placing objects, so
-        # they sit below a rule that separates them from the placing itself.
+        # Checking and inspecting the files are the two things done after placing
+        # objects, so they sit below a rule that separates them from the placing.
         # Validate comes first: it is the step that catches a level which would
-        # not load, and launching is pointless before it passes.
+        # not load, and looking at the folder is pointless before it passes.
         self.layout.separator()
         self.layout.operator(RIF_OT_link_modules.bl_idname, icon="LINKED")
         self.layout.separator()
         self.layout.operator(RIF_OT_validate_level.bl_idname,
                              icon="CHECKMARK")
-        # Launching is a different act from checking: one reads the scene, the
-        # other hands it to the game. The rule keeps them from reading as a pair.
+        # Opening the folder is a different act from checking: one reads the
+        # scene, the other shows where its files belong. The rule keeps them
+        # from reading as a pair.
         self.layout.separator()
-        self.layout.operator(RIF_OT_launch_game.bl_idname, icon="PLAY")
+        self.layout.operator(RIF_OT_show_directory.bl_idname,
+                             icon="FILE_FOLDER")
 
 
 def _menu_func_add(self, context):
@@ -3985,7 +3991,7 @@ _CLASSES = (
     RIF_OT_build_texture_gallery,
     RIF_OT_clear_texture_library,
     RIF_OT_audition_sound,
-    RIF_OT_launch_game,
+    RIF_OT_show_directory,
     RIF_OT_link_modules,
     RIF_OT_validate_level,
     RIF_MT_add_avp,

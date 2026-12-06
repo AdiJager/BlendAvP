@@ -4225,6 +4225,62 @@ def test_library_relinks_a_material_that_points_at_the_wrong_file():
         shutil.rmtree(root, ignore_errors=True)
 
 
+@test
+def test_add_menu_shows_the_game_folder_instead_of_launching_it():
+    """The AvP menu ends with a folder shortcut, not a game launcher.
+
+    Opening the folder is what an author needs after an export: the level file
+    and its textures are inspected there, and it works when the game itself is
+    not installed. The launcher needed the executable and could only ever do
+    one thing with it.
+    """
+    import inspect as inspect_module
+
+    operators = load_operators()
+    assert hasattr(operators, "RIF_OT_show_directory"), \
+        "the Show Directory operator is missing"
+    assert not hasattr(operators, "RIF_OT_launch_game"), \
+        "the game launcher is still defined"
+    operator = operators.RIF_OT_show_directory
+    assert operator.bl_idname == "object.rif_show_directory", operator.bl_idname
+    assert operator.bl_label == "Show Directory", operator.bl_label
+
+    source = inspect_module.getsource(operators.RIF_MT_add_avp.draw)
+    assert "RIF_OT_show_directory.bl_idname" in source, source
+    assert 'icon="FILE_FOLDER"' in source, source
+    assert "rif_launch_game" not in source, source
+    print("    menu pokazuje Show Directory, launcher usuniety")
+
+
+@test
+def test_every_ui_text_has_a_catalogue_entry():
+    """Every label, tooltip and message the add-on draws is in strings.json.
+
+    The catalogue is keyed by the English text, so a string that is not a key
+    cannot be translated -- it just stays English and never shows up in the
+    translator's list. `i18n.iter_source_strings` defines what counts as a UI
+    string; this test fails the moment a new label slips past, which is the only
+    way the file stays honest without someone remembering to re-run the tool.
+    """
+    import importlib.util as importlib_util
+
+    package_dir = Path(__file__).resolve().parent.parent
+    spec = importlib_util.spec_from_file_location(
+        "rif_i18n", package_dir / "i18n.py")
+    i18n = importlib_util.module_from_spec(spec)
+    spec.loader.exec_module(i18n)
+
+    drawn = set(i18n.iter_source_strings(package_dir))
+    catalogue = i18n.catalogue_keys()
+    missing = sorted(drawn - catalogue)
+    assert not missing, (
+        f"{len(missing)} UI string(s) are not in strings.json; run "
+        f"avp_rif_exporter/tools/sync_strings.py:\n    "
+        + "\n    ".join(text[:80] for text in missing[:8]))
+    print(f"    {len(drawn)} tekstow UI, wszystkie w katalogu "
+          f"({len(catalogue)} kluczy)")
+
+
 def run_all():
     """Run all registered tests, printing PASS/FAIL/SKIP per test.
 
