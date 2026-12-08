@@ -183,7 +183,8 @@ class ParticleGenerator:
                  frequency_seconds=0.0, probability=0, quantity=0,
                  speed_metres=0.0, active=True, sound_name=None,
                  sound_inner_mm=0, sound_outer_mm=0, sound_volume=127,
-                 sound_loop=False, orientation=(0.0, 0.0, 0.0, 1.0)):
+                 sound_pitch=0, sound_loop=False,
+                 orientation=(0.0, 0.0, 0.0, 1.0)):
         self.name = str(name)
         self.position = tuple(int(v) for v in position)
         self.particle_type = int(particle_type)
@@ -196,6 +197,9 @@ class ParticleGenerator:
         self.sound_inner_mm = int(sound_inner_mm)
         self.sound_outer_mm = int(sound_outer_mm)
         self.sound_volume = int(sound_volume)
+        # The chunk has carried a pitch all along; the panel simply never had a
+        # field for it, so every emitter came out untuned.
+        self.sound_pitch = int(sound_pitch)
         self.sound_loop = bool(sound_loop)
         # The direction the particles leave in. The engine turns this into a
         # matrix and rotates every particle's velocity by it, which is what
@@ -219,6 +223,7 @@ class ParticleGenerator:
                 inner_range=self.sound_inner_mm,
                 outer_range=self.sound_outer_mm,
                 max_volume=self.sound_volume,
+                pitch=self.sound_pitch,
                 loop=self.sound_loop,
             )
 

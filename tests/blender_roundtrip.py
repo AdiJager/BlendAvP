@@ -4534,7 +4534,103 @@ def test_a_negative_fan_strength_draws_things_in():
 
 
 @test
-def test_a_moving_object_that_breaks_gets_track_destruct():
+def test_particle_presets_carry_the_retail_sound():
+    """Each emitter type ships with the sound combination retail uses most.
+
+    Sparks are a one-shot crackle at 5/15 m, steam a loop with no pitch shift,
+    smoke the same loop pitched down to 63 and -640, fire a low roar out to
+    30 m. The applier itself is exercised by the preset operators, which need
+    the game's sound directory -- this pins the table they read.
+    """
+    placeables = load_package_module("placeables")
+    expected = {
+        "0": ("sparks.wav", 5.0, 15.0, 127, 0, False),
+        "1": ("edsteam.wav", 5.555, 16.666, 127, 0, True),
+        "2": ("edsteam.wav", 5.0, 20.0, 63, -640, True),
+        "3": ("fireroar.wav", 5.0, 30.0, 127, 0, True),
+    }
+    for kind, values in expected.items():
+        entry = placeables.PARGEN_DEFAULTS[kind]
+        found = (entry["sound"], entry["inner"], entry["outer"],
+                 entry["volume"], entry["pitch"], entry["loop"])
+        assert found == values, (kind, found)
+    print("    4 presety: sparks/edsteam/edsteam/fireroar z wartosciami retail")
+
+    """INDSOUND has held `max_volume` and `pitch` all along; the panel did not.
+
+    `Indexed_Sound_Chunk::fill_data_block` (`SNDCHUNK.CPP:288-300`) writes the
+    index, the padded name, then inner, outer, volume, pitch, flags and the
+    extra array, and the engine copies both values into its sound table
+    (`Projload.cpp:501-502`). Retail tunes emitter sounds per emitter, which is
+    why the two fields belong in the panel.
+    """
+    particle = load_package_module("rif.chunks.particle")
+    emitter = particle.ParticleGenerator(
+        name="Steam", position=(0, 0, 0), sound_name="steamrelease01.wav",
+        sound_inner_mm=1250, sound_outer_mm=18750, sound_volume=50,
+        sound_pitch=384, sound_loop=True)
+
+    chunk = emitter.chunk()
+    assert chunk.sound is not None, "the emitter lost its sound"
+    payload = chunk.sound.payload()
+    index = struct.unpack_from("<i", payload, 0)[0]
+    name = payload[4:].split(b"\x00")[0].decode("latin-1")
+    position = 4 + ((len(name) + 4) & ~3)
+    inner, outer, volume, pitch, flags = struct.unpack_from(
+        "<5i", payload, position)
+    assert index == 0, index
+    assert name == "steamrelease01.wav", name
+    assert (inner, outer) == (1250, 18750), (inner, outer)
+    assert volume == 50, volume
+    assert pitch == 384, pitch
+    assert flags & 1, "the loop flag must survive"
+    print("    INDSOUND: volume 50, pitch 384, 1250/18750 mm")
+
+    """Three slots, one chunk each, and only the loop is flagged as a loop.
+
+    `setup_track_sound` sorts the chunks by `index` (`Objsetup.cpp:174-185`):
+    0 loops while the track moves, 1 plays at the start, 2 at the end. The
+    layout is `OBCHUNK.CPP:1318-1347`: six integers, then the padded name.
+    """
+    builder = load_package_module("rif.builder")
+
+    # The slot names are enum properties, and their items come from the game's
+    # sound library, which a factory-startup run does not have. The builder only
+    # reads attributes, so a stand-in carries them just as well.
+    class Stand_in:
+        pass
+
+    fan = Stand_in()
+    fan.rif_track_enabled = True
+    fan.rif_track_sound_start = "lift_start.wav"
+    fan.rif_track_sound_loop = "FAN1.WAV"
+    fan.rif_track_sound_end = "lift_end.wav"
+    fan.rif_track_sound_volume = 127
+    fan.rif_track_sound_inner = 5.0
+    fan.rif_track_sound_outer = 10.0
+
+    chunks = builder._track_sounds_for(fan)
+    assert len(chunks) == 3, len(chunks)
+    by_index = {}
+    for chunk in chunks:
+        payload = chunk.payload()
+        inner, outer, volume, pitch, flags, index = struct.unpack_from(
+            "<6i", payload, 0)
+        name = payload[24:].split(b"\x00")[0].decode("latin-1")
+        by_index[index] = (inner, outer, volume, pitch, flags, name)
+    assert set(by_index) == {0, 1, 2}, by_index
+    loop = by_index[0]
+    assert loop[5] == "FAN1.WAV", loop
+    assert loop[4] & 1, "the loop sound must carry the loop flag"
+    assert not by_index[1][4] & 1, "a start sound never loops"
+    assert not by_index[2][4] & 1, "an end sound never loops"
+    assert loop[:4] == (5000, 10000, 127, 0), loop[:4]
+
+    # No name, no chunk: an empty slot must stay out of the file.
+    fan.rif_track_sound_start = ""
+    assert len(builder._track_sounds_for(fan)) == 2
+    print("    3 sloty: index 0/1/2, petla tylko na 0, 5000/10000 mm, 127")
+
     """Track plus destruction is strategy 80, not a SimpleObject.
 
     `TrackDestructStrategy` (`Strachnk.hpp:795-805`) is a track with an

@@ -476,11 +476,23 @@ class RIF_SwitchTarget(bpy.types.PropertyGroup):
 # The four emitter types and the numbers retail uses for each, from a census
 # of all 570 generators in the 63 shipped levels. `probability` is 0 in every
 # one of them, so it is not listed.
+#: Emission settings and the sound each type usually carries. The sound column
+#: is the combination retail uses most for that type: sparks are a one-shot
+#: crackle, steam a loop with no pitch shift, smoke the same loop pitched down,
+#: and fire a low roar.
 PARGEN_DEFAULTS = {
-    "0": {"frequency": 0.0, "rate": 80, "speed": 0.10},
-    "1": {"frequency": 0.0, "rate": 0, "speed": 0.0},
-    "2": {"frequency": 0.0, "rate": 0, "speed": 0.0},
-    "3": {"frequency": 0.0, "rate": 0, "speed": 0.0},
+    "0": {"frequency": 0.0, "rate": 80, "speed": 0.10,
+          "sound": "sparks.wav", "inner": 5.0, "outer": 15.0,
+          "volume": 127, "pitch": 0, "loop": False},
+    "1": {"frequency": 0.0, "rate": 0, "speed": 0.0,
+          "sound": "edsteam.wav", "inner": 5.555, "outer": 16.666,
+          "volume": 127, "pitch": 0, "loop": True},
+    "2": {"frequency": 0.0, "rate": 0, "speed": 0.0,
+          "sound": "edsteam.wav", "inner": 5.0, "outer": 20.0,
+          "volume": 63, "pitch": -640, "loop": True},
+    "3": {"frequency": 0.0, "rate": 0, "speed": 0.0,
+          "sound": "fireroar.wav", "inner": 5.0, "outer": 30.0,
+          "volume": 127, "pitch": 0, "loop": True},
 }
 
 
@@ -498,6 +510,22 @@ def _apply_particle_defaults(settings, _context):
     settings.particle_frequency = chosen["frequency"]
     settings.particle_quantity = chosen["rate"]
     settings.particle_speed = chosen["speed"]
+
+    # The sound slot is an enum over the level's Sound Directory, so a name the
+    # directory does not carry cannot be assigned: the assignment raises and the
+    # emitter would keep whatever it had. Leaving it empty is the honest answer.
+    from . import sounds
+
+    try:
+        settings.particle_sound = chosen["sound"]
+    except TypeError:
+        settings.particle_sound = sounds.NONE_CHOICE
+        return
+    settings.particle_sound_inner = chosen["inner"]
+    settings.particle_sound_outer = chosen["outer"]
+    settings.particle_sound_volume = chosen["volume"]
+    settings.particle_sound_pitch = chosen["pitch"]
+    settings.particle_sound_loop = chosen["loop"]
 
 
 def _pickup_variant_items(self, context):
@@ -884,9 +912,18 @@ class RIF_PlaceableSettings(bpy.types.PropertyGroup):
     particle_sound_loop: bpy.props.BoolProperty(
         name="Sound Loops",
         description=(
-            "Repeat while the emitter runs. 503 of the game's 1135 indexed "
-            "sounds loop -- steam, fans and lifts do, switches do not"),
+            "Repeat while the emitter runs. Steam, fans and lifts loop; a "
+            "switch does not"),
         default=True)
+    particle_sound_volume: bpy.props.IntProperty(
+        name="Sound Volume",
+        description="Loudness index, 0 to 127",
+        default=127, min=0, max=127)
+    particle_sound_pitch: bpy.props.IntProperty(
+        name="Sound Pitch",
+        description=(
+            "Pitch shift in 1/1536ths of an octave: 128 units is one semitone"),
+        default=0, min=-6144, max=6144)
     mix_pulse_marine: bpy.props.IntProperty(
         name="Pulse Rifle",
         description=(
@@ -2289,6 +2326,11 @@ class RIF_PT_module(bpy.types.Panel):
                 acts.label(text=f"Second activation sends: {second}", icon="BACK")
                 acts.prop(obj, "rif_switch_press_state")
                 acts.prop(obj, "rif_switch_extra")
+                if target is not None and getattr(
+                        target, "rif_track_enabled", False):
+                    acts.label(
+                        text="Track target: Extra Info 1 runs it forward, "
+                             "2 backward", icon="INFO")
                 # For a message the number is not free-form: the engine reads it
                 # as an instruction, and only one value can make an inactive
                 # message appear. Saying so here is cheaper than discovering it in
@@ -2817,7 +2859,8 @@ bpy.types.Object.rif_switch_press_state = bpy.props.BoolProperty(
 bpy.types.Object.rif_switch_extra = bpy.props.IntProperty(
     name="Extra Info",
     description=("The bits above the state bit. Carried to the target "
-                 "unchanged; 0 in every retail switch"),
+                 "unchanged. A moving target reads it as a direction: 1 runs "
+                 "the track forward, 2 runs it backward"),
     default=0, min=0, soft_max=255)
 
 # The lever's own list. `Time delay, autoexec` is not offered: it starts counting when the
@@ -3159,6 +3202,55 @@ bpy.types.Object.rif_track_smoothing = bpy.props.BoolProperty(
     description="Ease in and out rather than moving at a constant speed",
     default=False)
 
+def _track_sound_items(self, context):
+    """Return the sounds a track can use, from the level's own directory.
+
+    Same list the placed-sound picker uses: a name has to resolve through
+    `GetSoundForMainRif` or the engine drops the chunk without a word
+    (`Objsetup.cpp:191-193`).
+    """
+    return _sound_items(self, context)
+
+
+bpy.types.Object.rif_track_sound_start = bpy.props.EnumProperty(
+    name="Start Sound",
+    description="Plays once when the track starts moving",
+    items=lambda self, context: _track_sound_items(self, context))
+
+bpy.types.Object.rif_track_sound_loop = bpy.props.EnumProperty(
+    name="Loop Sound",
+    description=(
+        "Loops while the track moves. Positional: it fades out past the outer "
+        "range and starts again when the listener comes back"),
+    items=lambda self, context: _track_sound_items(self, context))
+
+bpy.types.Object.rif_track_sound_end = bpy.props.EnumProperty(
+    name="End Sound",
+    description="Plays once when the track reaches its last section",
+    items=lambda self, context: _track_sound_items(self, context))
+
+bpy.types.Object.rif_track_sound_volume = bpy.props.IntProperty(
+    name="Volume",
+    description="Loudness index, 0 to 127, shared by all three sounds",
+    default=127, min=0, max=127)
+
+bpy.types.Object.rif_track_sound_pitch = bpy.props.IntProperty(
+    name="Pitch",
+    description=(
+        "Pitch shift in 1/1536ths of an octave: 128 units is one semitone, "
+        "shared by all three sounds"),
+    default=0, min=-6144, max=6144)
+
+bpy.types.Object.rif_track_sound_inner = bpy.props.FloatProperty(
+    name="Inner Range",
+    description="Distance at which the sound is at full volume, in metres",
+    default=5.0, min=0.0, soft_max=100.0)
+
+bpy.types.Object.rif_track_sound_outer = bpy.props.FloatProperty(
+    name="Outer Range",
+    description="Distance at which the sound becomes inaudible, in metres",
+    default=10.0, min=0.0, soft_max=100.0)
+
 bpy.types.Object.rif_track_object_offset = bpy.props.IntVectorProperty(
     name="Object Offset",
     description=(
@@ -3215,6 +3307,16 @@ def _draw_movement(layout, obj):
     flags.prop(obj, "rif_track_playing_at_start")
     flags.prop(obj, "rif_track_loop_back_forth")
     flags.prop(obj, "rif_track_smoothing")
+    sound = box.box()
+    sound.label(text="Sound", icon="SOUND")
+    sound.prop(obj, "rif_track_sound_start")
+    sound.prop(obj, "rif_track_sound_loop")
+    sound.prop(obj, "rif_track_sound_end")
+    sound.prop(obj, "rif_track_sound_volume")
+    sound.prop(obj, "rif_track_sound_pitch")
+    sound.prop(obj, "rif_track_sound_inner")
+    sound.prop(obj, "rif_track_sound_outer")
+    sound.label(text="Resolves through the level's Sound Directory", icon="INFO")
     advanced = box.box()
     advanced.label(text="Advanced", icon="PREFERENCES")
     advanced.prop(obj, "rif_track_object_offset")
@@ -3240,6 +3342,11 @@ def switch_action_names(target):
         return ("Brighten", "Dim")
     if getattr(target, "rif_placed_switch", False):
         return ("Unusual state", "Rest state")
+    if getattr(target, "rif_track_enabled", False):
+        # A track reads the state bit as start/stop and the bits above it as a
+        # direction (`BH_TYPES.C:2491-2507`), so naming it after a state would
+        # hide the only thing that matters.
+        return ("Start", "Stop")
     return ("State 1", "State 0")
 
 
@@ -4270,6 +4377,8 @@ class RIF_PT_placeable(bpy.types.Panel):
                                icon="PLAY", text="Play")
                 sound.prop(settings, "particle_sound_inner")
                 sound.prop(settings, "particle_sound_outer")
+                sound.prop(settings, "particle_sound_volume")
+                sound.prop(settings, "particle_sound_pitch")
                 sound.prop(settings, "particle_sound_loop")
             if settings.particle_type in ("0", "3"):
                 box.label(text="This one lights the room", icon="INFO")
