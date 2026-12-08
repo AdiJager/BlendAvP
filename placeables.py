@@ -1903,7 +1903,11 @@ PLACEABLES = (
         "FORCE_FORCE", CAT_OBJECT, KIND_SIMPLE_OBJECT,
         object_flags={"rif_object_type": "SIMPLE_OBJECT",
                       "rif_module_fan": True,
-                      "rif_track_enabled": True}),
+                      "rif_track_enabled": True,
+                      # 75 of retail's 95 fans smooth their turn, and with three
+                      # sections the spline is what makes the blades read as one
+                      # motion rather than three jumps.
+                      "rif_track_smoothing": True}),
     _PlaceableSpec(
         "object_lever", "Lever", (
             "A lever with a track: aim at it and press the operate key. Give "
@@ -2379,6 +2383,15 @@ class RIF_PT_module(bpy.types.Panel):
                     box.label(text="Resolves through the level's Sound Directory",
                               icon="INFO")
                 box.prop(obj, "rif_trigger_on_destroy")
+                if getattr(obj, "rif_module_fan", False):
+                    box.label(
+                        text="A fan cannot break: its strategy has no integrity",
+                        icon="ERROR")
+                if getattr(obj, "rif_track_enabled", False) and int(
+                        getattr(obj, "rif_trigger_explosion", "0")):
+                    box.label(
+                        text="Explosions are not available on a moving object",
+                        icon="ERROR")
             box.prop(obj, "rif_trigger_on_pickup")
             if (getattr(obj, "rif_trigger_on_destroy", False)
                     or getattr(obj, "rif_trigger_on_pickup", False)):
@@ -2448,6 +2461,9 @@ class RIF_PT_module(bpy.types.Panel):
             box.prop(obj, "rif_module_fan")
             if getattr(obj, "rif_module_fan", False):
                 inner = box.box()
+                # A negative strength is not "weaker": the loader keeps the
+                # magnitude and flips the wind direction (`Objsetup.cpp:1196-1203`),
+                # which is how 37 of retail's 95 fans draw things in.
                 inner.prop(obj, "rif_fan_strength")
                 inner.prop(obj, "rif_fan_speed_seconds")
                 inner.prop(obj, "rif_fan_slow_seconds")
@@ -3027,21 +3043,33 @@ bpy.types.Object.rif_track_seconds = bpy.props.FloatProperty(
     default=1.0, min=0.01, soft_max=30.0, precision=2)
 
 
+def _fan_enables_its_track(self, context):
+    """Give a fan the track it cannot work without.
+
+    `add_fan` asserts on a missing track (`Objsetup.cpp:1159`), so a fan without
+    one does not merely misbehave -- the level fails to load. Turning the fan on
+    therefore turns the track on, and an author who turns the track off later
+    gets a warning in the panel instead of a level that will not start.
+    """
+    if getattr(self, "rif_module_fan", False) and \
+            not getattr(self, "rif_track_enabled", False):
+        self.rif_track_enabled = True
+
+
 bpy.types.Object.rif_module_fan = bpy.props.BoolProperty(
     name="Fan",
     description=(
         "Push things away along its track. A fan is a placed object with no "
-        "geometry of its own; the direction comes from the first section of "
-        "its track, so Has a track is required as well -- without one the "
-        "engine asserts at Objsetup.cpp:1159 and the level will not load"),
-    default=False)
+        "geometry of its own; the wind follows the axle of the turn its track "
+        "makes, so Has a track is required as well -- without one the engine "
+        "asserts at Objsetup.cpp:1159 and the level will not load"),
+    default=False, update=_fan_enables_its_track)
 
 bpy.types.Object.rif_fan_strength = bpy.props.FloatProperty(
     name="Strength",
     description=(
-        "Wind strength as a fraction of full, so 1.0 is full and -0.5 blows "
-        "the other way. Retail runs between 0 and +-10. Stored in per mille, "
-        "and the engine replaces anything outside +-10 with full strength"),
+        "Wind strength as a fraction of full, and the sign is the direction. "
+        "1.0 pushes and -1.0 pulls at full power"),
     default=1.0, min=-10.0, max=10.0, precision=2)
 
 bpy.types.Object.rif_fan_speed_seconds = bpy.props.FloatProperty(
@@ -3050,6 +3078,22 @@ bpy.types.Object.rif_fan_speed_seconds = bpy.props.FloatProperty(
         "Seconds to reach full speed. Every retail fan uses 10. Stored as "
         "16.16 seconds, which is why the file holds 655360 for this value"),
     default=10.0, min=0.1, soft_max=60.0, precision=2)
+
+bpy.types.Object.rif_track_sections = bpy.props.IntProperty(
+    name="Sections",
+    description=(
+        "How many steps make one turn of a spinning fan. Three sections of 120 "
+        "degrees close a circle, which is also the blade symmetry of most fans; "
+        "the engine interpolates each step, so Loop reads as continuous motion"),
+    default=3, min=1, max=12)
+
+bpy.types.Object.rif_track_turn_degrees = bpy.props.FloatProperty(
+    name="Turn",
+    description=(
+        "Degrees the model turns in one section, about its own axle. The wind "
+        "direction is the axis of that same turn, so a fan blows along its "
+        "local +Y -- the axis Blender calls forward"),
+    default=120.0, min=-360.0, max=360.0, precision=1)
 
 bpy.types.Object.rif_fan_slow_seconds = bpy.props.FloatProperty(
     name="Spin Down",
@@ -3133,12 +3177,38 @@ def _draw_movement(layout, obj):
     box.label(text="Movement", icon="CURVE_PATH")
     box.prop(obj, "rif_track_enabled")
     if not getattr(obj, "rif_track_enabled", False):
+        # No track, no rotation: every one of retail's 95 fans carries an
+        # `OBJTRAK2`, and `add_fan` asserts without one (`Objsetup.cpp:1159`).
+        # Offering the blades fields here would promise a rotation the export
+        # cannot write, so the only thing to say is that the track is missing.
+        if getattr(obj, "rif_module_fan", False):
+            box.label(text="A fan needs a track: enable Has a track",
+                      icon="ERROR")
         return
     inner = box.box()
     inner.prop(obj, "rif_track_end")
     inner.prop(obj, "rif_track_seconds")
     if obj.rif_track_end is None:
         inner.label(text="No end point: the track stays put", icon="INFO")
+    else:
+        # The marker is a position and an orientation: an author who turns it
+        # while placing expects the object to arrive turned that way.
+        inner.label(text="End point rotation sets the final orientation",
+                    icon="INFO")
+    if getattr(obj, "rif_module_fan", False):
+        # A fan's model spins where it stands, so its track needs no travel --
+        # only a step per section. The wind follows the axle, so these two
+        # fields are what turns a static marker into a working fan.
+        spin = inner.box()
+        spin.label(text="Blades", icon="FORCE_FORCE")
+        spin.prop(obj, "rif_track_sections")
+        spin.prop(obj, "rif_track_turn_degrees")
+    if getattr(obj, "rif_destructible", False):
+        # A moving object that breaks is a different strategy, so the author
+        # should see that the two boxes are combining into one behaviour.
+        hits = int(getattr(obj, "rif_integrity", 1))
+        inner.label(text=f"Breaks after {hits} hit(s) while it moves",
+                    icon="INFO")
     flags = box.box()
     flags.label(text="Behavior", icon="PLAY")
     flags.prop(obj, "rif_track_loop")
