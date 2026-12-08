@@ -652,14 +652,37 @@ def build_rif_level(objects, level_name, texture_paths=None, texture_sizes=None,
         file_id = i + 1
         slot_bitmaps = _resolve_bitmap_indices(obj.data, texture_paths)
         fragments = _fragments_for(obj)
+        # Which loader path the object takes decides where its rotation lives,
+        # so it has to be known before the shape is built. `Projload.cpp:2078`
+        # sends an object down `deal_with_placed_object` or
+        # `deal_with_module_object`, and a placed object's orientation comes
+        # from `OBJHEAD1`, not from its vertices.
+        object_type = getattr(obj, "rif_object_type", "MODULE")
+        as_placed = bool(object_type != "MODULE"
+                         or getattr(obj, "rif_module_plat_lift", False)
+                         or getattr(obj, "rif_module_fan", False)
+                         or getattr(obj, "rif_track_enabled", False)
+                         or getattr(obj, "rif_fragments", False)
+                         or getattr(obj, "rif_placed_light", False)
+                         or getattr(obj, "rif_placed_switch", False))
         shape = _build_shape_chunk(
             obj.data, obj.name, file_id, slot_bitmaps,
             shape_flags=shape_flags,
             # A fragmenting object keeps its vertices where the artist put them:
             # its pieces are offset from the object's origin, and recentring
-            # would shift the geometry while the offsets stayed put.
-            recentre=fragments is None,
-            matrix=_rotation_scale_matrix(obj),
+            # would shift the geometry while the offsets stayed put. A placed
+            # object keeps them for a different reason: the engine turns it
+            # about its own origin (`track.c:326-341` puts the object at
+            # `pivot + orient * object_offset`), so recentring a fan moved its
+            # blades' hub to the middle of the housing and the model swung round
+            # the bounding box instead of spinning on its axle.
+            recentre=fragments is None and not as_placed,
+            # A placed object's vertices stay local and its rotation is written
+            # to OBJHEAD1: the engine applies that orientation itself, and a fan
+            # or a lift adds its track on top of it. Baking the rotation here as
+            # well turned those objects twice -- a fan stood at double its
+            # angle, which is what made the model face the wrong way.
+            matrix=None if as_placed else _rotation_scale_matrix(obj),
             slot_sizes=_slot_sizes_for(slot_bitmaps, texture_paths,
                                        texture_sizes),
         )
@@ -682,11 +705,13 @@ def build_rif_level(objects, level_name, texture_paths=None, texture_sizes=None,
         shift = shape.origin_offset
         loc_rif = tuple(module_origins[i][a] + shift[a] for a in range(3))
 
-        # The vertices already carry this rotation: `_build_shape_chunk` above
-        # was given `_rotation_scale_matrix(obj)`. Writing it here as well turned
-        # every rotated object twice, which a lamp -- the shape most often
-        # rotated -- showed as a fitting at the wrong angle.
-        orient_rif = (0.0, 0.0, 0.0, 1.0)
+        # A module's vertices already carry its rotation (`_rotation_scale_matrix`
+        # above), and writing it here as well turned every rotated module twice,
+        # which a lamp -- the shape most often rotated -- showed as a fitting at
+        # the wrong angle. A placed object is the opposite case: its vertices are
+        # local, so its rotation belongs here.
+        orient_rif = (_convert_orientation(obj.matrix_world.to_quaternion())
+                      if as_placed else (0.0, 0.0, 0.0, 1.0))
 
         module_data = None
         # A platform lift and a fan are placed objects, not part of the level's
@@ -699,21 +724,6 @@ def build_rif_level(objects, level_name, texture_paths=None, texture_sizes=None,
         # the panel shows. The switch checks stay as a fallback for scenes built
         # before the enum existed -- without them an old scene would silently
         # export as a module again.
-        object_type = getattr(obj, "rif_object_type", "MODULE")
-        as_placed = bool(object_type != "MODULE"
-                         or getattr(obj, "rif_module_plat_lift", False)
-                         or getattr(obj, "rif_module_fan", False)
-                         or getattr(obj, "rif_track_enabled", False)
-                         # A fragmenting object is placed as well: 6575 of the
-                         # 6582 in the shipped levels are, and only seven are
-                         # modules. Its pieces hang off its shape, not the level.
-                         or getattr(obj, "rif_fragments", False)
-                         # A lamp is a placed object too, and it must carry its
-                         # strategy: the loader takes the hit points from it.
-                         or getattr(obj, "rif_placed_light", False)
-                         # A lever is placed too, and needs its strategy for
-                         # the operate key to find it.
-                         or getattr(obj, "rif_placed_switch", False))
         if include_module_data and not as_placed:
             # VMDARRAY is a VISIBILITY SCRIPT, not a graph (MODULE.C:190): the
             # engine walks it and marks every module it reaches as visible.
@@ -1266,6 +1276,28 @@ def _trigger_strategy(obj, placed=True):
     # A notification of destruction, or an explosion, only means something if the
     # object can actually be destroyed, so those count as breakable too.
     breakable = destructible or on_destroy or explosion != 0
+    # A fan, a lift and a bare track carry a strategy of their own, and this
+    # generic one used to shadow them: the object went out as a SimpleObject and
+    # the engine never started its track, so a fan stood still and its wind did
+    # not exist. Only a track that also breaks keeps the generic strategy, which
+    # is the one combination the track strategies cannot express yet.
+    if getattr(obj, "rif_module_fan", False):
+        return None
+    if getattr(obj, "rif_module_plat_lift", False):
+        return None
+    if getattr(obj, "rif_track_enabled", False) and breakable \
+            and not on_pickup and not video_screen:
+        # A moving object that also breaks is `TrackDestruct`, which is the only
+        # strategy carrying both a track and an integrity. A video screen keeps
+        # the simple path: `add_newsimpleobject` recognises it by its type and
+        # its playback comes from there (`Objsetup.cpp:2092-2096`).
+        return _build_track_destruct_chunk(obj)
+    if getattr(obj, "rif_track_enabled", False) and not breakable \
+            and not on_pickup and not video_screen:
+        # A track with nothing to destroy is a plain track. A leftover target
+        # must not turn it back into a SimpleObject, because that strategy cannot
+        # move: the object would carry an OBJTRAK2 that nothing ever starts.
+        return None
     # A module that is not a video screen has nothing this strategy can do: its
     # geometry is architecture, and the module path reads a strategy only for doors,
     # tracks and screens.
@@ -1312,6 +1344,32 @@ def _trigger_strategy(obj, placed=True):
                         else 0),
         # The chunk stores the id as one 64-bit word, so the bytes the
         # trigger writer produces are packed little-endian. Zero means "nobody".
+        target_id=(int.from_bytes(_target_object_id(target), "little")
+                   if target is not None else 0),
+    )
+
+
+def _build_track_destruct_chunk(obj):
+    """Return the AVPSTRAT for a track object that can also be destroyed.
+
+    The object follows its track and can be shot until it breaks, then it sends
+    its target (`Objsetup.cpp:921-936`). Retail's own examples are a rolling
+    barrel, a locker door, a flywheel and a dropship, all of which both move and
+    break -- the one combination a `SimpleObject` strategy cannot express.
+    """
+    from .chunks.strategy import MAX_BREAKABLE_INTEGRITY
+    from .chunks.track_destruct import TrackDestructChunk
+
+    target = getattr(obj, "rif_trigger_target", None)
+    # Bare hit count, not `compose_integrity`: a SimpleStrategy carries the
+    # spares marker in the top bit and retail's track records do not.
+    hits = min(MAX_BREAKABLE_INTEGRITY,
+               max(0, int(getattr(obj, "rif_integrity", 1))))
+    return TrackDestructChunk(
+        integrity=hits,
+        target_request=(1 if (target is not None
+                              and getattr(obj, "rif_trigger_state", False))
+                        else 0),
         target_id=(int.from_bytes(_target_object_id(target), "little")
                    if target is not None else 0),
     )
@@ -1527,8 +1585,11 @@ def _track_for(obj):
 
     from .chunks.track import (
         TRACK_FLAG_LOOP, TRACK_FLAG_LOOP_BACK_AND_FORTH,
-        TRACK_FLAG_PLAYING_AT_START, TRACK_FLAG_USE_TRACK_SMOOTHING,
-        TrackSection, build_track_chunk, quaternion_payload,
+        TRACK_FLAG_PLAYING_AT_START, TRACK_FLAG_QUAT_PROBLEM_SORTED,
+        TRACK_FLAG_USE_TRACK_SMOOTHING,
+        TrackSection, build_track_chunk, fan_sections, negate, rotate,
+        fan_wind_axis, quaternion_payload, rotation_degrees,
+        sections_between,
     )
 
     start = obj.matrix_world.translation
@@ -1563,9 +1624,74 @@ def _track_for(obj):
         pivot_end=pivot_end,
         object_offset=(int(offset[0]), int(offset[1]), int(offset[2])),
         seconds=getattr(obj, "rif_track_seconds", 1.0),
-        quat_start=quaternion_payload(obj.matrix_world),
+        quat_start=negate(quaternion_payload(obj.matrix_world)),
     )
-    return build_track_chunk([section], flags=flags)
+
+    # The End Point may be rotated as well as moved: its orientation is where
+    # the object ends up, so a lever can swing round while it travels and a fan
+    # can be aimed by turning the marker instead of typing a step. Rounded to a
+    # tenth of a degree, because a float matrix is never exactly equal to the
+    # object's own rotation.
+    end_quat = None
+    if marker is not None:
+        candidate = negate(quaternion_payload(marker.matrix_world))
+        if rotation_degrees(section.quat_start, candidate) > 0.1:
+            end_quat = candidate
+    if end_quat is not None and not getattr(obj, "rif_module_fan", False):
+        section.quat_end = end_quat
+
+    # A fan turns its own model: consecutive sections rotate it about the axle
+    # by the requested step, so `Loop` reads as a spinning blade. The wind
+    # direction follows the axis of that same step, which is why a fan blows
+    # along its local +Y (`chunks/track.py:fan_wind_axis`).
+    sections = [section]
+    spinning = False
+    if getattr(obj, "rif_module_fan", False):
+        count = int(getattr(obj, "rif_track_sections", 1) or 1)
+        step = float(getattr(obj, "rif_track_turn_degrees", 0.0) or 0.0)
+        if end_quat is not None:
+            # The marker's rotation wins: it is one turn split over the
+            # sections, which is how an author aims a fan by eye.
+            spinning = True
+            sections = [
+                TrackSection(
+                    pivot_start=pivot_start,
+                    pivot_end=pivot_end,
+                    object_offset=section.object_offset,
+                    seconds=section.seconds,
+                    quat_start=start_quat,
+                    quat_end=end_step,
+                )
+                for start_quat, end_step in sections_between(
+                    section.quat_start, end_quat, count)
+            ]
+        elif count > 1 and step:
+            spinning = True
+            sections = [
+                TrackSection(
+                    pivot_start=pivot_start,
+                    pivot_end=pivot_end,
+                    object_offset=section.object_offset,
+                    seconds=section.seconds,
+                    quat_start=start,
+                    quat_end=end,
+                )
+                for start, end in fan_sections(
+                    section.quat_start, count, step,
+                    desired=rotate(quaternion_payload(obj.matrix_world),
+                                   fan_wind_axis()))
+            ]
+    # The sorting bit is not decoration: without it the loader permutes every
+    # quaternion as if it came from the pre-2000 writer (`OBCHUNK.CPP:1254-1270`),
+    # which scrambles an orientation written in today's order. Every retail
+    # track carries it.
+    flags |= TRACK_FLAG_QUAT_PROBLEM_SORTED
+    if spinning:
+        # A spinning blade is pointless unless the track runs and repeats: the
+        # fan's behaviour only starts it when `playing` is already set
+        # (`bh_fan.c:58-63`), and Loop is what makes one turn a continuous spin.
+        flags |= TRACK_FLAG_LOOP | TRACK_FLAG_PLAYING_AT_START
+    return build_track_chunk(sections, flags=flags)
 
 
 def _build_object_chunk(name, location_rif, orientation_rif,
@@ -1701,12 +1827,15 @@ def _build_fan_strategy_chunk(obj):
     """Return the AVPSTRAT for a `Fan` strategy on this object."""
     from .chunks.fan import FanStrategyChunk
 
+    # The property is a fraction of full; the file holds per mille. A negative
+    # value is written as it stands: the loader keeps the magnitude and flips
+    # the wind direction (`Objsetup.cpp:1196-1203`), which is how 37 of retail's
+    # 95 fans draw things in instead of pushing them away.
+    strength = int(round(getattr(obj, "rif_fan_strength", 1.0) * 100.0))
     return FanStrategyChunk(
         speed_up_seconds=getattr(obj, "rif_fan_speed_seconds", 10.0),
         slow_down_seconds=getattr(obj, "rif_fan_slow_seconds", 10.0),
-        # The property is a fraction of full; the file holds per mille.
-        strength=int(round(
-            getattr(obj, "rif_fan_strength", 1.0) * 100.0)),
+        strength=strength,
     )
 
 

@@ -1160,7 +1160,8 @@ def _collect_spawns(context, objs=None):
                       placeables.KIND_MULTI_SWITCH,
                       placeables.KIND_SELF_DESTRUCT,
                       placeables.KIND_MESSAGE,
-                      placeables.KIND_PARTICLE_GENERATOR):
+                      placeables.KIND_PARTICLE_GENERATOR,
+                      placeables.KIND_TRACK_END):
             # Handled elsewhere, so not skips: a single-player start
             # becomes AVPSTART, a waypoint goes into its module WAYPOINT
             # chunk via _collect_waypoints, a patrol route into its own
@@ -1172,6 +1173,11 @@ def _collect_spawns(context, objs=None):
             # the export warned about a feature that was working. The same
             # omission then hit the kill volume -- which is why the list is
             # worth reading whenever a new kind is added.
+            #
+            # An End Point is the same story: it is a marker a moving object
+            # points at with `rif_track_end`, so it never becomes a chunk of its
+            # own. Missing from this list, it made every level with a track warn
+            # about an object that was working exactly as intended.
             continue
         else:
             skipped.append((obj.name, kind))
@@ -2686,6 +2692,52 @@ def _fragment_sound_problems(context, objs):
     return problems
 
 
+def _fan_problems(context, objs):
+    """Return what is wrong with the fans a level places.
+
+    A fan runs on its track: `add_fan` takes the whole wind from the first
+    section and asserts when there is none (`Objsetup.cpp:1159`), so a fan
+    without a track is a level that will not load rather than a fan that does
+    nothing.
+    """
+    problems = []
+    for obj in objs:
+        if not getattr(obj, "rif_module_fan", False):
+            continue
+        if not getattr(obj, "rif_track_enabled", False):
+            problems.append(
+                f"{obj.name!r} is a Fan without a track. The engine asserts on "
+                f"that and the level will not load, so turn on Has a track")
+    return problems
+
+
+def _track_destruct_problems(context, objs):
+    """Return what is wrong with the objects that move and break.
+
+    A moving object that also breaks is `TrackDestruct`, and that strategy holds
+    a track, an integrity and a destruction target -- nothing else. Explosions
+    live in the SimpleStrategy flags, so a moving object cannot carry one, and a
+    fan or a lift owns a different strategy that has no integrity at all.
+    """
+    problems = []
+    for obj in objs:
+        if not getattr(obj, "rif_destructible", False):
+            continue
+        if getattr(obj, "rif_module_fan", False):
+            problems.append(
+                f"{obj.name!r} is a Fan and Destructible. The Fan strategy has "
+                f"no integrity, so it will not break -- turn Destructible off")
+            continue
+        if not getattr(obj, "rif_track_enabled", False):
+            continue
+        if int(getattr(obj, "rif_trigger_explosion", "0")):
+            problems.append(
+                f"{obj.name!r} moves and explodes. A moving object uses the "
+                f"TrackDestruct strategy, which has no explosion field, so the "
+                f"explosion will not happen")
+    return problems
+
+
 def _virtual_switch_problems(context, objs=None):
     """Return problems for virtual switches that cannot do what their panel says.
 
@@ -3395,6 +3447,8 @@ class RIF_OT_validate_level(bpy.types.Operator):
         problems.extend(_virtual_switch_problems(context))
         problems.extend(_integrity_problems(context, objs))
         problems.extend(_fragment_sound_problems(context, objs))
+        problems.extend(_fan_problems(context, objs))
+        problems.extend(_track_destruct_problems(context, objs))
         problems.extend(_texture_anim_problems(context, objs))
         problems.extend(_ai_cluster_problems(context, objs))
         problems.extend(_visibility_link_problems(context, objs,

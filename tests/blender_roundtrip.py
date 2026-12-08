@@ -4281,6 +4281,296 @@ def test_every_ui_text_has_a_catalogue_entry():
           f"({len(catalogue)} kluczy)")
 
 
+# ------------------------------------------------------- track quaternions
+
+def _ensure_track_properties():
+    """Give `bpy.types.Object` the track fields the builder reads."""
+    import bpy as _bpy
+
+    defaults = {
+        "rif_track_enabled": _bpy.props.BoolProperty(default=False),
+        "rif_track_loop": _bpy.props.BoolProperty(default=False),
+        "rif_track_playing_at_start": _bpy.props.BoolProperty(default=False),
+        "rif_track_loop_back_forth": _bpy.props.BoolProperty(default=False),
+        "rif_track_smoothing": _bpy.props.BoolProperty(default=False),
+        "rif_track_seconds": _bpy.props.FloatProperty(default=1.0),
+        "rif_track_object_offset": _bpy.props.FloatVectorProperty(size=3),
+        "rif_track_end": _bpy.props.PointerProperty(type=_bpy.types.Object),
+        "rif_module_fan": _bpy.props.BoolProperty(default=False),
+        "rif_track_sections": _bpy.props.IntProperty(default=3),
+        "rif_track_turn_degrees": _bpy.props.FloatProperty(default=120.0),
+        "rif_fan_strength": _bpy.props.FloatProperty(default=1.0),
+        "rif_fan_speed_seconds": _bpy.props.FloatProperty(default=10.0),
+        "rif_fan_slow_seconds": _bpy.props.FloatProperty(default=10.0),
+    }
+    for name, prop in defaults.items():
+        if not hasattr(_bpy.types.Object, name):
+            setattr(_bpy.types.Object, name, prop)
+
+
+def _fan_wind_direction(start, end):
+    """Port of `GetFanWindDirection` (Objsetup.cpp:1120-1153) on runtime quats.
+
+    `start` and `end` are `(x, y, z, w)` file quats; the conversion the loader
+    does (negate x, y and z) is applied here, so the result is the world vector
+    `Dynamics.c` pushes objects along.
+    """
+    import math
+
+    def mul(a, b):
+        return int(a * b / 65536)
+
+    def trunc_div(a, b):
+        quotient = abs(a) // abs(b)
+        return quotient if (a >= 0) == (b >= 0) else -quotient
+
+    def runtime(quat):
+        x, y, z, w = quat
+        return (int(-x * 65536), int(-y * 65536), int(-z * 65536),
+                int(w * 65536))
+
+    x1, y1, z1, w1 = runtime(start)
+    x2, y2, z2, w2 = runtime(end)
+    t1 = mul(z1 - y1, y2 - z2)
+    t2 = mul(-w1 + x1, w2 + x2)
+    t3 = mul(-w1 - x1, y2 + z2)
+    t4 = mul(z1 + y1, w2 - x2)
+    t5 = mul(z1 - x1, x2 - y2)
+    t6 = mul(z1 + x1, x2 + y2)
+    t7 = mul(-w1 + y1, w2 - z2)
+    t8 = mul(-w1 - y1, w2 + z2)
+    s = t6 + t7 + t8
+    t = trunc_div(t5 + s, 2)
+    vx, vy, vz = t2 + t - s, t3 + t - t8, t4 + t - t7
+    if t1 + t - t6 > 0:
+        vx, vy, vz = -vx, -vy, -vz
+    length = math.sqrt(vx * vx + vy * vy + vz * vz)
+    assert length > 1e-9, "zero-length wind direction"
+    return (round(vx / length, 3), round(vy / length, 3), round(vz / length, 3))
+
+
+@test
+def test_track_quaternions_are_floats_and_the_fan_blows_along_plus_y():
+    """A fan's track stores float quats and its wind follows the axle.
+
+    `ChunkQuat` is four floats and the loader copies it raw, so the old 16.16
+    ints read as denormal noise and every track lost its orientation. The wind
+    is the axis of the rotation between two sections, taken as a world vector;
+    with a step about the axle it lands on the fan's local +Y, which Blender
+    calls forward.
+    """
+    _ensure_track_properties()
+    _ensure_module_stub_properties()
+    builder = load_package_module("rif.builder")
+    fan = _cubes_at([(0.0, 0.0, 0.0)])[0]
+    fan.rif_module_fan = True
+    fan.rif_track_enabled = True
+    fan.rif_track_sections = 3
+    fan.rif_track_turn_degrees = 120.0
+
+    chunk = builder._track_for(fan)
+    payload = chunk.payload()
+    count = struct.unpack_from("<i", payload, 0)[0]
+    assert count == 3, count
+    flags = struct.unpack_from("<i", payload, 4 + 76 * count)[0]
+    assert flags & 0x80000000, hex(flags & 0xFFFFFFFF)   # quats already sorted
+    assert flags & 0x3 == 0x3, hex(flags & 0xFFFFFFFF)    # loop + play at start
+
+    for index in range(count):
+        base = 4 + 76 * index
+        start = struct.unpack_from("<4f", payload, base)
+        end = struct.unpack_from("<4f", payload, base + 16)
+        assert abs(sum(v * v for v in start) - 1.0) < 1e-4, start
+        assert abs(sum(v * v for v in end) - 1.0) < 1e-4, end
+        direction = _fan_wind_direction(start, end)
+        assert direction == (0.0, 0.0, 1.0), direction
+
+    # Turning the object has to turn the wind with it: that is what "local +Y"
+    # means, and retail does it (`Genshd1 fan01` blows along its own axle).
+    fan.rotation_euler = (0.0, 0.0, 1.5707963267948966)
+    bpy.context.view_layer.update()
+    turned = builder._track_for(fan).payload()
+    start = struct.unpack_from("<4f", turned, 4)
+    end = struct.unpack_from("<4f", turned, 4 + 16)
+    turned_direction = _fan_wind_direction(start, end)
+    assert turned_direction != (0.0, 0.0, 1.0), \
+        "the wind ignored the object's rotation"
+    # A quarter turn about Blender's Z (RIF Y) puts the axle on the X line. The
+    # engine reads the axis of the turn with its own fixed-point arithmetic and
+    # can land on either sign of it, so only the line is asserted here.
+    assert abs(turned_direction[0]) > 0.99, turned_direction
+    print("    floaty, 3 sekcje, wiatr +Z; po obrocie o 90 st. wiatr (1,0,0)")
+
+
+@test
+def test_track_end_point_rotation_sets_the_final_orientation():
+    """A turned End Point aims the track: the object arrives in that rotation.
+
+    The marker used to be read for its position only, so an author who rotated
+    it saw nothing happen. For a fan the turn is split over its sections, which
+    is how a fan is aimed by eye; for everything else the section simply ends in
+    the marker's orientation.
+    """
+    import math
+
+    _ensure_track_properties()
+    _ensure_module_stub_properties()
+    builder = load_package_module("rif.builder")
+    fan, marker, lift = _cubes_at([(0.0, 0.0, 0.0), (3.0, 0.0, 0.0),
+                                   (-3.0, 0.0, 0.0)])
+    marker.rotation_euler = (0.0, 0.0, math.radians(180.0))
+    bpy.context.view_layer.update()
+
+    fan.rif_module_fan = True
+    fan.rif_track_enabled = True
+    fan.rif_track_sections = 3
+    fan.rif_track_end = marker
+
+    track = load_package_module("rif.chunks.track")
+    expected = track.conjugate(track.quaternion_payload(marker.matrix_world))
+    payload = builder._track_for(fan).payload()
+    count = struct.unpack_from("<i", payload, 0)[0]
+    assert count == 3, count
+    last = struct.unpack_from("<4f", payload, 4 + 76 * (count - 1) + 16)
+    # The last section ends where the marker points.
+    difference = max(abs(a - b) for a, b in zip(last, expected))
+    assert difference < 1e-3, (last, expected)
+
+    # A lift has no spin: its single section just ends turned.
+    lift.rif_track_enabled = True
+    lift.rif_track_end = marker
+    lift_payload = builder._track_for(lift).payload()
+    lift_end = struct.unpack_from("<4f", lift_payload, 4 + 16)
+    difference = max(abs(a - b) for a, b in zip(lift_end, expected))
+    assert difference < 1e-3, (lift_end, expected)
+    print("    koniec trasy ustawia orientacje, fan dzieli obrot na sekcje")
+
+
+@test
+def test_turning_a_fan_on_gives_it_the_track_it_requires():
+    """A fan cannot exist without a track, so enabling one enables the other.
+
+    `add_fan` asserts on a missing track (`Objsetup.cpp:1159`), which makes a
+    fan without one a level that will not load. The panel used to hide the
+    blades fields behind that same switch, so the one control a fan needs was
+    invisible until the author found it.
+    """
+    placeables = load_package_module("placeables")
+
+    class Stand_in:
+        pass
+
+    fan = Stand_in()
+    fan.rif_module_fan = True
+    fan.rif_track_enabled = False
+    placeables._fan_enables_its_track(fan, None)
+    assert fan.rif_track_enabled is True
+
+    tracking = Stand_in()
+    tracking.rif_module_fan = True
+    tracking.rif_track_enabled = True
+    placeables._fan_enables_its_track(tracking, None)
+    assert tracking.rif_track_enabled is True
+
+    plain = Stand_in()
+    plain.rif_module_fan = False
+    plain.rif_track_enabled = False
+    placeables._fan_enables_its_track(plain, None)
+    assert plain.rif_track_enabled is False
+    print("    Fan wlacza track, zwykly obiekt nie")
+
+
+@test
+def test_end_point_is_not_reported_as_an_unexported_object():
+    """A track's End Point is a marker, so it must not count as a skipped kind.
+
+    It is read by the moving object's track (`rif_track_end`) and never becomes a
+    chunk of its own. Missing from the "handled elsewhere" list, it made every
+    level with a track warn about an object that was working exactly as intended.
+    """
+    import inspect as inspect_module
+
+    operators = load_operators()
+    source = inspect_module.getsource(operators._collect_spawns)
+    assert "placeables.KIND_TRACK_END" in source, \
+        "the End Point is not in the handled-elsewhere list"
+    # It has to sit in that tuple, near the other handled kinds, and not in some
+    # unrelated branch of the same function.
+    marker = source.find("KIND_PARTICLE_GENERATOR")
+    window = source[max(0, marker - 900):marker + 200]
+    assert "KIND_TRACK_END" in window, window[-300:]
+    print("    End Point nie jest zglaszany jako niewyeksportowany")
+
+
+@test
+def test_a_negative_fan_strength_draws_things_in():
+    """The strength keeps its sign: negative is the same push the other way.
+
+    The loader keeps the magnitude and flips the wind direction when the
+    strength is negative (`Objsetup.cpp:1196-1203`), so suction is a signed
+    number and not a second field -- 37 of retail's 95 fans are written that way,
+    and 16 more have zero strength and only spin.
+    """
+    _ensure_track_properties()
+    builder = load_package_module("rif.builder")
+    fan = _cubes_at([(0.0, 0.0, 0.0)])[0]
+    fan.rif_module_fan = True
+
+    fan.rif_fan_strength = -0.5
+    drawn = struct.unpack_from(
+        "<i", builder._build_fan_strategy_chunk(fan).payload(), 28)[0]
+    assert drawn == -50, drawn
+
+    fan.rif_fan_strength = 0.5
+    blown = struct.unpack_from(
+        "<i", builder._build_fan_strategy_chunk(fan).payload(), 28)[0]
+    assert blown == 50, blown
+
+    fan.rif_fan_strength = 0.0
+    still = struct.unpack_from(
+        "<i", builder._build_fan_strategy_chunk(fan).payload(), 28)[0]
+    assert still == 0, still
+    print("    -0.5 -> -50, 0.5 -> 50, 0 -> 0")
+
+
+@test
+def test_a_moving_object_that_breaks_gets_track_destruct():
+    """Track plus destruction is strategy 80, not a SimpleObject.
+
+    `TrackDestructStrategy` (`Strachnk.hpp:795-805`) is a track with an
+    `integrity`, a `target_request` and a `targetID`: the object drives its track
+    and can be shot until it breaks. Retail's six moving props are exactly this
+    -- a rolling barrel, a locker door (five hits), a flywheel, dropships.
+    """
+    _ensure_track_properties()
+    _ensure_module_stub_properties()
+    _ensure_trigger_properties()
+    builder = load_package_module("rif.builder")
+    box = _cubes_at([(0.0, 0.0, 0.0), (2.0, 0.0, 0.0)])
+    moving, target = box
+    moving.rif_track_enabled = True
+    moving.rif_destructible = True
+    moving.rif_integrity = 5
+    moving.rif_trigger_on_destroy = True
+    moving.rif_trigger_target = target
+    moving.rif_trigger_state = True
+
+    chunk = builder._placed_object_strategy(moving)
+    payload = chunk.payload()
+    assert len(payload) == 48, len(payload)
+    assert struct.unpack_from("<i", payload, 8)[0] == 80
+    assert struct.unpack_from("<i", payload, 32)[0] == 5, "integrity"
+    assert struct.unpack_from("<i", payload, 36)[0] == 1, "target request"
+    assert struct.unpack_from("<Q", payload, 40)[0] != 0, "target id"
+
+    # Without any destruction setting the same object is a plain track.
+    moving.rif_destructible = False
+    moving.rif_trigger_on_destroy = False
+    plain = builder._placed_object_strategy(moving).payload()
+    assert struct.unpack_from("<i", plain, 8)[0] == 72, "should be StratTrack"
+    print("    ruchomy + niszczalny = 80, sam track = 72")
+
+
 def run_all():
     """Run all registered tests, printing PASS/FAIL/SKIP per test.
 
