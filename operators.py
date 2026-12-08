@@ -2177,6 +2177,8 @@ def _collect_particles(context, objs):
                 float(settings.particle_sound_inner) * 1000.0)),
             sound_outer_mm=int(round(
                 float(settings.particle_sound_outer) * 1000.0)),
+            sound_volume=int(settings.particle_sound_volume),
+            sound_pitch=int(settings.particle_sound_pitch),
             sound_loop=bool(settings.particle_sound_loop),
             orientation=_particle_orientation(obj),
         ))
@@ -2708,6 +2710,40 @@ def _fan_problems(context, objs):
             problems.append(
                 f"{obj.name!r} is a Fan without a track. The engine asserts on "
                 f"that and the level will not load, so turn on Has a track")
+    return problems
+
+
+def _track_sound_problems(context, objs):
+    """Return track sounds the game will silently drop.
+
+    `setup_track_sound` asks `GetSoundForMainRif` for every TRAKSOUN and keeps
+    nothing when the name is not in the level's directory (`Objsetup.cpp:191-193`),
+    so a wrong name is not an error the engine reports -- the track is simply
+    silent.
+    """
+    from . import sounds
+
+    root = sounds.game_root(context)
+    if not root:
+        return []
+    available = set(sounds.sound_names(root, sounds.directory_of(context)))
+    if not available:
+        return []
+    problems = []
+    slots = (("rif_track_sound_start", "Start Sound"),
+             ("rif_track_sound_loop", "Loop Sound"),
+             ("rif_track_sound_end", "End Sound"))
+    for obj in objs:
+        if not getattr(obj, "rif_track_enabled", False):
+            continue
+        for prop, label in slots:
+            name = getattr(obj, prop, "") or ""
+            if not name or name == sounds.NONE_CHOICE:
+                continue
+            if name not in available:
+                problems.append(
+                    f"{obj.name!r}: {label} {name!r} is not in the level's "
+                    f"sound directory. The game will not play it")
     return problems
 
 
@@ -3449,6 +3485,7 @@ class RIF_OT_validate_level(bpy.types.Operator):
         problems.extend(_fragment_sound_problems(context, objs))
         problems.extend(_fan_problems(context, objs))
         problems.extend(_track_destruct_problems(context, objs))
+        problems.extend(_track_sound_problems(context, objs))
         problems.extend(_texture_anim_problems(context, objs))
         problems.extend(_ai_cluster_problems(context, objs))
         problems.extend(_visibility_link_problems(context, objs,

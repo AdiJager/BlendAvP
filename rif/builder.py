@@ -797,6 +797,7 @@ def build_rif_level(objects, level_name, texture_paths=None, texture_sizes=None,
                      or _placed_object_strategy(obj, placed=as_placed),
             track=_track_for(obj),
             light=_placed_light_for(obj),
+            sounds=_track_sounds_for(obj),
         ))
 
     # ---- placed objects -------------------------------------------------
@@ -1452,6 +1453,45 @@ def _placed_object_strategy(obj, placed=True):
     return None
 
 
+def _track_sounds_for(obj):
+    """Return the TRAKSOUN chunks a moving object carries.
+
+    The engine keeps three slots and picks them by `index`
+    (`Objsetup.cpp:174-185`): 0 is the sound that loops while the track moves,
+    1 plays when it starts and 2 when it reaches the last section. Only the
+    looping one is flagged as a loop -- retail never loops a start or an end.
+    """
+    from .chunks.indexed_sound import TrackSoundChunk
+
+    # The sentinel the panel uses for "nothing chosen"; spelled out here because
+    # `builder` is loaded by path in the tests, where the add-on package is not
+    # importable (`rif.sounds` does not exist).
+    none_choice = "__none__"
+
+    if not getattr(obj, "rif_track_enabled", False):
+        return []
+    # Index, property, loops. The order is the file's: start, loop, end are
+    # written in slot order rather than by index, which is what retail does.
+    slots = ((1, "rif_track_sound_start", False),
+             (0, "rif_track_sound_loop", True),
+             (2, "rif_track_sound_end", False))
+    volume = max(0, min(127, int(getattr(obj, "rif_track_sound_volume", 127))))
+    pitch = int(getattr(obj, "rif_track_sound_pitch", 0))
+    inner = int(round(float(getattr(obj, "rif_track_sound_inner", 5.0)) * 1000.0))
+    outer = int(round(float(getattr(obj, "rif_track_sound_outer", 10.0)) * 1000.0))
+    if inner > outer:
+        inner = outer
+    chunks = []
+    for index, prop, loops in slots:
+        name = getattr(obj, prop, "") or ""
+        if not name or name == none_choice:
+            continue
+        chunks.append(TrackSoundChunk(
+            name, index=index, inner_range=inner, outer_range=outer,
+            max_volume=volume, pitch=pitch, loop=loops))
+    return chunks
+
+
 def _placed_light_for(obj):
     """Return the PLOBJLIT chunk for an object, or None.
 
@@ -1698,7 +1738,7 @@ def _build_object_chunk(name, location_rif, orientation_rif,
                         index_num, shape_id_no, num_vertices=0,
                         module_data=None, prelight_intensities=None,
                         strategy=None, track=None, placed=None,
-                        light=None):
+                        light=None, sounds=None):
     """Return a fully assembled RBOBJECT chunk.
 
     Children order matches battle.rif:
@@ -1769,6 +1809,10 @@ def _build_object_chunk(name, location_rif, orientation_rif,
         # Read by the strategy's behaviour, not by the strategy itself, so it
         # sits on the object next to MODULEDT rather than inside AVPSTRAT.
         children.append(track)
+    for sound in (sounds or []):
+        # A track sound is a child of the object, like the track itself: the
+        # engine collects every TRAKSOUN under it and sorts them by index.
+        children.append(sound)
     if prelight_intensities:
         children.append(ShapeVertexIntensitiesChunk(
             light_set_name=DEFAULT_LIGHT_SET,
