@@ -1729,8 +1729,11 @@ def _collect_sounds(context):
         settings = obj.rif_placeable
         loc = obj.matrix_world.translation
         bx, by, bz = blender_to_rif_axis(loc.x, loc.y, loc.z)
-        flags = ((0x1 if settings.sound_not_at_start else 0)
-                 | (0x2 if settings.sound_no_loop else 0))
+        # The panel asks the positive question, the flags are negative: bit 0
+        # means "do NOT play at start" and bit 1 "do NOT loop"
+        # (`Objsetup.cpp:3710-3718`).
+        flags = ((0x1 if not settings.sound_autoplay else 0)
+                 | (0x2 if not settings.sound_loop else 0))
         # The sphere's size is the reach: the mesh has a radius of one metre, so
         # its scale in metres is the radius in metres. A stretched sphere uses
         # the mean, and the panel says so.

@@ -731,14 +731,16 @@ class RIF_PlaceableSettings(bpy.types.PropertyGroup):
         description=(
             "Pitch shift in 1/1536ths of an octave: 128 units is one semitone"),
         default=0, min=-100000, max=100000)
-    sound_not_at_start: bpy.props.BoolProperty(
-        name="Not Playing at Start",
-        description="Sets flag 0x1: the emitter stays silent until triggered",
-        default=False)
-    sound_no_loop: bpy.props.BoolProperty(
-        name="No Loop",
-        description="Sets flag 0x2: play once rather than repeating",
-        default=False)
+    sound_autoplay: bpy.props.BoolProperty(
+        name="Autoplay",
+        description=(
+            "Start playing as soon as the level loads. Off leaves the emitter "
+            "silent until a switch turns it on"),
+        default=True)
+    sound_loop: bpy.props.BoolProperty(
+        name="Loop",
+        description="Repeat while the player is within range",
+        default=True)
     mission: bpy.props.EnumProperty(
         name="Mission",
         description=(
@@ -3292,7 +3294,7 @@ def _draw_movement(layout, obj):
         # only a step per section. The wind follows the axle, so these two
         # fields are what turns a static marker into a working fan.
         spin = inner.box()
-        spin.label(text="Blades", icon="FORCE_FORCE")
+        spin.label(text="Advanced", icon="FORCE_FORCE")
         spin.prop(obj, "rif_track_sections")
         spin.prop(obj, "rif_track_turn_degrees")
     if getattr(obj, "rif_destructible", False):
@@ -3318,7 +3320,10 @@ def _draw_movement(layout, obj):
     sound.prop(obj, "rif_track_sound_outer")
     sound.label(text="Resolves through the level's Sound Directory", icon="INFO")
     advanced = box.box()
-    advanced.label(text="Advanced", icon="PREFERENCES")
+    # "Offset" rather than "Advanced": the blades box above already carries that
+    # title for a fan, and two boxes with one name in the same section read as a
+    # mistake.
+    advanced.label(text="Offset", icon="PREFERENCES")
     advanced.prop(obj, "rif_track_object_offset")
 
 
@@ -4443,8 +4448,8 @@ class RIF_PT_placeable(bpy.types.Panel):
             box.prop(settings, "sound_volume")
             box.prop(settings, "sound_pitch")
             row = box.row(align=True)
-            row.prop(settings, "sound_not_at_start")
-            row.prop(settings, "sound_no_loop")
+            row.prop(settings, "sound_autoplay")
+            row.prop(settings, "sound_loop")
             box.operator("object.rif_audition_sound", icon="PLAY")
 
         if kind in (KIND_PICKUP, KIND_OBJECT):
