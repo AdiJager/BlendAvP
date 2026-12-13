@@ -2524,6 +2524,14 @@ class RIF_PT_module(bpy.types.Panel):
                 inner.prop(obj, "rif_fan_speed_seconds")
                 inner.prop(obj, "rif_fan_slow_seconds")
 
+            if obj.matrix_world.determinant() < 0.0:
+                # Visible where the object is selected, not only after an export:
+                # a mirrored mesh cannot be drawn and collided correctly at once,
+                # so the author has to apply the scale.
+                box = layout.box()
+                box.label(text="Mirrored Mesh", icon="ERROR")
+                box.label(text="Negative scale: apply it, then recalculate normals")
+
             # A track is not a kind of object, it is a way of carrying one, so
             # every Simple Object may have one. Only when nothing else claims
             # the object does it become a StratTrack; a fan or a lever read

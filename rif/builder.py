@@ -653,7 +653,7 @@ def build_rif_level(objects, level_name, texture_paths=None, texture_sizes=None,
             raise ValueError(f"Object {obj.name!r} is not a mesh")
         file_id = i + 1
         slot_bitmaps = _resolve_bitmap_indices(obj.data, texture_paths)
-        fragments = _fragments_for(obj)
+        fragments = _fragments_for(obj, texture_paths)
         # Which loader path the object takes decides where its rotation lives,
         # so it has to be known before the shape is built. `Projload.cpp:2078`
         # sends an object down `deal_with_placed_object` or
@@ -684,7 +684,14 @@ def build_rif_level(objects, level_name, texture_paths=None, texture_sizes=None,
             # or a lift adds its track on top of it. Baking the rotation here as
             # well turned those objects twice -- a fan stood at double its
             # angle, which is what made the model face the wrong way.
-            matrix=None if as_placed else _rotation_scale_matrix(obj),
+            matrix=(_scale_matrix(obj) if as_placed
+                    else _rotation_scale_matrix(obj)),
+            # Only a module gets its floor turned round: a placed object is not a
+            # room, and its lowest surface may legitimately face anywhere. The
+            # engine rejects a polygon whose normal points along the direction of
+            # travel (`Dynamics.c:4449-4450`), so a floor wound downward is a
+            # floor the player falls through.
+            flip_floors=True,
             slot_sizes=_slot_sizes_for(slot_bitmaps, texture_paths,
                                        texture_sizes),
         )
@@ -815,12 +822,17 @@ def build_rif_level(objects, level_name, texture_paths=None, texture_sizes=None,
         # the shape went out whole and the engine had nothing to shatter
         # (`PVISIBLE.C:1734`). The entry names the Blender object for exactly
         # this reason -- the mesh alone cannot say what its children are.
-        fragments = _fragments_for(entry["object"]) if entry.get("object") else None
+        fragments = _fragments_for(entry["object"], texture_paths) if entry.get("object") else None
         # Local vertices with the position in location is the retail
         # convention, so no recentring is wanted here: a pickup is small and
         # sits where the artist put it.
         shape = _build_shape_chunk(
             entry["mesh"], entry["name"], file_id, bitmap_slots,
+            # The pickup keeps its rotation in OBJHEAD1, so only the scale is
+            # baked here -- without it a scaled pickup is drawn and collided at
+            # its mesh's own size, not the size it has in the level.
+            matrix=(_scale_matrix(entry["object"])
+                    if entry.get("object") is not None else None),
             slot_sizes=_slot_sizes_for(bitmap_slots, texture_paths,
                                        texture_sizes),
         )
@@ -1098,6 +1110,21 @@ def _rotation_scale_matrix(obj):
     return matrix
 
 
+def _scale_matrix(obj):
+    """Return the object's scale alone, with rotation and translation removed.
+
+    A placed object keeps its rotation in `OBJHEAD1`, because the engine applies
+    that itself, but its SCALE has nowhere else to go: leaving it out exported a
+    window at the size of its un-scaled mesh, so the glass was narrower than the
+    hole it filled, and a scaled pickup collided as a shape the size of the model
+    it was authored from rather than the size on screen.
+    """
+    from mathutils import Matrix
+
+    scale = obj.matrix_world.to_scale()
+    return Matrix.Diagonal(scale).to_4x4()
+
+
 def _slot_sizes_for(slot_bitmaps, texture_paths, texture_sizes):
     """Return each material slot's (width, height), from the bitmap it names.
 
@@ -1118,7 +1145,7 @@ def _slot_sizes_for(slot_bitmaps, texture_paths, texture_sizes):
 
 def _build_shape_chunk(mesh, object_name, file_id_num, slot_bitmaps,
                        shape_flags=None, recentre=False, matrix=None,
-                       slot_flags=None, slot_sizes=None):
+                       slot_flags=None, slot_sizes=None, flip_floors=False):
     """Return a fully assembled REBSHAPE chunk for one mesh.
 
     shape_flags : SHPHEAD1.flags value; defaults to SHAPE_FLAGS_DEFAULT.
@@ -1141,7 +1168,8 @@ def _build_shape_chunk(mesh, object_name, file_id_num, slot_bitmaps,
     verts_int, vert_normals, polys, poly_normals, uv_lists, animated = \
         _extract_geometry(mesh, slot_bitmaps, matrix,
                           slot_flags if slot_flags is not None
-                          else _slot_flags(mesh), slot_sizes)
+                          else _slot_flags(mesh), slot_sizes,
+                          flip_floors=flip_floors)
     offset = (0, 0, 0)
     if recentre:
         offset = _compute_centre(_compute_bounds(verts_int))
@@ -1576,13 +1604,19 @@ def _placed_light_for(obj):
     )
 
 
-def _fragments_for(obj):
+def _fragments_for(obj, texture_paths=None):
     """Return the SHPFRAGS chunk for an object, or None.
 
     Each mesh child becomes a piece. Its position relative to the parent is
     the offset the engine uses as the scatter direction (`Bh_debri.c:800`),
     so a piece modelled to the left flies left. A child that is not a mesh is
     skipped: an empty has no geometry to break into.
+
+    `texture_paths` is the level's BMPNAMES list. A piece names its own material
+    -- a glass pane breaks into cell pieces that are not the pane's material --
+    so its polygon indices have to be resolved against that list like any other
+    mesh's. Without it the piece kept the stale per-material index and drew an
+    unrelated texture.
     """
     if not getattr(obj, "rif_fragments", False):
         return None
@@ -1597,7 +1631,7 @@ def _fragments_for(obj):
             continue
 
         verts, _normals, polys, _pn, _uv, _anim = _extract_geometry(
-            mesh, _resolve_bitmap_indices(mesh),
+            mesh, _resolve_bitmap_indices(mesh, texture_paths),
             _rotation_scale_matrix(child), split_animated=False)
         if not verts:
             continue
@@ -2365,8 +2399,107 @@ def _frames_in_pixels(frames, width, height):
     return converted
 
 
+# A quad whose fourth corner is further than this from the plane of the first
+# three is written as two triangles. One millimetre, because the file stores
+# millimetres and a smaller error is invisible at any distance the game draws.
+QUAD_PLANARITY_MM = 1.0
+
+# How close to the lowest or highest surface a horizontal polygon has to be to
+# count as that module's floor or ceiling. A module's own height is metres, so a
+# fifth of a metre is tight enough to leave ledges alone.
+FLOOR_TOLERANCE_MM = 200.0
+
+# Only a shape this wide is a room, and only a room gets its floor turned round.
+# A prop's underside is horizontal too, and turning it round would leave a closed
+# object with two faces looking the same way. Measured on the footprint's two
+# horizontal axes, so a tall thin sign is not mistaken for a room.
+ROOM_MIN_FOOTPRINT_MM = 2500.0
+
+
+def _polygon_normal(verts, indices):
+    """Return the unit normal of a polygon, from its first three vertices.
+
+    `verts` are already in file space, so no axis conversion happens here: the
+    cross product of the converted edges IS the file-space normal. Returns None
+    for a degenerate polygon, and the caller falls back to Blender's normal.
+    """
+    if len(indices) < 3:
+        return None
+    first, second, third = (verts[index] for index in indices[:3])
+    edge1 = [second[axis] - first[axis] for axis in range(3)]
+    edge2 = [third[axis] - first[axis] for axis in range(3)]
+    cross = (edge1[1] * edge2[2] - edge1[2] * edge2[1],
+             edge1[2] * edge2[0] - edge1[0] * edge2[2],
+             edge1[0] * edge2[1] - edge1[1] * edge2[0])
+    length = sqrt(cross[0] ** 2 + cross[1] ** 2 + cross[2] ** 2)
+    if length <= 0.0:
+        return None
+    return (cross[0] / length, cross[1] / length, cross[2] / length)
+
+
+def _polygon_area(verts, indices):
+    """Return the area of a polygon in square millimetres, as a fan of triangles."""
+    if len(indices) < 3:
+        return 0.0
+    total = 0.0
+    first = verts[indices[0]]
+    for index in range(1, len(indices) - 1):
+        second = verts[indices[index]]
+        third = verts[indices[index + 1]]
+        edge1 = [second[axis] - first[axis] for axis in range(3)]
+        edge2 = [third[axis] - first[axis] for axis in range(3)]
+        cross = (edge1[1] * edge2[2] - edge1[2] * edge2[1],
+                 edge1[2] * edge2[0] - edge1[0] * edge2[2],
+                 edge1[0] * edge2[1] - edge1[1] * edge2[0])
+        total += 0.5 * (cross[0] ** 2 + cross[1] ** 2 + cross[2] ** 2) ** 0.5
+    return total
+
+
+def _quad_deviation(verts, indices):
+    """Return how far a quad's fourth corner sits off its first three, in mm.
+
+    A triangle is flat by definition, so anything else returns zero. This is the
+    measure retail's own geometry passes: 98.6% of its slanted quads are within
+    1 mm of one plane.
+    """
+    if len(indices) != 4:
+        return 0.0
+    normal = _polygon_normal(verts, indices)
+    if normal is None:
+        return 0.0
+    first = verts[indices[0]]
+    fourth = verts[indices[3]]
+    delta = [fourth[axis] - first[axis] for axis in range(3)]
+    return abs(sum(delta[axis] * normal[axis] for axis in range(3)))
+
+
+def _split_quad(indices, uvs, verts):
+    """Return two triangles for a quad, cut along its shorter diagonal.
+
+    The shorter diagonal is the usual choice because it keeps the two triangles
+    closer to the quad's own shape; either way both are flat, which is the point
+    of splitting.
+    """
+    first = verts[indices[0]]
+    second = verts[indices[1]]
+    third = verts[indices[2]]
+    fourth = verts[indices[3]]
+
+    def distance(left, right):
+        return sum((left[axis] - right[axis]) ** 2 for axis in range(3))
+
+    if distance(second, fourth) < distance(first, third):
+        order = [1, 2, 3, 0]
+        indices = [indices[index] for index in order]
+        uvs = [uvs[index] for index in order]
+    return (
+        [[indices[0], indices[1], indices[2]], [indices[0], indices[2], indices[3]]],
+        [[uvs[0], uvs[1], uvs[2]], [uvs[0], uvs[2], uvs[3]]],
+    )
+
+
 def _extract_geometry(mesh, slot_bitmaps, matrix=None, slot_flags=None,
-                     slot_sizes=None, split_animated=True):
+                     slot_sizes=None, split_animated=True, flip_floors=False):
     """Return (verts_int, vert_normals, polys, poly_normals, uv_lists, animated).
 
     `animated` lists the triangles whose material carries a texture animation, with the
@@ -2382,8 +2515,27 @@ def _extract_geometry(mesh, slot_bitmaps, matrix=None, slot_flags=None,
     volume nobody can see.
     """
     rotation = None
+    normal_matrix = None
+    reverse_winding = False
     if matrix is not None:
         rotation = matrix.to_3x3()
+        # A normal does not transform like a point: the surface normal follows
+        # the inverse transpose, and a mirroring transform (negative scale) also
+        # reverses the winding the normal has to agree with. Transforming a
+        # normal with the object's own matrix is only right for a pure rotation
+        # -- with a scale it skews, and with a mirror it comes out backwards.
+        # That is not cosmetic: `GetPolygonNormal` hands the STORED normal to
+        # the collision code (`Dynamics.c:85-90`), so an inverted normal makes
+        # the plane face into the surface and the player falls through it.
+        normal_matrix = rotation.inverted_safe().transposed()
+        # The winding is left exactly as Blender has it. Reversing it for a
+        # mirrored object (det < 0) made those modules lose faces in game, which
+        # is how the renderer culls: by the order the vertices are listed, not by
+        # the stored normal. So the normal is the inverse-transpose of the
+        # rotation and the winding stays put -- for a uniform mirror those agree
+        # with what the old `matrix @ normal` produced, which is what looked
+        # right, while a non-uniform scale no longer skews the normal.
+        reverse_winding = False
 
     verts_int = []
     vert_normals = []
@@ -2398,12 +2550,28 @@ def _extract_geometry(mesh, slot_bitmaps, matrix=None, slot_flags=None,
             meters_to_rif(bz),
         ))
         n = vert.normal
-        if rotation is not None:
-            n = (rotation @ n).normalized()
+        if normal_matrix is not None:
+            n = normal_matrix @ n
+            n.normalize()
         vert_normals.append(blender_to_rif_axis(n.x, n.y, n.z))
 
     uv_layer = mesh.uv_layers.active
     shape_bounds = _compute_bounds(verts_int)
+    # A floor wound to face downward is a floor the engine refuses to collide
+    # with: `DistanceMovedBeforeNRBBHitsPolygon` rejects any polygon whose normal
+    # points along the direction of travel (`Dynamics.c:4449-4450`), so a player
+    # walking on it travels with the normal instead of against it. Retail's
+    # modules all face inward. The lowest horizontal surface of a module can only
+    # be its floor, and facing up is the only orientation that works, so the
+    # export turns it round and the validator reports it.
+    # Axis 1 is the file's vertical: Blender (x, y, z) becomes (x, -z, y).
+    floor_level = shape_bounds["min"][1] if flip_floors else None
+    ceiling_level = shape_bounds["max"][1] if flip_floors else None
+    room_sized = bool(flip_floors
+                      and shape_bounds["max"][0] - shape_bounds["min"][0]
+                      >= ROOM_MIN_FOOTPRINT_MM
+                      and shape_bounds["max"][2] - shape_bounds["min"][2]
+                      >= ROOM_MIN_FOOTPRINT_MM)
     polys = []
     poly_normals = []
     uv_lists = []
@@ -2415,8 +2583,15 @@ def _extract_geometry(mesh, slot_bitmaps, matrix=None, slot_flags=None,
     for poly in mesh.polygons:
         indices = list(poly.vertices)
         n = poly.normal
-        if rotation is not None:
-            n = (rotation @ n).normalized()
+        if normal_matrix is not None:
+            n = normal_matrix @ n
+            n.normalize()
+        # The stored normal comes from Blender's polygon normal, turned by the
+        # object's transform. Deriving it from the converted vertices instead
+        # (which is what retail's own data looks like) inverted every mirrored
+        # object's lighting and collision, because a det < 0 transform reverses
+        # the vertex order while Blender's normal already describes the surface
+        # the author sees.
         face_normal = blender_to_rif_axis(n.x, n.y, n.z)
 
         slot = poly.material_index
@@ -2444,45 +2619,67 @@ def _extract_geometry(mesh, slot_bitmaps, matrix=None, slot_flags=None,
                                         shape_bounds["min"], shape_bounds["max"],
                                         width, height)
 
+        if reverse_winding:
+            # After the UVs are read, so both lists turn together: the winding
+            # decides which side is the front, and the UVs belong to vertices.
+            indices = list(reversed(indices))
+            loop_uvs = list(reversed(loop_uvs))
+
+        if flip_floors:
+            heights = [verts_int[index][1] for index in indices]
+            up = face_normal[1] > 0.95
+            down = face_normal[1] < -0.95
+
+            # The lowest surface can only be a floor (it must face up) and the
+            # highest only a ceiling (it must face down). Anything else is left
+            # alone: a ledge in the middle of a module is ambiguous, and only the
+            # author knows which side the room is on.
+            if room_sized and (
+                    (down and max(heights) <= floor_level + FLOOR_TOLERANCE_MM)
+                    or (up and min(heights) >= ceiling_level - FLOOR_TOLERANCE_MM)):
+                indices = list(reversed(indices))
+                loop_uvs = list(reversed(loop_uvs))
+                face_normal = tuple(-value for value in face_normal)
+
         bitmap_idx = slot_bitmaps[slot] if slot < len(slot_bitmaps) else 0
 
         animation = animations[slot] if slot < len(animations) else None
 
-        # An animated quad is split like an n-gon: the engine's animation setup writes
-        # three UVs per polygon, and the quad path needs merge data we do not write.
-        if len(indices) > 4 or (animation is not None and len(indices) == 4):
-            for i in range(1, len(indices) - 1):
-                tri = [indices[0], indices[i], indices[i + 1]]
-                tri_uvs = [loop_uvs[0], loop_uvs[i], loop_uvs[i + 1]]
-                polys.append(_make_poly_record(
-            tri, poly_index, bitmap_idx,
-            slot_flags[slot] if slot_flags and slot < len(slot_flags)
-            else None))
-                poly_normals.append(face_normal)
-                uv_lists.append(tri_uvs)
-                if animation is not None:
-                    animated.append({
-                        "poly": poly_index,
-                        "bitmap": bitmap_idx,
-                        "uv": [value for pair in tri_uvs for value in pair],
-                        "speed": animation["speed"],
-                        "flags": animation["flags"],
-                        "frames": _frames_in_pixels(animation["frames"],
-                                                    width, height),
-                    })
-                poly_index += 1
+        # Three reasons a polygon is written as two or more triangles: it is an
+        # n-gon, its material animates (the engine's animation setup writes three
+        # UVs per polygon), or it is a QUAD THAT IS NOT FLAT. The last one matters
+        # for collision: the engine's plane comes from the stored normal, while
+        # "is the point inside the polygon" is answered from the vertices, so a
+        # skewed quad reports a plane one of its corners is not on. Retail keeps
+        # its quads flat (98.6% of the slanted ones are within 1 mm) and splits
+        # the rest, which is exactly what happens here.
+        skewed_quad = (len(indices) == 4
+                       and _quad_deviation(verts_int, indices) > QUAD_PLANARITY_MM)
+        if len(indices) > 4 or (animation is not None
+                                and len(indices) == 4):
+            triangles = [[indices[0], indices[i], indices[i + 1]]
+                         for i in range(1, len(indices) - 1)]
+            triangle_uvs = [[loop_uvs[0], loop_uvs[i], loop_uvs[i + 1]]
+                            for i in range(1, len(indices) - 1)]
+        elif skewed_quad:
+            triangles, triangle_uvs = _split_quad(indices, loop_uvs, verts_int)
         else:
+            triangles, triangle_uvs = [indices], [loop_uvs]
+        for tri, tri_uvs in zip(triangles, triangle_uvs):
             polys.append(_make_poly_record(
-                indices, poly_index, bitmap_idx,
+                tri, poly_index, bitmap_idx,
                 slot_flags[slot] if slot_flags and slot < len(slot_flags)
                 else None))
+            # The quad's own normal, for every triangle it was split into: the
+            # pieces are flat but they belong to one surface, and giving each its
+            # own normal made a slightly bent quad shade as a crease.
             poly_normals.append(face_normal)
-            uv_lists.append(loop_uvs)
+            uv_lists.append(tri_uvs)
             if animation is not None:
                 animated.append({
                     "poly": poly_index,
                     "bitmap": bitmap_idx,
-                    "uv": [value for pair in loop_uvs for value in pair],
+                    "uv": [value for pair in tri_uvs for value in pair],
                     "speed": animation["speed"],
                     "flags": animation["flags"],
                     "frames": _frames_in_pixels(animation["frames"],

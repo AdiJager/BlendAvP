@@ -402,10 +402,17 @@ class RIF_OT_export(bpy.types.Operator, ExportHelper):
         # Every material slot gets one texture index, and BMPNAMES is built from
         # the same list, so the polygon indices and the chunk can never disagree.
         placed_specs = _collect_placed_objects(context, objs)
+        # The meshes whose materials need an index: the level's modules, the
+        # placed objects, and the FRAGMENT PIECES. A piece's material is not the
+        # object's material -- a glass pane breaks into cell pieces that name
+        # their own RIM -- and without its mesh here the piece's polygons kept a
+        # stale index and drew whatever texture that number happened to be.
+        extra_meshes = [spec["mesh"] for spec in placed_specs]
+        extra_meshes.extend(_fragment_piece_meshes(context))
         tex_paths, bitmap_mapping = _build_bitmap_mapping(
-            objs, [spec["mesh"] for spec in placed_specs])
+            objs, extra_meshes)
         texture_sizes, unknown_sizes = _texture_size_table(
-            objs, [spec["mesh"] for spec in placed_specs])
+            objs, extra_meshes)
         if unknown_sizes:
             _report(self, {"WARNING"},
                     f"{len(unknown_sizes)} texture(s) have no image size and "
@@ -580,6 +587,24 @@ def _material_image_size(mat):
         if width and height:
             return (int(width), int(height))
     return None
+
+
+def _fragment_piece_meshes(context):
+    """Return the meshes of every fragment piece in the scene.
+
+    A piece is a mesh child of an object with `rif_fragments`; its geometry goes
+    into SHPFRAGS rather than into an RBOBJECT of its own, so it never appears in
+    `objs` -- and its material therefore never reached the level's texture list.
+    """
+    meshes = []
+    for obj in getattr(context.scene, "objects", ()):
+        if not getattr(obj, "rif_fragments", False):
+            continue
+        for child in getattr(obj, "children", ()):
+            data = getattr(child, "data", None)
+            if getattr(child, "type", "") == "MESH" and data is not None:
+                meshes.append(data)
+    return meshes
 
 
 def _build_bitmap_mapping(objs, extra_meshes=()):
@@ -1557,10 +1582,20 @@ def _is_module(obj):
     """
     from .placeables import PLACEABLE_PROP
 
-    return (obj is not None
+    if not (obj is not None
             and getattr(obj, "type", None) == "MESH"
             and PLACEABLE_PROP not in obj
-            and getattr(obj, "rif_object_type", None) == "MODULE")
+            and getattr(obj, "rif_object_type", None) == "MODULE"):
+        return False
+    # A fragment piece is a mesh child of a fragmenting object. `_gather_meshes`
+    # keeps it out of the export, and the Links panel must not offer it either:
+    # it has the default `rif_object_type` of "MODULE", so the checks above let
+    # it through and Auto could link a module to a piece that never reaches the
+    # level.
+    parent = getattr(obj, "parent", None)
+    if parent is not None and getattr(parent, "rif_fragments", False):
+        return False
+    return True
 
 
 def _gather_meshes(context, selected_only=False):
@@ -2785,6 +2820,35 @@ def _track_destruct_problems(context, objs):
     return problems
 
 
+def _negative_scale_problems(context, objs):
+    """Return one problem per mirrored object, the ones with a det < 0 matrix.
+
+    A negative scale mirrors the geometry, and the export cannot make that safe:
+    the winding has to stay as Blender has it or the renderer culls the faces
+    from the wrong side, and the stored normal is what the engine uses as the
+    collision plane. Those two cannot both be satisfied for a mirrored object, so
+    the author is asked to apply the scale instead -- which bakes the mirror into
+    the vertices and leaves a normal mesh behind.
+    """
+    problems = []
+    for obj in objs:
+        if obj.type != "MESH":
+            continue
+        matrix = obj.matrix_world
+        if matrix.determinant() >= 0.0:
+            continue
+        scale = matrix.to_scale()
+        rounded = ", ".join(f"{value:.2f}" for value in scale)
+        problems.append(
+            f"{obj.name!r} has a negative scale ({rounded}), so it is mirrored. "
+            f"A mirrored mesh cannot collide and draw correctly at the same time: "
+            f"apply the scale (Object > Apply > Scale) and recalculate the "
+            f"normals")
+    return problems
+
+
+
+
 def _alt_location_problems(context, objs):
     """Return what is wrong with the alternate location markers.
 
@@ -2975,6 +3039,23 @@ def _texture_anim_problems(context, objs):
     return problems
 
 
+def _module_meshes(objs):
+    """Return only the objects that are modules.
+
+    A placed object -- a Simple Object, a pickup, a lamp -- is not a module: it
+    has no MODULEDT, no visibility entry and no VMDARRAY, so it is not expected
+    to be linked to anything. The linking rules below were written for modules and
+    warned about every placed object in the level.
+    """
+    from .placeables import OBJECT_TYPE_MODULE, PLACEABLE_PROP
+
+    return [obj for obj in objs
+            if obj.type == "MESH"
+            and getattr(obj, "rif_object_type", OBJECT_TYPE_MODULE)
+            == OBJECT_TYPE_MODULE
+            and not obj.get(PLACEABLE_PROP)]
+
+
 def _visibility_link_problems(context, objs, hierarchy):
     """Return what is wrong with the Links lists, worst first.
 
@@ -2986,6 +3067,7 @@ def _visibility_link_problems(context, objs, hierarchy):
     from .placeables import PLACEABLE_PROP
     from .rif.ai_clusters import master_map, node_of
 
+    objs = _module_meshes(objs)
     exported = {obj.name for obj in objs}
     in_scene = {obj.name: obj for obj in context.scene.objects}
     master_of = master_map(objs)
@@ -3062,10 +3144,7 @@ def _module_layout_problems(objs, hierarchy, visibility=None):
     # switches on it, kept out of the placeable-marker system so the AvP Object
     # panel stays available. `_gather_meshes` cannot tell the two apart, so the
     # filter belongs here rather than there.
-    from .placeables import OBJECT_TYPE_SIMPLE
-
-    objs = [obj for obj in objs
-            if getattr(obj, "rif_object_type", None) != OBJECT_TYPE_SIMPLE]
+    objs = _module_meshes(objs)
 
     problems = []
     count = len(objs)
@@ -3568,6 +3647,13 @@ class RIF_OT_validate_level(bpy.types.Operator):
         problems.extend(_track_destruct_problems(context, objs))
         problems.extend(_track_sound_problems(context, objs))
         problems.extend(_alt_location_problems(context, objs))
+        # The floor/ceiling rule is deliberately NOT reported: whether a
+        # horizontal face is a floor depends on what is above it, and a solid
+        # prop's underside faces down correctly. It produced more false reports
+        # than real ones (68 faces the Face Orientation overlay showed as fine),
+        # so the export keeps turning the lowest surface up and the validator
+        # stays quiet. Only the mirror rule below is deterministic.
+        problems.extend(_negative_scale_problems(context, objs))
         problems.extend(_texture_anim_problems(context, objs))
         problems.extend(_ai_cluster_problems(context, objs))
         problems.extend(_visibility_link_problems(context, objs,
@@ -3610,15 +3696,18 @@ class RIF_OT_validate_level(bpy.types.Operator):
 
         for line in notes:
             print(f"[RIF] validate: {line}")
-        for problem in problems:
-            print(f"[RIF] validate: PROBLEM - {problem}")
 
         if not problems:
             _report(self, {"INFO"},
                         f"Level looks exportable ({', '.join(notes)})")
             return {"FINISHED"}
-        _report(self, {"WARNING"},
-                    f"{len(problems)} problem(s): " + " | ".join(problems)[:500])
+        # One report per problem, not one joined line: Blender keeps a history in
+        # the Info editor, and a joined message is truncated at 500 characters --
+        # so the last problems in a long list were unreadable exactly when they
+        # mattered. Each entry is also one console line.
+        for problem in problems:
+            _report(self, {"WARNING"}, problem)
+        _report(self, {"INFO"}, f"{len(problems)} problem(s) in this level")
         return {"FINISHED"}
 
 

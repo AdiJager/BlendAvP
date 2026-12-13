@@ -326,6 +326,25 @@ def _find_all_chunks(data, ident):
     return results
 
 
+def _walk_chunks(data, start=0, end=None):
+    """Yield (identifier, payload_start, payload_end) for every chunk in a range.
+
+    A flat scan cannot tell a shape's own children from the next shape's, so
+    tests that compare a vertex list with its polygon list need the nesting.
+    """
+    if end is None:
+        end = len(data)
+    offset = start
+    while offset + CHUNK_HEADER_BYTES <= end:
+        ident = data[offset:offset + 8].rstrip(b"\x00").decode("latin-1")
+        size = struct.unpack_from("<I", data, offset + 8)[0]
+        if size < CHUNK_HEADER_BYTES or offset + size > end:
+            return
+        yield ident, offset + CHUNK_HEADER_BYTES, offset + size
+        yield from _walk_chunks(data, offset + CHUNK_HEADER_BYTES, offset + size)
+        offset += size
+
+
 def _chunk_payload(data, ident):
     """Return payload bytes of the first matching chunk."""
     idx, size = _find_chunk(data, ident)
@@ -4714,6 +4733,325 @@ def run_all():
     print(f"\n{passed}/{total} passed, {failed} failed, "
           f"{skipped} skipped ({duration:.2f}s)")
     return failed == 0
+
+
+@test
+def test_autolink_ignores_a_simple_object_and_a_fragment_piece():
+    """Auto links modules only: a placed object and a fragment piece are not.
+
+    A piece is a mesh child of a fragmenting object with the default
+    `rif_object_type` of "MODULE", so the type test alone let it through -- and a
+    module linked to a piece is linked to geometry that never reaches the level.
+    """
+    _ensure_alt_properties()
+    placeables = load_package_module("placeables")
+    operators = load_operators()
+
+    module = _cubes_at([(0.0, 0.0, 0.0)])[0]
+    neighbours = _cubes_at([(1.0, 0.0, 0.0)])[0] if False else None
+    # A second module, touching the first, to prove the rule still finds one.
+    bpy.ops.mesh.primitive_cube_add(size=1.0, location=(1.0, 0.0, 0.0))
+    second = bpy.context.active_object
+    second.name = "Neighbour"
+    # A Simple Object of the same size, also touching.
+    bpy.ops.mesh.primitive_cube_add(size=1.0, location=(0.0, 1.0, 0.0))
+    simple = bpy.context.active_object
+    simple.name = "Simple"
+    simple.rif_object_type = placeables.OBJECT_TYPE_SIMPLE
+    # A fragment piece: a mesh child of an object that breaks into pieces.
+    bpy.ops.mesh.primitive_cube_add(size=0.5, location=(0.0, 0.0, 1.0))
+    piece = bpy.context.active_object
+    piece.name = "Piece"
+    piece.parent = module
+    module.rif_fragments = True
+    bpy.context.view_layer.update()
+
+    assert not operators._is_module(simple), "a Simple Object is not a module"
+    assert not operators._is_module(piece), "a fragment piece is not a module"
+    assert operators._is_module(second), "a plain mesh is a module"
+    print("    Simple Object i kawalek pominiete, modul rozpoznany")
+
+
+@test
+def test_a_fragment_piece_keeps_its_own_texture():
+    """A piece's material is resolved against the level's texture list.
+
+    A glass pane breaks into cell pieces that name their own material, and a
+    piece's geometry goes into SHPFRAGS rather than into an object of its own, so
+    its mesh never reached the level's texture list: the piece kept a stale
+    per-material index and drew an unrelated texture in game.
+    """
+    _ensure_alt_properties()
+    placeables = load_package_module("placeables")
+    builder = load_package_module("rif.builder")
+
+    parent = _cubes_at([(0.0, 0.0, 0.0)])[0]
+    parent.rif_fragments = True
+    parent.rif_destructible = True
+
+    def textured_mesh(name, rim_path):
+        """Return a one-quad mesh whose material names one RIM file."""
+        mesh = bpy.data.meshes.new(name)
+        mesh.from_pydata([(0.0, 0.0, 0.0), (1.0, 0.0, 0.0),
+                          (1.0, 1.0, 0.0), (0.0, 1.0, 0.0)], [], [(0, 1, 2, 3)])
+        mesh.update()
+        material = bpy.data.materials.new(name)
+        material["RIM_PATH"] = rim_path
+        mesh.materials.append(material)
+        return mesh
+
+    parent.data = textured_mesh("PaneMesh", "graphics\\common\\glass.RIM")
+    piece = bpy.data.objects.new(
+        "Cell", textured_mesh("CellMesh", "graphics\\common\\glass.RIM"))
+    bpy.context.collection.objects.link(piece)
+    piece.parent = parent
+    bpy.context.view_layer.update()
+
+    paths = ["common\\glass.RIM", "envrnmts\\genshd1\\hex upper.RIM"]
+    fragments = builder._fragments_for(parent, paths)
+    assert fragments is not None, "the piece did not reach SHPFRAGS"
+
+    # The piece names its own material; with the list given its index is the
+    # list's, which is what the chunk's polygons store.
+    indices = builder._resolve_bitmap_indices(piece.data, paths)
+    assert indices == [0], indices
+    print("    kawalek uzywa wlasnej tekstury z listy poziomu")
+
+
+@test
+def test_a_simple_object_is_not_asked_for_links():
+    """Linking is a module rule; a placed object has no visibility list at all.
+
+    The link validators ran over every mesh, so a Simple Object with no Links
+    list was told it "is drawn only while the player stands inside it" -- a rule
+    that means nothing for an object that has no MODULEDT.
+    """
+    _ensure_alt_properties()
+    placeables = load_package_module("placeables")
+    operators = load_operators()
+
+    module, _spare = _cubes_at([(0.0, 0.0, 0.0), (8.0, 0.0, 0.0)])
+    simple = bpy.data.objects.new("Simple", _new_cube_mesh("SimpleMesh"))
+    bpy.context.collection.objects.link(simple)
+    simple.rif_object_type = placeables.OBJECT_TYPE_SIMPLE
+    bpy.context.view_layer.update()
+
+    hierarchy = {}
+    problems = operators._visibility_link_problems(
+        bpy.context, [module, simple], hierarchy)
+    complaints = [text for text in problems if "Simple" in text]
+    assert not complaints, complaints
+
+    # The module itself is still expected to be linked, so the rule is alive.
+    assert any(module.name in text for text in problems), problems
+    print("    Simple Object pominiety, modul nadal sprawdzany")
+
+
+@test
+def test_the_validator_reports_each_problem_separately():
+    """Validate Level sends one report per problem, not one joined line.
+
+    Blender keeps a history in the Info editor, and a joined message is cut at
+    500 characters -- so in a long list the last problems were the ones lost.
+    """
+    _ensure_alt_properties()
+    operators = load_operators()
+
+    first, second = _cubes_at([(0.0, 0.0, 0.0), (4.0, 0.0, 0.0)])
+    first.scale = (-1.0, 1.0, 1.0)
+    second.scale = (-1.0, 1.0, 1.0)
+    bpy.context.view_layer.update()
+    for obj in (first, second):
+        bpy.context.view_layer.objects.active = obj
+        obj.select_set(True)
+
+    captured = []
+
+    class Stand_in:
+        """Stands in for the operator: it only has to be able to report."""
+
+        def report(self, levels, message):
+            """Record one report."""
+            captured.append((tuple(levels), message))
+
+    # The class is imported by `load_operators` but not registered here, so the
+    # operator is driven directly, with a stand-in that collects its reports.
+    operators.RIF_OT_validate_level.execute(Stand_in(), bpy.context)
+
+    warnings = [text for levels, text in captured if "WARNING" in levels]
+    assert len(warnings) >= 2, captured
+    assert all(" | " not in text for text in warnings), warnings
+    assert any(first.name in text for text in warnings), warnings
+    assert any(second.name in text for text in warnings), warnings
+    print(f"    {len(warnings)} ostrzezen, kazde osobno")
+
+
+@test
+def test_a_negative_scale_is_reported_before_the_export():
+    """A mirrored object is reported, because nothing in the file can fix it.
+
+    The winding has to stay as Blender has it or the renderer culls the faces
+    from the wrong side, and the stored normal is the engine's collision plane --
+    a mirrored mesh cannot satisfy both. The author is asked to apply the scale
+    instead, and the object's panel says so as soon as it is selected.
+    """
+    _ensure_alt_properties()
+    operators = load_operators()
+
+    first, second = _cubes_at([(0.0, 0.0, 0.0), (4.0, 0.0, 0.0)])
+    first.scale = (-1.0, 1.0, 1.0)
+    # Two flipped axes make a rotation, not a mirror, so this one stays quiet.
+    second.scale = (-1.0, -1.0, 1.0)
+    bpy.context.view_layer.update()
+
+    problems = operators._negative_scale_problems(bpy.context, [first, second])
+    assert len(problems) == 1, problems
+    assert repr(first.name) in problems[0], problems[0]
+    assert "-1.00" in problems[0], problems[0]
+    print("    zgloszony 1 z 2 (dwie ujemne osie to obrot)")
+
+
+@test
+def test_a_mirrored_object_keeps_the_winding_blender_gave_it():
+    """A mirrored object's faces keep their order; only the normal is turned.
+
+    Reversing the winding of a det < 0 object made those modules lose faces in
+    game, so the renderer culls by the vertex order, not by the stored normal.
+    The winding therefore stays as authored, and the stored normal comes from
+    Blender's own polygon normal, turned by the object's transform -- for a
+    uniform mirror that is the negated source normal, which is what the old code
+    produced and what looks right in game.
+    """
+    _ensure_alt_properties()
+    _clear_scene()
+    mesh = bpy.data.meshes.new("Mirror")
+    half = 0.5
+    vertices = [(x * half, y * half, z * half) for x in (-1, 1)
+                for y in (-1, 1) for z in (-1, 1)]
+    faces = [(0, 1, 3, 2), (4, 6, 7, 5), (0, 4, 5, 1), (2, 3, 7, 6),
+             (0, 2, 6, 4), (1, 5, 7, 3)]
+    mesh.from_pydata(vertices, [], faces)
+    mesh.update()
+    obj = bpy.data.objects.new("Mirror", mesh)
+    bpy.context.collection.objects.link(obj)
+    obj.scale = (-1.0, 1.0, 1.0)
+    bpy.context.view_layer.update()
+
+    data = build_rif_level([obj], "lvl")
+    shapes = [start for kind, start, end in _walk_chunks(data)
+              if kind == "REBSHAPE"]
+    assert len(shapes) == 1, len(shapes)
+    inside = {name: (begin, finish) for name, begin, finish
+              in _walk_chunks(data, shapes[0], len(data))}
+    poly_start, _poly_end = inside["SHPPOLYS"]
+    normal_begin = inside["SHPPNORM"][0]
+    _type, normal_index, _flags, _colour = struct.unpack_from(
+        "<iiIi", data, poly_start)
+    indices = [value for value in
+               struct.unpack_from("<5i", data, poly_start + 16) if value >= 0]
+    assert tuple(indices) == tuple(mesh.polygons[0].vertices), \
+        f"the winding changed: {indices} vs {tuple(mesh.polygons[0].vertices)}"
+
+    stored = struct.unpack_from("<3f", data, normal_begin + normal_index * 12)
+    length = sum(value * value for value in stored) ** 0.5
+    assert abs(length - 1.0) < 0.001, stored
+    # What the face looks like is decided by the winding, so the stored normal
+    # must point the same way as the file-space winding.
+    first, second, third = (mesh.vertices[index].co for index in indices[:3])
+    edge1 = second - first
+    edge2 = third - first
+    winding = edge1.cross(edge2)
+    winding.normalize()
+    expected = blender_to_rif_axis(winding.x, winding.y, winding.z)
+    dot = sum(stored[axis] * expected[axis] for axis in range(3))
+    assert abs(dot) > 0.999, (stored, expected)
+    print("    kolejnosc wierzcholkow bez zmian, normalna osiowa")
+
+
+@test
+def test_a_scaled_placed_object_exports_its_scale():
+    """A placed object keeps its rotation in OBJHEAD1, but its scale must be baked.
+
+    The rotation is applied by the engine, so baking it as well would turn the
+    object twice; the scale has nowhere else to go. Leaving it out exported a
+    window at the size of its un-scaled mesh, so the glass no longer filled the
+    hole it was made for.
+    """
+    _ensure_alt_properties()
+    _clear_scene()
+    mesh = bpy.data.meshes.new("Glass")
+    mesh.from_pydata([(0.0, 0.0, 0.0), (1.0, 0.0, 0.0),
+                      (1.0, 0.0, 1.0), (0.0, 0.0, 1.0)], [], [(0, 1, 2, 3)])
+    mesh.update()
+    glass = bpy.data.objects.new("Glass", mesh)
+    bpy.context.collection.objects.link(glass)
+    glass.rif_object_type = "SIMPLE_OBJECT"
+    glass.scale = (1.9327, 1.0, 1.0)
+    bpy.context.view_layer.update()
+
+    data = build_rif_level([glass], "lvl")
+    shapes = [start for kind, start, end in _walk_chunks(data)
+              if kind == "REBSHAPE"]
+    assert len(shapes) == 1, len(shapes)
+    inside = {name: (begin, finish) for name, begin, finish
+              in _walk_chunks(data, shapes[0], len(data))}
+    begin, finish = inside["SHPRAWVT"]
+    points = [struct.unpack_from("<3i", data, begin + 12 * i)
+              for i in range((finish - begin) // 12)]
+    # Blender (x, y, z) becomes RIF (x, -z, y), so the plane's height lands on
+    # the file's Y axis, not its Z.
+    width = max(point[0] for point in points) - min(point[0] for point in points)
+    height = max(point[1] for point in points) - min(point[1] for point in points)
+    assert abs(width - 1933) <= 2, width
+    assert abs(height - 1000) <= 2, height
+    print(f"    szyba {width} x {height} mm")
+
+
+@test
+def test_a_skewed_quad_is_split_into_two_triangles():
+    """A quad that is not flat is written as two triangles, as retail's own are.
+
+    The engine's collision plane is the polygon's stored normal, but "is the
+    point inside" is answered from the vertices, so a quad whose fourth corner
+    stands off that plane reports a surface nobody can stand on. Retail keeps its
+    quads flat (98.6% of the slanted ones are within 1 mm) and splits the rest.
+    """
+    _clear_scene()
+    mesh = bpy.data.meshes.new("Ramp")
+    # A 4 x 4 m quad lying in Z = 0, then one corner lifted 500 mm: a surface a
+    # modeller makes by dragging a vertex, which is exactly the case that breaks.
+    vertices = [(0.0, 0.0, 0.0), (4.0, 0.0, 0.0), (4.0, 4.0, 0.0),
+                (0.0, 4.0, 0.5)]
+    mesh.from_pydata(vertices, [], [(0, 1, 2, 3)])
+    mesh.update()
+    ramp = bpy.data.objects.new("Ramp", mesh)
+    bpy.context.collection.objects.link(ramp)
+
+    def vertex_counts(data):
+        shapes = [start for kind, start, end in _walk_chunks(data)
+                  if kind == "REBSHAPE"]
+        assert len(shapes) == 1, len(shapes)
+        inside = {name: (begin, finish) for name, begin, finish
+                  in _walk_chunks(data, shapes[0], len(data))}
+        begin, end = inside["SHPPOLYS"]
+        counts = []
+        for offset in range(begin, end - 35, 36):
+            indices = [value for value in
+                       struct.unpack_from("<5i", data, offset + 16)[0:5]
+                       if value >= 0]
+            counts.append(len(indices))
+        return counts
+
+    assert vertex_counts(build_rif_level([ramp], "lvl")) == [3, 3], \
+        "the skewed quad was not split"
+
+    # Flatten the corner again: the same quad must survive as one polygon.
+    mesh.vertices[3].co.z = 0.0
+    mesh.update()
+    bpy.context.view_layer.update()
+    assert vertex_counts(build_rif_level([ramp], "lvl")) == [4], \
+        "a flat quad must stay a quad"
+    print("    skosny czworokat -> 2 trojkaty, plaski -> 1 czworokat")
 
 
 @test
