@@ -2833,7 +2833,7 @@ def _uv_problems(context, objs):
     object's shape and a fragment piece's shape carry UVs too, and a piece with no
     mapping looks wrong in a way nobody expects from a breakable.
     """
-    from .placeables import OBJECT_TYPE_NONE
+    from .placeables import KIND_PICKUP, OBJECT_TYPE_NONE, PLACEABLE_PROP
 
     missing = []
     collapsed = []
@@ -2845,6 +2845,14 @@ def _uv_problems(context, objs):
             continue
         # Never exported, so its UVs never reach the file.
         if getattr(obj, "rif_object_type", None) == OBJECT_TYPE_NONE:
+            continue
+        # A marker's mesh is the author's handle on the thing, not a model: an
+        # Area Switch is a trigger volume, a waypoint is a box the AI walks to, a
+        # sound emitter is a sphere you grab. None of them is drawn, so none of
+        # them needs a mapping. A pickup is the exception -- its mesh IS the
+        # model the player sees on the floor.
+        marker = obj.get(PLACEABLE_PROP)
+        if marker and marker != KIND_PICKUP:
             continue
         layer = mesh.uv_layers.active
         if layer is None or len(layer.data) < len(mesh.loops):

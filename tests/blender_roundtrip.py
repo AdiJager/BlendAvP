@@ -4772,6 +4772,18 @@ def test_a_mesh_without_uvs_is_reported():
     assert mapped.name not in text, problems
     print("    brak UV zgloszony, warstwa UV pominiety")
 
+    # A marker's mesh is a handle, not a model: an Area Switch is a trigger
+    # volume and is never drawn, so it needs no mapping.
+    placeables = load_package_module("placeables")
+    switch = quad("Area Switch")
+    _ensure_alt_properties()
+    switch[placeables.PLACEABLE_PROP] = placeables.KIND_AREA_SWITCH
+    bpy.context.view_layer.update()
+    problems = operators._uv_problems(bpy.context, [switch])
+    text = " ".join(problems)
+    assert switch.name not in text, problems
+    print("    znacznik (Area Switch) pominiety")
+
     # Now collapse the mapping: every corner of every polygon is the same point.
     for entry in layer.data:
         entry.uv = (0.5, 0.5)
