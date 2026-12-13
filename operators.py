@@ -2820,6 +2820,66 @@ def _track_destruct_problems(context, objs):
     return problems
 
 
+def _uv_problems(context, objs):
+    """Return one problem per mesh that will be textured from a flat projection.
+
+    A mesh without a usable UV layer is not an error: the exporter projects the
+    texture over the geometry so the surface still has something on it. But the
+    result never matches what Blender shows, and the difference only appears in
+    game -- a tiled wall becomes one stretched copy. Naming the objects here turns
+    a mystery into a list.
+
+    Every mesh the exporter touches is checked, not just the modules: a placed
+    object's shape and a fragment piece's shape carry UVs too, and a piece with no
+    mapping looks wrong in a way nobody expects from a breakable.
+    """
+    from .placeables import OBJECT_TYPE_NONE
+
+    missing = []
+    collapsed = []
+    for obj in getattr(context.scene, "objects", ()):
+        if getattr(obj, "type", "") != "MESH":
+            continue
+        mesh = getattr(obj, "data", None)
+        if mesh is None or not mesh.polygons:
+            continue
+        # Never exported, so its UVs never reach the file.
+        if getattr(obj, "rif_object_type", None) == OBJECT_TYPE_NONE:
+            continue
+        layer = mesh.uv_layers.active
+        if layer is None or len(layer.data) < len(mesh.loops):
+            missing.append(obj.name)
+            continue
+        # A mapping that gives every corner of every polygon the same UV draws a
+        # single texel: the geometry is there, the texture is not.
+        flat = 0
+        for polygon in mesh.polygons:
+            if len(polygon.vertices) < 3:
+                continue
+            first = layer.data[polygon.loop_indices[0]].uv
+            if all((layer.data[index].uv - first).length < 1e-6
+                   for index in polygon.loop_indices[1:]):
+                flat += 1
+        if flat and flat == len(mesh.polygons):
+            collapsed.append(obj.name)
+
+    problems = []
+    if missing:
+        problems.append(
+            f"{len(missing)} mesh(es) have no usable UV layer, so their textures "
+            f"are projected flat from the geometry and will not look like Blender: "
+            + ", ".join(sorted(missing)[:4])
+            + (" ..." if len(missing) > 4 else "")
+            + ". Unwrap them, or accept the projection")
+    if collapsed:
+        problems.append(
+            f"{len(collapsed)} mesh(es) have a UV layer where every corner of every "
+            f"polygon is the same point, so they draw one texel of their texture: "
+            + ", ".join(sorted(collapsed)[:4])
+            + (" ..." if len(collapsed) > 4 else ""))
+    return problems
+
+
 def _negative_scale_problems(context, objs):
     """Return one problem per mirrored object, the ones with a det < 0 matrix.
 
@@ -3680,6 +3740,7 @@ class RIF_OT_validate_level(bpy.types.Operator):
         # so the export keeps turning the lowest surface up and the validator
         # stays quiet. Only the mirror rule below is deterministic.
         problems.extend(_negative_scale_problems(context, objs))
+        problems.extend(_uv_problems(context, objs))
         problems.extend(_texture_anim_problems(context, objs))
         problems.extend(_ai_cluster_problems(context, objs))
         problems.extend(_visibility_link_problems(context, objs,

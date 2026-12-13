@@ -4736,6 +4736,54 @@ def run_all():
 
 
 @test
+def test_a_mesh_without_uvs_is_reported():
+    """A mesh with no UV layer is named, because its texture is projected flat.
+
+    The projection is deliberate -- a surface with something on it beats an
+    untextured one -- but it never matches Blender, and the difference only shows
+    up in game. A mesh whose whole UV layer is one point is reported too: that
+    draws a single texel.
+    """
+    _ensure_alt_properties()
+    operators = load_operators()
+
+    # A primitive cube ships with a UV map, so the unmapped one is built by hand.
+    def quad(name):
+        """Return a one-quad object with no UV layer at all."""
+        mesh = bpy.data.meshes.new(name)
+        mesh.from_pydata([(0.0, 0.0, 0.0), (1.0, 0.0, 0.0),
+                          (1.0, 1.0, 0.0), (0.0, 1.0, 0.0)], [], [(0, 1, 2, 3)])
+        mesh.update()
+        created = bpy.data.objects.new(name, mesh)
+        bpy.context.collection.objects.link(created)
+        return created
+
+    plain = quad("Plain")
+    mapped = quad("Mapped")
+    mapped.data.uv_layers.new(name="UVMap")
+    layer = mapped.data.uv_layers.active
+    for index, entry in enumerate(layer.data):
+        entry.uv = (0.25 * (index % 3), 0.5 * (index % 2))
+    bpy.context.view_layer.update()
+
+    problems = operators._uv_problems(bpy.context, [plain, mapped])
+    text = " ".join(problems)
+    assert plain.name in text, problems
+    assert mapped.name not in text, problems
+    print("    brak UV zgloszony, warstwa UV pominiety")
+
+    # Now collapse the mapping: every corner of every polygon is the same point.
+    for entry in layer.data:
+        entry.uv = (0.5, 0.5)
+    bpy.context.view_layer.update()
+    problems = operators._uv_problems(bpy.context, [plain, mapped])
+    text = " ".join(problems)
+    assert "one texel" in text, problems
+    assert mapped.name in text, problems
+    print("    zwiniete UV zgloszone")
+
+
+@test
 def test_auto_and_link_modules_drop_rows_that_name_nothing():
     """Both linking operators clean the list of names that no longer exist.
 
