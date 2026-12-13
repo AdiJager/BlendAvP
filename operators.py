@@ -3065,18 +3065,13 @@ def _prune_stale_links(objs, valid_names):
 def _module_meshes(objs):
     """Return only the objects that are modules.
 
-    A placed object -- a Simple Object, a pickup, a lamp -- is not a module: it
-    has no MODULEDT, no visibility entry and no VMDARRAY, so it is not expected
-    to be linked to anything. The linking rules below were written for modules and
-    warned about every placed object in the level.
+    Same question the linking buttons ask, so the answer has to be the same: one
+    definition (`_is_module`) instead of two that drift. A placed object -- a
+    Simple Object, a pickup, a lamp -- and a fragment piece are both excluded: the
+    first has no MODULEDT, and the second is geometry that lives inside its
+    parent's SHPFRAGS and never becomes an object of its own.
     """
-    from .placeables import OBJECT_TYPE_MODULE, PLACEABLE_PROP
-
-    return [obj for obj in objs
-            if obj.type == "MESH"
-            and getattr(obj, "rif_object_type", OBJECT_TYPE_MODULE)
-            == OBJECT_TYPE_MODULE
-            and not obj.get(PLACEABLE_PROP)]
+    return [obj for obj in objs if _is_module(obj)]
 
 
 def _visibility_link_problems(context, objs, hierarchy):

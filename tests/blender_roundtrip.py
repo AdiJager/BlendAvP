@@ -4768,6 +4768,26 @@ def test_auto_and_link_modules_drop_rows_that_name_nothing():
         assert "_prune_stale_links" in source, operator.bl_idname
     print("    Auto i Link Modules wolaja czyszczenie")
 
+    # A fragment piece is not a module, so a link to one is stale too. The
+    # pruner and the validator have to answer that question the same way, or a
+    # cleaned list still gets reported.
+    bpy.ops.mesh.primitive_cube_add(size=1.0, location=(2.0, 0.0, 0.0))
+    piece = bpy.context.active_object
+    piece.name = "Piece"
+    piece.parent = module
+    module.rif_fragments = True
+    bpy.context.view_layer.update()
+
+    link = module.rif_module_links.add()
+    link.target_name = piece.name
+    valid = {obj.name for obj in operators._module_meshes(bpy.context.scene.objects)}
+    assert piece.name not in valid, "a fragment piece is not a module"
+    removed = operators._prune_stale_links([module], valid)
+    assert removed == 1, removed
+    left = [row.target_name for row in module.rif_module_links]
+    assert piece.name not in left, left
+    print("    link do kawalka fragmentu usuniety")
+
 
 @test
 def test_autolink_ignores_a_simple_object_and_a_fragment_piece():
