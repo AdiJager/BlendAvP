@@ -135,6 +135,10 @@ KIND_PLACEHOLDER = "PLACEHOLDER"
 # The far end of an object's track (OBJTRAK2). An empty, not a mesh:
 # it marks where movement stops and never reaches the level.
 KIND_TRACK_END = "TRACK_END"
+# One of the places a "quantum object" may appear (ALTLOCAT). A child of the
+# object it belongs to, and never an object of its own in the file: the level
+# picks one of these at load and starts the object there instead.
+KIND_ALT_LOCATION = "ALT_LOCATION"
 KIND_DEATH_VOLUME = "DEATH_VOLUME"
 KIND_MISSION_OBJECTIVE = "MISSION_OBJECTIVE"
 KIND_AREA_SWITCH = "AREA_SWITCH"
@@ -158,6 +162,8 @@ DISPLAY_BY_KIND = {
     # A sphere reads as "a point in space", which is what the far end of a
     # track is. It has no volume and never reaches the level.
     KIND_TRACK_END: "SPHERE",
+    # An alternate location is a point too: the object is what has the volume.
+    KIND_ALT_LOCATION: "SPHERE",
 }
 
 # The ten `AVPGENER.type` values, with the network eligibility that decides
@@ -1998,6 +2004,12 @@ PLACEABLES = (
             "geometry to the level"),
         "MESH_UVSPHERE", CAT_GAMEPLAY, KIND_TRACK_END),
     _PlaceableSpec(
+        "alt_location", "Alternate Location", (
+            "One of the places its parent object may appear instead of where it "
+            "stands. Parent it to that object, add at least two, and the level "
+            "picks one at load. An empty, so it adds no geometry to the level"),
+        "MESH_UVSPHERE", CAT_GAMEPLAY, KIND_ALT_LOCATION),
+    _PlaceableSpec(
         "pickup_security", "Security Pass", (
             "IOT_SpecialPickupObject (13). Models bypass and secpass01. Only "
             "two in retail, but a working pickup"),
@@ -2517,6 +2529,12 @@ class RIF_PT_module(bpy.types.Panel):
             # the object does it become a StratTrack; a fan or a lever read
             # the same track from their own tools data.
             _draw_movement(layout, obj)
+
+            # A plain Simple Object is the placed inanimate object the engine
+            # allows alternate locations on; a fan, a lift, a lever or anything
+            # with a track is not, which `alt_locations_supported` decides.
+            if alt_locations_supported(obj):
+                _draw_alt_locations(layout, obj)
 
 
 
@@ -3261,6 +3279,143 @@ bpy.types.Object.rif_track_object_offset = bpy.props.IntVectorProperty(
         "rather than part of the design"),
     default=(0, 0, 0), subtype="XYZ", size=3)
 
+
+# ---- alternate locations (ALTLOCAT) --------------------------------------
+# A placed object or a generator may carry a list of places it can start in,
+# and the level picks one at load (`Objsetup.cpp:355-481`). The places are
+# markers parented to the object, so belonging is the hierarchy rather than a
+# pointer that could be left pointing at the wrong thing.
+bpy.types.Object.rif_alt_group = bpy.props.IntProperty(
+    name="Group",
+    description=(
+        "Objects sharing a group number share one roll, so they move together. "
+        "0 rolls on its own. Members should hold the same number of places, or "
+        "the shared roll lands on a different entry for each"),
+    default=0, min=0, soft_max=255)
+
+def _natural_key(name):
+    """Return a sort key that reads the numbers inside a name as numbers.
+
+    Blender names duplicate markers `Alternate Location`, `.001`, `.002`…, and a
+    plain string sort puts `.010` before `.002`. The export order is the order
+    the game indexes, so it has to follow the numbers an author sees.
+    """
+    parts = []
+    for piece in re.split(r"(\d+)", name):
+        if piece.isdigit():
+            parts.append((0, int(piece)))
+        elif piece:
+            parts.append((1, piece))
+    return (parts, name)
+
+
+def alt_location_markers(obj):
+    """Return the Alternate Location children of obj, in the order they export.
+
+    There is no index to keep in step: the order is the names', and the exporter
+    numbers the entries from zero when it writes them. A name an author renames
+    therefore changes the roll's order, which is the price of having no field to
+    forget to update.
+    """
+    markers = [child for child in obj.children
+               if child.get(PLACEABLE_PROP) == KIND_ALT_LOCATION]
+    return sorted(markers, key=lambda marker: _natural_key(marker.name))
+
+
+def alt_locations_supported(obj):
+    """Return True when the engine would read an ALTLOCAT from this object.
+
+    Only the behaviours that pass the chunk into the quantum roll can use it
+    (`Objsetup.cpp:2083`, `:2183`, `:2408-3160`, `:3823`): placed objects and
+    screens, NPC and spawning generators, and particle emitters. A fan, a lift,
+    a lever, a lamp or anything with a track takes a path that ignores it, so
+    the panel offers the list only where it would work.
+    """
+    settings = getattr(obj, "rif_placeable", None)
+    if settings is not None and PLACEABLE_PROP in obj:
+        return getattr(settings, "kind", "") in (
+            KIND_NPC, KIND_WEIGHTED, KIND_PARTICLE_GENERATOR, KIND_PICKUP)
+    if getattr(obj, "rif_object_type", "") != "SIMPLE_OBJECT":
+        return False
+    if getattr(obj, "rif_module_fan", False):
+        return False
+    if getattr(obj, "rif_module_plat_lift", False):
+        return False
+    if getattr(obj, "rif_placed_switch", False):
+        return False
+    if getattr(obj, "rif_track_enabled", False):
+        # A tracked object is a Track or a TrackDestruct, and `add_trackobject`
+        # passes no location chunk (`Objsetup.cpp:936`).
+        return False
+    return True
+
+
+class RIF_OT_alt_location_select(bpy.types.Operator):
+    """Select one of the alternate location markers of the active object."""
+
+    bl_idname = "rif.alt_location_select"
+    bl_label = "Select Location"
+    bl_options = {"REGISTER", "UNDO"}
+
+    marker: bpy.props.StringProperty(name="Marker")
+
+    def execute(self, context):
+        """Make the named marker the active object."""
+        marker = bpy.data.objects.get(self.marker)
+        if marker is None:
+            return {"CANCELLED"}
+        for other in context.selected_objects:
+            other.select_set(False)
+        marker.select_set(True)
+        context.view_layer.objects.active = marker
+        return {"FINISHED"}
+
+
+def _draw_alt_locations(layout, obj):
+    """Draw the alternate locations of an object, read from its children.
+
+    The list is a report rather than an editor: the markers are real objects, so
+    moving one in the viewport is what changes its entry, and the numbers here
+    are the ones the file will hold.
+    """
+    markers = alt_location_markers(obj)
+    box = layout.box()
+    box.label(text="Alt. Locations", icon="ORIENTATION_GLOBAL")
+    box.prop(obj, "rif_alt_group")
+    origin = obj.matrix_world.translation
+    places = [marker.matrix_world.translation for marker in markers]
+    for number, marker in enumerate(markers):
+        row = box.row(align=True)
+        row.label(text=f"{number}")
+        where = places[number]
+        # Two entries in one spot make two outcomes of the roll land together,
+        # and the list then looks longer than it behaves. The panel says which
+        # rows share a place; the validator repeats it after an export.
+        duplicate = any((where - other).length <= 0.01
+                        for index, other in enumerate(places) if index != number)
+        if duplicate:
+            row.label(text="", icon="ERROR")
+        else:
+            row.label(text="")
+        op = row.operator("rif.alt_location_select", text=marker.name,
+                          emboss=False)
+        op.marker = marker.name
+        row.label(text=f"{where.x:.1f} {where.y:.1f} {where.z:.1f}")
+        row.label(text=f"{math.degrees(marker.matrix_world.to_euler().z):.0f}")
+        row.label(text=f"{(where - origin).length:.1f} m")
+    if len(markers) < 2:
+        # The engine returns the moment it sees fewer than two (`:358`), so a
+        # single marker is a field that will never do anything.
+        box.label(text="A single location does nothing: add another",
+                  icon="ERROR")
+    else:
+        box.label(text=f"The game picks one of {len(markers)} at load")
+    # No Add button: the markers are ordinary placeables from Add > AvP >
+    # Gameplay, so the menu is the one way to create them. The hint stays
+    # because a panel that lists nothing gives no clue where to look.
+    box.label(text="Add them from Add > AvP > Gameplay", icon="INFO")
+
+
 def _draw_movement(layout, obj):
     """Draw the track a moving object reads.
 
@@ -3396,7 +3551,14 @@ def _sound_items(_self, context):
     milliseconds. The order is the library's own -- the env catalogue first,
     then most used -- and the counts stay out of the labels.
     """
-    from . import sounds
+    # The dashed form is how the add-on imports itself normally; the bare one is
+    # what the test harness needs, because it loads this module as a top-level
+    # package entry. An ImportError here does not crash a panel -- it makes
+    # Blender treat the enum as empty, and every value then fails to assign.
+    try:
+        from . import sounds
+    except ImportError:
+        import sounds
 
     # First, an explicit empty choice; without one Blender selects the first
     # sound in the list, which looks like a deliberate choice and is not.
@@ -4470,6 +4632,12 @@ class RIF_PT_placeable(bpy.types.Panel):
         if kind == KIND_PATROL_PATH:
             layout.prop(settings, "patrol_closed")
 
+        # Offered only where the engine reads the chunk: a fan, a lift or a
+        # track takes a path that ignores it, so showing the list there would
+        # promise a behaviour the export cannot write.
+        if alt_locations_supported(obj):
+            _draw_alt_locations(layout, obj)
+
 
 def menu_draw(self, context):
     """Draw the AvP submenu: categories, then the existing helper entries."""
@@ -4621,6 +4789,7 @@ CLASSES = (
     RIF_OT_module_link_remove,
     RIF_OT_switch_target_add,
     RIF_OT_switch_target_remove,
+    RIF_OT_alt_location_select,
     RIF_PlaceableSettings,
     RIF_PT_placeable,
     *PLACEABLE_OPERATORS.values(),

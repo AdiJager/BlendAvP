@@ -1161,7 +1161,8 @@ def _collect_spawns(context, objs=None):
                       placeables.KIND_SELF_DESTRUCT,
                       placeables.KIND_MESSAGE,
                       placeables.KIND_PARTICLE_GENERATOR,
-                      placeables.KIND_TRACK_END):
+                      placeables.KIND_TRACK_END,
+                      placeables.KIND_ALT_LOCATION):
             # Handled elsewhere, so not skips: a single-player start
             # becomes AVPSTART, a waypoint goes into its module WAYPOINT
             # chunk via _collect_waypoints, a patrol route into its own
@@ -1196,6 +1197,9 @@ def _collect_spawns(context, objs=None):
             "name": obj.name,
             "sub_type": _sub_type_for(settings, kind),
             "texture_id": settings.texture_id,
+            # The object itself, because its child markers are the generator's
+            # alternate locations: AVPGENEX is written from this spec.
+            "object": obj,
         }
         # The panel splits `textureID` into two fields because it means two
         # things; the file has one byte, so the creature picks the source.
@@ -2139,6 +2143,7 @@ def _collect_particles(context, objs):
     """
     from . import sounds
     from .placeables import KIND_PARTICLE_GENERATOR, PLACEABLE_PROP
+    from .rif.builder import _alt_locations_for
     from .rif.chunks.particle import (ParticleGenerator,
                                       PARGEN_TYPE_SPARK)
 
@@ -2184,6 +2189,9 @@ def _collect_particles(context, objs):
             sound_pitch=int(settings.particle_sound_pitch),
             sound_loop=bool(settings.particle_sound_loop),
             orientation=_particle_orientation(obj),
+            # The engine reads ALTLOCAT on the particle chunk itself, so a list
+            # of places works here too (`AVPCHUNK.CPP:801-803`).
+            alternate_locations=_alt_locations_for(obj),
         ))
         if particle_type != PARGEN_TYPE_SPARK and \
                 float(settings.particle_frequency):
@@ -2774,6 +2782,76 @@ def _track_destruct_problems(context, objs):
                 f"{obj.name!r} moves and explodes. A moving object uses the "
                 f"TrackDestruct strategy, which has no explosion field, so the "
                 f"explosion will not happen")
+    return problems
+
+
+def _alt_location_problems(context, objs):
+    """Return what is wrong with the alternate location markers.
+
+    A marker is a child of the object it belongs to, so the parenting *is* its
+    ownership: a marker with no parent, or one parented to something the engine
+    does not read, is a place the game will never use. The list needs two
+    entries to do anything (`Objsetup.cpp:358`), and its order is written by the
+    exporter, so there is no index to check here.
+    """
+    from .placeables import (KIND_ALT_LOCATION, KIND_MODULE_DOOR,
+                             KIND_MODULE_ROOM, PLACEABLE_PROP,
+                             alt_location_markers, alt_locations_supported)
+
+    problems = []
+    owners = {}
+    for obj in context.scene.objects:
+        if obj.get(PLACEABLE_PROP) != KIND_ALT_LOCATION:
+            continue
+        parent = obj.parent
+        if parent is None:
+            problems.append(
+                f"{obj.name!r} is an Alternate Location with no parent. "
+                f"Parent it to the object it belongs to")
+            continue
+        owners.setdefault(parent.name, parent)
+        if parent.get(PLACEABLE_PROP) in (KIND_MODULE_ROOM, KIND_MODULE_DOOR):
+            problems.append(
+                f"{obj.name!r} is a child of {parent.name!r}, which is a module. "
+                f"Alternate locations belong to placed objects and generators")
+        elif not alt_locations_supported(parent):
+            problems.append(
+                f"{obj.name!r} is a child of {parent.name!r}, which ignores "
+                f"alternate locations: a fan, a lift, a lever or anything with "
+                f"a track cannot use them")
+    for name, owner in sorted(owners.items()):
+        markers = alt_location_markers(owner)
+        if len(markers) == 1 and alt_locations_supported(owner):
+            problems.append(
+                f"{name!r} has one alternate location. The game needs two or "
+                f"more, so {markers[0].name!r} will do nothing")
+        elif len(markers) > 1:
+            problems.extend(_duplicate_location_problems(name, markers))
+    return problems
+
+
+def _duplicate_location_problems(name, markers):
+    """Return a warning per pair of markers of one object in the same place.
+
+    The engine picks an entry by index, so two entries at one spot make two
+    outcomes of the roll land in the same place -- the list looks longer than it
+    behaves. Retail has 11 such pairs across 399 chunks, so this is a warning
+    rather than an error: the level still loads and still places the object.
+    """
+    problems = []
+    places = [(marker.name, marker.matrix_world.translation) for marker in markers]
+    reported = set()
+    for index, (first_name, first) in enumerate(places):
+        for second_name, second in places[index + 1:]:
+            if (first - second).length > 0.01:
+                continue
+            if first_name in reported or second_name in reported:
+                continue
+            reported.update((first_name, second_name))
+            problems.append(
+                f"{name!r} has two alternate locations in the same place: "
+                f"{first_name!r} and {second_name!r}. The game can pick that "
+                f"spot twice, so move one of them")
     return problems
 
 
@@ -3489,6 +3567,7 @@ class RIF_OT_validate_level(bpy.types.Operator):
         problems.extend(_fan_problems(context, objs))
         problems.extend(_track_destruct_problems(context, objs))
         problems.extend(_track_sound_problems(context, objs))
+        problems.extend(_alt_location_problems(context, objs))
         problems.extend(_texture_anim_problems(context, objs))
         problems.extend(_ai_cluster_problems(context, objs))
         problems.extend(_visibility_link_problems(context, objs,

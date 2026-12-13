@@ -106,6 +106,8 @@ from .chunks.module import (AIModuleMasterChunk, AIModuleSlaveChunk,
                             ModuleFlagChunk, ObjectModuleDataChunk, module_flags,
                             AdjacentModuleEntryPointsChunk, VModuleArrayChunk,
                             ModuleAcousticsChunk,)
+from .chunks.alt_locations import AlternateLocationsChunk
+from .chunks.track import conjugate
 
 
 # ------------------------------------------------------------------ constants
@@ -798,6 +800,7 @@ def build_rif_level(objects, level_name, texture_paths=None, texture_sizes=None,
             track=_track_for(obj),
             light=_placed_light_for(obj),
             sounds=_track_sounds_for(obj),
+            alt_locations=_alt_locations_for(obj) if as_placed else None,
         ))
 
     # ---- placed objects -------------------------------------------------
@@ -836,6 +839,9 @@ def build_rif_level(objects, level_name, texture_paths=None, texture_sizes=None,
             # Baked light, the same as a module gets: SHPVTINT is what the
             # engine reads, and without it the item is drawn unlit.
             prelight_intensities=entry.get("prelight"),
+            # A pickup is a plain inanimate object, which is exactly the
+            # behaviour that reads ALTLOCAT (`Objsetup.cpp:2183`).
+            alt_locations=_alt_locations_for(entry.get("object")),
         ))
 
     # ---- environment skeleton (REBENVDT) ----
@@ -1492,6 +1498,51 @@ def _track_sounds_for(obj):
     return chunks
 
 
+def _alt_locations_for(obj):
+    """Return the ALTLOCAT chunk for an object, or None.
+
+    The places are the Alternate Location children of the object, numbered from
+    zero in the order they are written: the engine indexes the list with
+    `dieroll % num_locations` (`Objsetup.cpp:377`), so the number in the file is
+    a position, never a value any object stores.
+
+    Fewer than two entries returns None. That is not a shortcut: the engine
+    returns the moment it sees a shorter list (`:358`), so writing one would add
+    bytes that can never do anything, and the validator reports it instead.
+    """
+    if obj is None:
+        return None
+    # Imported here rather than at the top: `placeables` is the UI module and
+    # pulls in `bpy`, while this builder is also loaded on its own by the tests.
+    # The relative form fails there, because `rif` is then a top-level package.
+    try:
+        from ..placeables import alt_location_markers
+    except ImportError:  # pragma: no cover - the test harness's layout
+        from placeables import alt_location_markers
+
+    markers = alt_location_markers(obj)
+    if len(markers) < 2:
+        return None
+    locations = []
+    for marker in markers:
+        where = marker.matrix_world.translation
+        bx, by, bz = blender_to_rif_axis(where.x, where.y, where.z)
+        _, rotation, _scale = marker.matrix_world.decompose()
+        locations.append((
+            (meters_to_rif(bx), meters_to_rif(by), meters_to_rif(bz)),
+            # The file holds the conjugate of the rotation, as OBJHEAD1 and
+            # OBJTRAK2 do: the loader negates x, y and z (`Objsetup.cpp:573`).
+            # Adding zero turns the -0.0 a conjugate produces into 0.0, so the
+            # bytes match what an identity rotation is expected to look like.
+            tuple(value + 0.0 for value in
+                  conjugate(_convert_orientation(rotation))),
+        ))
+    return AlternateLocationsChunk(
+        group=int(getattr(obj, "rif_alt_group", 0)),
+        locations=locations,
+    )
+
+
 def _placed_light_for(obj):
     """Return the PLOBJLIT chunk for an object, or None.
 
@@ -1738,7 +1789,7 @@ def _build_object_chunk(name, location_rif, orientation_rif,
                         index_num, shape_id_no, num_vertices=0,
                         module_data=None, prelight_intensities=None,
                         strategy=None, track=None, placed=None,
-                        light=None, sounds=None):
+                        light=None, sounds=None, alt_locations=None):
     """Return a fully assembled RBOBJECT chunk.
 
     Children order matches battle.rif:
@@ -1764,6 +1815,10 @@ def _build_object_chunk(name, location_rif, orientation_rif,
         emitted. Four strategies read it -- Track (72), TrackDestruct (80),
         Fan (75) and PlatLift (54) -- and it belongs to the object rather than
         to the strategy, so it is emitted for modules and placed objects alike.
+
+    alt_locations : AlternateLocationsChunk or None. When provided, an ALTLOCAT
+        child is emitted and the engine may start the object at one of its
+        entries instead of at `location_rif` (`Objsetup.cpp:355-481`).
     """
     # PLACED_OBJECT_FLAGS is what makes the engine treat an object as a placed
     # object instead of a module (Projload.cpp: the header flag decides which
@@ -1813,6 +1868,10 @@ def _build_object_chunk(name, location_rif, orientation_rif,
         # A track sound is a child of the object, like the track itself: the
         # engine collects every TRAKSOUN under it and sorts them by index.
         children.append(sound)
+    if alt_locations is not None:
+        # Read by the behaviour, not by the strategy: `add_newsimpleobject`
+        # looks the chunk up on the object itself (`Objsetup.cpp:2181`).
+        children.append(alt_locations)
     if prelight_intensities:
         children.append(ShapeVertexIntensitiesChunk(
             light_set_name=DEFAULT_LIGHT_SET,
@@ -2050,10 +2109,14 @@ def _build_generator_extras(specs):
     for index, spec in enumerate(specs or (), start=1):
         weights = spec.get("weights")
         mission = int(spec.get("mission", 0))
+        # A generator with alternate locations needs the extra chunk too, even
+        # with no weights and no mission: ALTLOCAT is looked up inside
+        # AVPGENEX (`AVPCHUNK.CPP:223-227`), so without it the list is lost.
+        alt = _alt_locations_for(spec.get("object"))
         # A generator needs its extra chunk when it has weights OR a mission.
         # The two travel in the same chunk, so a patrol is written through the
         # same object rather than a second one under the same name.
-        if weights is None and not mission:
+        if weights is None and not mission and alt is None:
             continue
         # The generator name must match the spec's exactly, including the
         # counter `_build_generators` may have appended, so it is resolved the
@@ -2071,6 +2134,8 @@ def _build_generator_extras(specs):
                 mission_data=compose_mission_data(
                     spec.get("path_id", 0), spec.get("start_object_index", 0)),
                 strategy_type=int(spec.get("strategy_type", STRAT_ENEMY))))
+        if alt is not None:
+            children.append(alt)
         extras.append(AVPGeneratorExtraChunk(
             name=spec.get("_resolved_name") or spec.get("name")
             or f"gen{index}",

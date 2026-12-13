@@ -98,17 +98,14 @@ except ImportError:
     Quaternion = None
     HAS_BPY = False
 
-# Directory name of the add-on, used to import it as a package. Kept as a
-# literal so this file works whether or not it is executed as part of it.
-PACKAGE_NAME = "avp_rif_exporter"
-
-# This file lives at <parent>/<PACKAGE_NAME>/tests/blender_roundtrip.py, so the
-# parent is the directory that must be on `sys.path` for `PACKAGE_NAME` to be
-# importable as a package. Derived from this file rather than hard-coded, so the
-# suite also works when run from a copy inside Blender's addons folder.
+# Directory name of the add-on, used to import it as a package. Derived from the
+# file's own path rather than hard-coded: the folder has been renamed once
+# already (`avp_rif_exporter` became `BlendAvP`), and a literal here silently
+# turned every operator-based test into a skip.
 _TESTS_FILE = os.path.abspath(__file__)
 _PACKAGE_DIR = os.path.dirname(os.path.dirname(_TESTS_FILE))
 _PARENT_DIR = os.path.dirname(_PACKAGE_DIR)
+PACKAGE_NAME = os.path.basename(_PACKAGE_DIR)
 
 
 class SkipTest(Exception):
@@ -4717,6 +4714,181 @@ def run_all():
     print(f"\n{passed}/{total} passed, {failed} failed, "
           f"{skipped} skipped ({duration:.2f}s)")
     return failed == 0
+
+
+@test
+def test_an_alternate_location_chunk_holds_its_places():
+    """ALTLOCAT is a header and 36 bytes per place, with the orientation as floats.
+
+    `Object_Alternate_Locations_Chunk::fill_data_block` (`OBCHUNK.CPP:1389`)
+    writes the group, a spare, the count, then records of a millimetre position,
+    a float quaternion and two spares. The orientation is the conjugate of the
+    rotation, as everywhere in the file.
+    """
+    alt = load_package_module("rif.chunks.alt_locations")
+    chunk = alt.AlternateLocationsChunk(
+        group=7,
+        locations=[((1000, 2000, 3000), (0.0, 0.0, 0.0, 1.0)),
+                   ((-4000, 500, 6000), (0.0, 0.0, 1.0, 0.0))])
+
+    payload = chunk.payload()
+    assert len(payload) == 12 + 36 * 2, len(payload)
+    group, spare2, count = struct.unpack_from("<3i", payload, 0)
+    assert (group, spare2, count) == (7, 0, 2), (group, spare2, count)
+    position = struct.unpack_from("<3i", payload, 12)
+    orientation = struct.unpack_from("<4f", payload, 24)
+    spare = struct.unpack_from("<2i", payload, 40)
+    assert position == (1000, 2000, 3000), position
+    assert orientation == (0.0, 0.0, 0.0, 1.0), orientation
+    assert spare == (0, 0), spare
+    second = struct.unpack_from("<3i", payload, 12 + 36)
+    assert second == (-4000, 500, 6000), second
+    print("    ALTLOCAT: 12 + 36 x 2, pozycja i quat float")
+
+
+@test
+def test_two_markers_write_altlocat_under_the_placed_object():
+    """Two marker children become an ALTLOCAT child of the object, numbered in order.
+
+    The chunk belongs to the object: `add_newsimpleobject` looks it up there
+    (`Objsetup.cpp:2181`). A single marker writes nothing, because the engine
+    returns before reading a list shorter than two (`:358`), and the marker's
+    own position is what reaches the file -- the object's is replaced at load.
+    """
+    _ensure_alt_properties()
+    placeables = load_package_module("placeables")
+    owner = _cubes_at([(0.0, 0.0, 0.0)])[0]
+    owner.rif_object_type = "SIMPLE_OBJECT"
+    owner.rif_alt_group = 2
+
+    # Names decide the order, and the second one is deliberately "Alt 10": a
+    # plain string sort would put it before "Alt 2" and the roll would index a
+    # list the author did not see in that order.
+    for x, name in ((4.0, "Alt 2"), (-6.0, "Alt 10")):
+        marker = bpy.data.objects.new(name, None)
+        marker[placeables.PLACEABLE_PROP] = placeables.KIND_ALT_LOCATION
+        bpy.context.collection.objects.link(marker)
+        marker.parent = owner
+        marker.matrix_parent_inverse.identity()
+        marker.location = (x, 1.0, 0.5)
+    bpy.context.view_layer.update()
+
+    data = build_rif_level([owner], "lvl")
+    payload = _chunk_payload(data, "ALTLOCAT")
+    assert payload, "the object did not write ALTLOCAT"
+    group, spare2, count = struct.unpack_from("<3i", payload, 0)
+    assert (group, spare2, count) == (2, 0, 2), (group, spare2, count)
+    # Blender (x, y, z) becomes RIF (x, -z, y) in millimetres.
+    first = struct.unpack_from("<3i", payload, 12)
+    second = struct.unpack_from("<3i", payload, 12 + 36)
+    assert first == (4000, -500, 1000), first
+    assert second == (-6000, -500, 1000), second
+    print(f"    2 lokalizacje: {first} i {second}")
+
+    # One marker is written as nothing at all: the engine ignores such a list.
+    bpy.data.objects.remove(bpy.data.objects["Alt 2"], do_unlink=True)
+    bpy.context.view_layer.update()
+    assert not _chunk_payload(build_rif_level([owner], "lvl"), "ALTLOCAT"), \
+        "a single location must not write a chunk"
+    print("    1 lokalizacja: brak chunku")
+
+
+@test
+def test_alt_location_markers_are_not_reported_as_unexported():
+    """A marker is read by its parent, so it is not an object the export skipped.
+
+    Same trap the End Point had: missing from the "handled elsewhere" list, every
+    level with a marker warned about it.
+    """
+    import inspect as inspect_module
+
+    operators = load_operators()
+    source = inspect_module.getsource(operators._collect_spawns)
+    assert "placeables.KIND_ALT_LOCATION" in source, \
+        "the Alternate Location marker is not in the handled-elsewhere list"
+    print("    marker nie jest zglaszany jako niewyeksportowany")
+
+
+@test
+def test_two_markers_in_one_place_are_reported():
+    """A duplicate place is a warning, not an error: two outcomes collapse.
+
+    The engine picks an entry by index, so two entries at one spot make the roll
+    land in the same place twice and the list looks longer than it behaves.
+    Retail has 11 such pairs across its 399 chunks -- the level still loads -- so
+    the validator warns instead of refusing.
+    """
+    _ensure_alt_properties()
+    placeables = load_package_module("placeables")
+    operators = load_operators()
+    owner = _cubes_at([(0.0, 0.0, 0.0)])[0]
+    owner.rif_object_type = "SIMPLE_OBJECT"
+
+    for name, offset in (("Alt 1", (3.0, 0.0, 0.0)),
+                         ("Alt 2", (3.0, 0.0, 0.0)),
+                         ("Alt 3", (9.0, 0.0, 0.0))):
+        marker = bpy.data.objects.new(name, None)
+        marker[placeables.PLACEABLE_PROP] = placeables.KIND_ALT_LOCATION
+        bpy.context.collection.objects.link(marker)
+        marker.parent = owner
+        marker.matrix_parent_inverse.identity()
+        marker.location = offset
+    bpy.context.view_layer.update()
+
+    problems = operators._alt_location_problems(bpy.context, [owner])
+    duplicates = [text for text in problems if "same place" in text]
+    assert len(duplicates) == 1, problems
+    assert "'Alt 1'" in duplicates[0] and "'Alt 2'" in duplicates[0], duplicates[0]
+    print("    duplikat zgloszony:", duplicates[0][:60])
+
+    # Moving one of them apart clears the warning.
+    bpy.data.objects["Alt 2"].location = (3.0, 0.0, 4.0)
+    bpy.context.view_layer.update()
+    problems = operators._alt_location_problems(bpy.context, [owner])
+    assert not [text for text in problems if "same place" in text], problems
+    print("    po rozsunieciu: brak ostrzezenia")
+
+
+@test
+def test_alt_locations_are_offered_only_where_they_work():
+    """The panel promises the list only for the behaviours that read it.
+
+    `add_fan`, `add_newsimpleobject` and the rest take separate paths, and only
+    some pass the chunk on (`Objsetup.cpp:2083-3823`). A fan or a tracked object
+    would drop the list silently, so it is not offered there.
+    """
+    _ensure_alt_properties()
+    placeables = load_package_module("placeables")
+
+    plain = _cubes_at([(0.0, 0.0, 0.0)])[0]
+    plain.rif_object_type = "SIMPLE_OBJECT"
+    assert placeables.alt_locations_supported(plain), "a plain object lost its list"
+
+    plain.rif_module_fan = True
+    assert not placeables.alt_locations_supported(plain), "a fan offered the list"
+    plain.rif_module_fan = False
+
+    plain.rif_track_enabled = True
+    assert not placeables.alt_locations_supported(plain), \
+        "a tracked object offered the list"
+    plain.rif_track_enabled = False
+
+    plain.rif_module_plat_lift = True
+    assert not placeables.alt_locations_supported(plain), "a lift offered the list"
+    print("    zwykly obiekt: tak; fan, track, winda: nie")
+
+
+def _ensure_alt_properties():
+    """Give `bpy.types.Object` the alternate location fields the builder reads."""
+    if not hasattr(bpy.types.Object, "rif_alt_group"):
+        bpy.types.Object.rif_alt_group = bpy.props.IntProperty(default=0)
+    for name, default in (("rif_module_fan", False),
+                          ("rif_track_enabled", False),
+                          ("rif_module_plat_lift", False),
+                          ("rif_placed_switch", False)):
+        if not hasattr(bpy.types.Object, name):
+            setattr(bpy.types.Object, name,
+                    bpy.props.BoolProperty(default=default))
 
 
 if __name__ == "__main__":
