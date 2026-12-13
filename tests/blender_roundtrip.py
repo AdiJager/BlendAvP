@@ -4736,6 +4736,40 @@ def run_all():
 
 
 @test
+def test_auto_and_link_modules_drop_rows_that_name_nothing():
+    """Both linking operators clean the list of names that no longer exist.
+
+    A link is a name, not a pointer, so a renamed or deleted module leaves a row
+    that the engine drops without a word. An empty row is left alone: that is one
+    the author is in the middle of filling in.
+    """
+    import inspect
+
+    _ensure_alt_properties()
+    placeables = load_package_module("placeables")
+    operators = load_operators()
+
+    module = _cubes_at([(0.0, 0.0, 0.0)])[0]
+    neighbour = _cubes_at([(1.0, 0.0, 0.0)])[1] if False else None
+    for name in ("GoneForever", "", module.name):
+        link = module.rif_module_links.add()
+        link.target_name = name
+
+    removed = operators._prune_stale_links([module], {module.name})
+    left = [link.target_name for link in module.rif_module_links]
+    assert removed == 1, removed
+    assert left == ["", module.name], left
+    print("    usuniety tylko nieistniejacy wpis; pusty i istniejacy zostaly")
+
+    # The two buttons that fill a list both do the clean-up first.
+    for operator in (placeables.RIF_OT_module_link_auto,
+                     operators.RIF_OT_link_modules):
+        source = inspect.getsource(operator.execute)
+        assert "_prune_stale_links" in source, operator.bl_idname
+    print("    Auto i Link Modules wolaja czyszczenie")
+
+
+@test
 def test_autolink_ignores_a_simple_object_and_a_fragment_piece():
     """Auto links modules only: a placed object and a fragment piece are not.
 

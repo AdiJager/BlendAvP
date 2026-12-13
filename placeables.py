@@ -388,11 +388,17 @@ class RIF_OT_module_link_auto(bpy.types.Operator):
 
     def execute(self, context):
         """Append one row per adjacent module and report what was found."""
-        from .operators import _is_module, _world_box
+        from .operators import _is_module, _prune_stale_links, _world_box
 
         obj = context.active_object
         if obj is None or not hasattr(obj, "rif_module_links"):
             return {"CANCELLED"}
+
+        # Auto is also the "tidy my list" button: a renamed or deleted module
+        # leaves a row that names nothing, and the engine drops it silently.
+        valid = {other.name for other in context.scene.objects
+                 if _is_module(other)}
+        removed = _prune_stale_links([obj], valid)
         box = _world_box(obj)
         if box is None:
             self.report({"WARNING"}, "This module has no geometry to measure")
@@ -427,9 +433,12 @@ class RIF_OT_module_link_auto(bpy.types.Operator):
             link = obj.rif_module_links.add()
             link.target_name = name
         if found:
-            self.report({"INFO"}, f"Linked {len(found)} adjacent module(s)")
+            message = f"Linked {len(found)} adjacent module(s)"
         else:
-            self.report({"INFO"}, "No adjacent module found")
+            message = "No adjacent module found"
+        if removed:
+            message += f", removed {removed} stale link(s)"
+        self.report({"INFO"}, message)
         return {"FINISHED"}
 
 

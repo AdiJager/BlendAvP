@@ -3039,6 +3039,29 @@ def _texture_anim_problems(context, objs):
     return problems
 
 
+def _prune_stale_links(objs, valid_names):
+    """Drop link rows that name nothing linkable, and return how many went.
+
+    A link is a name, not a pointer, precisely so the file can carry it -- which
+    means renaming or deleting a module leaves rows behind that the engine drops
+    without a word. The linking operators therefore clean up after themselves:
+    whoever presses Auto or Link Modules gets a list that only names modules that
+    exist. An empty row is left alone, because that is a row the author is in the
+    middle of filling in.
+    """
+    removed = 0
+    for obj in objs:
+        links = getattr(obj, "rif_module_links", None)
+        if links is None:
+            continue
+        for index in range(len(links) - 1, -1, -1):
+            name = (links[index].target_name or "").strip()
+            if name and name not in valid_names:
+                links.remove(index)
+                removed += 1
+    return removed
+
+
 def _module_meshes(objs):
     """Return only the objects that are modules.
 
@@ -3596,6 +3619,12 @@ class RIF_OT_link_modules(bpy.types.Operator):
                 if best:
                     seen_by[obj.name].add(best)
 
+        # Names that survive the clean-up: every module in the scene, not just
+        # the ones worth scanning -- a link to a door leaf or a morph target is
+        # legal even though the scan leaves it out.
+        valid = {obj.name for obj in _module_meshes(scene.objects)}
+        removed = _prune_stale_links(targets, valid)
+
         added = 0
         for obj in targets:
             known = {link.target_name for link in obj.rif_module_links}
@@ -3604,8 +3633,10 @@ class RIF_OT_link_modules(bpy.types.Operator):
                 link.target_name = name
                 added += 1
 
-        self.report({"INFO"},
-                    f"Scanned {len(targets)} modules, added {added} link(s)")
+        message = f"Scanned {len(targets)} modules, added {added} link(s)"
+        if removed:
+            message += f", removed {removed} stale link(s)"
+        self.report({"INFO"}, message)
         return {"FINISHED"}
 
 
