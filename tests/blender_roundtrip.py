@@ -536,6 +536,130 @@ def test_uv_roundtrip_is_lossless_at_edges():
 
 
 @test
+def test_a_door_module_is_not_floor_flipped():
+    """A door is a module, but it is not a room: its floor is left as authored.
+
+    A door panel moves; turning its lowest surface round would leave it drawn and
+    collided with from the wrong side the moment it swings open. The rule covers
+    modules, not doors.
+    """
+    _ensure_alt_properties()
+    _clear_scene()
+
+    def make_room(name):
+        """Return a room-sized box: side walls inward, floor still facing down."""
+        mesh = bpy.data.meshes.new(name)
+        half = 2.0
+        vertices = [(x * half, y * half, z * 0.25) for x in (-1, 1)
+                    for y in (-1, 1) for z in (-1, 1)]
+        faces = [(0, 1, 3, 2), (4, 6, 7, 5), (0, 4, 5, 1), (2, 3, 7, 6),
+                 (0, 2, 6, 4), (1, 5, 7, 3)]
+        mesh.from_pydata(vertices, [], faces)
+        mesh.update()
+        import bmesh
+        builder_mesh = bmesh.new()
+        builder_mesh.from_mesh(mesh)
+        sides = [face for face in builder_mesh.faces if abs(face.normal.z) < 0.5]
+        bmesh.ops.reverse_faces(builder_mesh, faces=sides)
+        builder_mesh.to_mesh(mesh)
+        builder_mesh.free()
+        mesh.update()
+        obj = bpy.data.objects.new(name, mesh)
+        bpy.context.collection.objects.link(obj)
+        return obj
+
+    def flipped_count(obj):
+        """Count exported polygons whose stored normal differs from Blender's."""
+        data = build_rif_level([obj], "lvl")
+        shapes = [start for kind, start, end in _walk_chunks(data)
+                  if kind == "REBSHAPE"]
+        inside = {name: (begin, finish) for name, begin, finish
+                  in _walk_chunks(data, shapes[0], len(data))}
+        poly_start = inside["SHPPOLYS"][0]
+        normal_begin = inside["SHPPNORM"][0]
+        count = 0
+        polygon = 0
+        offset = poly_start
+        while offset < inside["SHPPOLYS"][1] - 35:
+            _type, normal_index, _flags, _colour = struct.unpack_from(
+                "<iiIi", data, offset)
+            stored = struct.unpack_from("<3f", data,
+                                        normal_begin + normal_index * 12)
+            source_normal = obj.data.polygons[polygon].normal
+            expected = blender_to_rif_axis(source_normal.x, source_normal.y,
+                                           source_normal.z)
+            dot = sum(stored[axis] * expected[axis] for axis in range(3))
+            if dot < 0.0:
+                count += 1
+            polygon += 1
+            offset += 36
+        return count
+
+    if not hasattr(bpy.types.Object, "rif_module_door"):
+        bpy.types.Object.rif_module_door = bpy.props.BoolProperty(default=False)
+    door = make_room("Door")
+    door.rif_module_door = True
+    bpy.context.view_layer.update()
+    assert flipped_count(door) == 0, "a door must not be floor-flipped"
+
+    plain = make_room("Room")
+    bpy.context.view_layer.update()
+    assert flipped_count(plain) >= 1, "a room's floor still has to be turned up"
+    print("    drzwi bez odwracania, pokoj z odwrocona podloga")
+
+
+@test
+def test_a_solid_prop_keeps_its_bottom_face_down():
+    """A lift is a solid, not a room: its own bottom faces down for a reason.
+
+    The floor fix turns the lowest surface of a room up so the player can walk on
+    it. Applied to a platform it turned the top face down and the bottom face up,
+    which is why the lift showed its normals reversed. A shell whose faces point
+    inward encloses a room; one whose faces point outward is solid.
+    """
+    from rif.builder import _extract_geometry
+
+    obj = _cubes_at([(0.0, 0.0, 0.0)])[0]
+    mesh = obj.data
+    for vertex in mesh.vertices:
+        vertex.co.x *= 4.0
+        vertex.co.y *= 4.0
+        vertex.co.z *= 0.5
+    mesh.update()
+
+    def mismatches(source_mesh):
+        """Count polygons whose exported normal differs from Blender's."""
+        result = _extract_geometry(source_mesh, [0], flip_floors=True)
+        exported = result[3]
+        count = 0
+        for polygon, normal in zip(source_mesh.polygons, exported):
+            blender = polygon.normal
+            # Blender (x, y, z) -> RIF (x, -z, y), per the exporter's axis rule.
+            expected = (blender.x, -blender.z, blender.y)
+            dot = sum(expected[axis] * normal[axis] for axis in range(3))
+            if dot < 0.0:
+                count += 1
+        return count
+
+    assert mismatches(mesh) == 0, "a solid box must not have any face turned round"
+
+    # The same box as a room: its walls point inward (as a room's do) while the
+    # lowest surface still faces down, which is exactly Medical's floor. That one
+    # face must come out facing up.
+    import bmesh
+
+    builder_mesh = bmesh.new()
+    builder_mesh.from_mesh(mesh)
+    sides = [face for face in builder_mesh.faces if abs(face.normal.z) < 0.5]
+    bmesh.ops.reverse_faces(builder_mesh, faces=sides)
+    builder_mesh.to_mesh(mesh)
+    builder_mesh.free()
+    mesh.update()
+    assert mismatches(mesh) >= 1, "a room's floor was left facing down"
+    print("    solid bez zmian, pokoj z podloga odwrocona")
+
+
+@test
 def test_uv_flips_v_for_the_engine():
     """Blender's bottom row (v=0) becomes the engine's last row, not its first.
 

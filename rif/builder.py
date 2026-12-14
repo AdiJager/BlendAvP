@@ -706,12 +706,16 @@ def build_rif_level(objects, level_name, texture_paths=None, texture_sizes=None,
             # angle, which is what made the model face the wrong way.
             matrix=(_scale_matrix(obj) if as_placed
                     else _rotation_scale_matrix(obj)),
-            # Only a module gets its floor turned round: a placed object is not a
-            # room, and its lowest surface may legitimately face anywhere. The
-            # engine rejects a polygon whose normal points along the direction of
-            # travel (`Dynamics.c:4449-4450`), so a floor wound downward is a
+            # Only a module gets its floor turned round, and only one that is not
+            # a door: a placed object is not a room and its lowest surface may
+            # legitimately face anywhere, while a door leaf moves and is blended
+            # into its frame -- turning its surfaces would leave the panel drawn
+            # and collided with from the wrong side the moment it swings open.
+            # The engine rejects a polygon whose normal points along the direction
+            # of travel (`Dynamics.c:4449-4450`), so a floor wound downward is a
             # floor the player falls through.
-            flip_floors=True,
+            flip_floors=(not as_placed
+                         and not getattr(obj, "rif_module_door", False)),
             slot_sizes=_slot_sizes_for(slot_bitmaps, texture_paths,
                                        texture_sizes),
         )
@@ -2574,6 +2578,27 @@ def _extract_geometry(mesh, slot_bitmaps, matrix=None, slot_flags=None,
             n = normal_matrix @ n
             n.normalize()
         vert_normals.append(blender_to_rif_axis(n.x, n.y, n.z))
+
+    if flip_floors:
+        # Only a room's lowest surface is a floor. The caller has already limited
+        # this to modules that are not doors; the winding test below is the second
+        # guard. A solid prop -- a lift platform is one -- has its underside facing
+        # down because that IS the underside:
+        # flipping it turned the platform's top face downward and its bottom face
+        # upward, so it was drawn and collided with from the wrong side. The
+        # winding says which of the two it is: a shell whose faces point inward
+        # encloses the room, one whose faces point outward is a solid.
+        enclosed = 0.0
+        for polygon in mesh.polygons:
+            corners = [verts_int[index] for index in polygon.vertices]
+            for corner in range(1, len(corners) - 1):
+                first, second, third = corners[0], corners[corner], corners[corner + 1]
+                enclosed += (
+                    first[0] * (second[1] * third[2] - second[2] * third[1])
+                    - first[1] * (second[0] * third[2] - second[2] * third[0])
+                    + first[2] * (second[0] * third[1] - second[1] * third[0])) / 6.0
+        if enclosed > 0.0:
+            flip_floors = False
 
     uv_layer = mesh.uv_layers.active
     shape_bounds = _compute_bounds(verts_int)
