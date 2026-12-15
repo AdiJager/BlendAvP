@@ -536,6 +536,59 @@ def test_uv_roundtrip_is_lossless_at_edges():
 
 
 @test
+def test_a_module_whose_origin_is_not_at_zero_is_reported():
+    """A module's origin has to be the world origin, or the export can change.
+
+    Millimetre rounding is relative to the object origin, so moving a module's
+    pivot relocates its vertices by up to a millimetre in the file -- enough to
+    flip the quad planarity threshold and the auto-link box test. Doors keep
+    their own origin because the leaf pivots on it.
+    """
+    _ensure_alt_properties()
+    operators = load_operators()
+
+    if not hasattr(bpy.types.Object, "rif_module_door"):
+        bpy.types.Object.rif_module_door = bpy.props.BoolProperty(default=False)
+
+    at_zero, away, door = _cubes_at([(0.0, 0.0, 0.0), (4.0, 0.0, 0.0), (8.0, 0.0, 0.0)])
+    door.rif_module_door = True
+    bpy.context.view_layer.update()
+
+    problems = operators._origin_problems(bpy.context, [at_zero, away, door])
+    text = " ".join(problems)
+    assert away.name in text, problems
+    assert at_zero.name not in text, problems
+    assert door.name not in text, problems
+    print("    modul z originem poza zerem zgloszony; zero i drzwi pomijane")
+
+
+@test
+def test_the_lift_does_not_offer_the_track_behavior_options():
+    """A platform lift ignores the track controller's options, so hide them.
+
+    `add_platlift` reads the first section's vertical travel and the sounds; the
+    loop / play-at-start / back-and-forth / smoothing flags belong to the track
+    controller, which the platform lift never sets up. Offering them on the lift
+    is a promise the engine does not keep.
+    """
+    import inspect
+
+    placeables = load_package_module("placeables")
+    source = inspect.getsource(placeables._draw_movement)
+    assert "rif_module_plat_lift" in source, "the lift check is gone"
+    assert source.count("rif_module_plat_lift") >= 2, "the seconds field is unguarded"
+    guard = source.index("rif_module_plat_lift")
+    behavior = source.index("rif_track_loop")
+    assert guard < behavior, "Behavior is drawn before the lift guard"
+    # The per-section time is a track-controller setting too: the lift's speed
+    # is the fixed PLATFORMLIFT_SPEED, so the field is hidden with the rest.
+    seconds_guard = source.index("rif_module_plat_lift", source.index("rif_track_end"))
+    seconds = source.index("rif_track_seconds")
+    assert seconds_guard < seconds, "Seconds per section is drawn for the lift"
+    print("    opcje Behavior i Seconds per section rysowane tylko bez flagi windy")
+
+
+@test
 def test_a_door_module_is_not_floor_flipped():
     """A door is a module, but it is not a room: its floor is left as authored.
 

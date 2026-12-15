@@ -2888,6 +2888,36 @@ def _uv_problems(context, objs):
     return problems
 
 
+def _origin_problems(context, objs):
+    """Return one problem per module whose origin is not the world origin.
+
+    The exporter rounds every coordinate to whole millimetres relative to the
+    object origin (`meters_to_rif(local)`), so a module whose pivot has been
+    moved off the world origin comes out with vertices up to a millimetre away
+    from the same geometry with the origin at zero. That is enough to flip the
+    1 mm quad-planarity threshold and the box test behind auto-linked
+    visibility -- the level then exports different polygons and a different
+    VMDARRAY, and one of the two versions can crash the game. Retail modules
+    keep their origin at the world origin; only doors do not, because the leaf
+    pivots on it.
+    """
+    problems = []
+    for obj in _module_meshes(objs):
+        if getattr(obj, "rif_module_door", False):
+            continue
+        origin = obj.matrix_world.translation
+        if max(abs(origin.x), abs(origin.y), abs(origin.z)) <= 1e-6:
+            continue
+        problems.append(
+            f"{obj.name!r} is a module whose origin is "
+            f"({origin.x:.2f}, {origin.y:.2f}, {origin.z:.2f}) instead of the "
+            f"world origin. Millimetre rounding is relative to the origin, so "
+            f"a moved origin can flip quad splitting and auto-linked visibility; "
+            f"set it back with Object > Set Origin > Origin to 3D Cursor "
+            f"(3D cursor at 0,0,0)")
+    return problems
+
+
 def _negative_scale_problems(context, objs):
     """Return one problem per mirrored object, the ones with a det < 0 matrix.
 
@@ -3748,6 +3778,7 @@ class RIF_OT_validate_level(bpy.types.Operator):
         # so the export keeps turning the lowest surface up and the validator
         # stays quiet. Only the mirror rule below is deterministic.
         problems.extend(_negative_scale_problems(context, objs))
+        problems.extend(_origin_problems(context, objs))
         problems.extend(_uv_problems(context, objs))
         problems.extend(_texture_anim_problems(context, objs))
         problems.extend(_ai_cluster_problems(context, objs))

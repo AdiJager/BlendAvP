@@ -3453,7 +3453,11 @@ def _draw_movement(layout, obj):
         return
     inner = box.box()
     inner.prop(obj, "rif_track_end")
-    inner.prop(obj, "rif_track_seconds")
+    # The platform lift ignores the per-section time as well: its speed is the
+    # constant `PLATFORMLIFT_SPEED` (5000 mm/s, `bh_plift.h:51`), not a track
+    # setting. Hiding it keeps the panel honest about what the engine reads.
+    if not getattr(obj, "rif_module_plat_lift", False):
+        inner.prop(obj, "rif_track_seconds")
     if obj.rif_track_end is None:
         inner.label(text="No end point: the track stays put", icon="INFO")
     else:
@@ -3475,12 +3479,18 @@ def _draw_movement(layout, obj):
         hits = int(getattr(obj, "rif_integrity", 1))
         inner.label(text=f"Breaks after {hits} hit(s) while it moves",
                     icon="INFO")
-    flags = box.box()
-    flags.label(text="Behavior", icon="PLAY")
-    flags.prop(obj, "rif_track_loop")
-    flags.prop(obj, "rif_track_playing_at_start")
-    flags.prop(obj, "rif_track_loop_back_forth")
-    flags.prop(obj, "rif_track_smoothing")
+    # A platform lift does not run the track controller: `add_platlift` reads
+    # only `sections[0]`'s vertical travel and the sounds, and its own state
+    # machine moves the platform (`bh_plift.c:41-190`). Showing loop, play-at-
+    # start, back-and-forth and smoothing here would offer settings the engine
+    # never reads for this object.
+    if not getattr(obj, "rif_module_plat_lift", False):
+        flags = box.box()
+        flags.label(text="Behavior", icon="PLAY")
+        flags.prop(obj, "rif_track_loop")
+        flags.prop(obj, "rif_track_playing_at_start")
+        flags.prop(obj, "rif_track_loop_back_forth")
+        flags.prop(obj, "rif_track_smoothing")
     sound = box.box()
     sound.label(text="Sound", icon="SOUND")
     sound.prop(obj, "rif_track_sound_start")
