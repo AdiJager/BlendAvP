@@ -321,3 +321,274 @@ def parse_ilbm(data):
 def is_rim(data):
     """True when ``data`` looks like one of the game's RIM payloads."""
     return len(data) >= 12 and data[:4] == b"LIST" and data[8:12] == b"ILBM"
+
+
+# --------------------------------------------------------------- writing
+
+# A pixel is a hole when its alpha is below this; the game has only one
+# transparent colour and no per-pixel alpha, so partial alpha becomes solid.
+TRANSPARENT_ALPHA = 128
+
+# The first colours tried for the transparent key. Any colour absent from the
+# opaque palette works; a loud one makes a stale key obvious if it ever shows.
+_TRANSPARENT_CANDIDATES = (
+    (255, 0, 255), (0, 255, 255), (255, 255, 0), (255, 0, 0),
+    (0, 255, 0), (0, 0, 255), (255, 255, 255), (0, 0, 0),
+)
+
+
+def encode_packbits(raw):
+    """Pack a row with ByteRun1, the inverse of :func:`decode_packbits`."""
+    out = bytearray()
+    pos = 0
+    length = len(raw)
+    while pos < length:
+        run = 1
+        while run < 128 and pos + run < length and raw[pos + run] == raw[pos]:
+            run += 1
+        if run >= 2:
+            out.append(0x101 - run)
+            out.append(raw[pos])
+            pos += run
+            continue
+        start = pos
+        pos += 1
+        while pos < length and pos - start < 128:
+            if pos + 1 < length and raw[pos] == raw[pos + 1]:
+                break
+            pos += 1
+        out.append(pos - start - 1)
+        out += raw[start:pos]
+    return bytes(out)
+
+
+def _chunk(chunk_id, payload):
+    """Return an IFF chunk: id, big-endian length, payload, even padding."""
+    out = bytearray(chunk_id)
+    out += struct.pack(">I", len(payload))
+    out += payload
+    if len(payload) & 1:
+        out.append(0)
+    return bytes(out)
+
+
+def _plane_row(row, width, row_bytes, plane):
+    """Return one scanline of one bitplane, first pixel in the top bit."""
+    value = 0
+    for index in row:
+        value = (value << 1) | ((index >> plane) & 1)
+    value <<= row_bytes * 8 - width
+    return value.to_bytes(row_bytes, "big")
+
+
+def _free_colour(palette):
+    """Return an RGB tuple absent from the palette."""
+    used = set(palette)
+    for colour in _TRANSPARENT_CANDIDATES:
+        if colour not in used:
+            return colour
+    for red in range(256):
+        for green in range(256):
+            for blue in range(256):
+                colour = (red, green, blue)
+                if colour not in used:
+                    return colour
+    raise IffError("no colour left for the transparent key")
+
+
+def _median_cut(counts, limit):
+    """Return at most ``limit`` RGB colours by splitting the colour space."""
+    boxes = [[(code, count) for code, count in counts.items()]]
+    while len(boxes) < limit:
+        widest = None
+        widest_score = -1
+        for box_index, box in enumerate(boxes):
+            if len(box) < 2:
+                continue
+            spans = [max((code >> shift) & 0xFF for code, _ in box)
+                     - min((code >> shift) & 0xFF for code, _ in box)
+                     for shift in (16, 8, 0)]
+            score = max(spans) * sum(count for _, count in box)
+            if score > widest_score:
+                widest_score = score
+                widest = box_index
+        if widest is None:
+            break
+        box = boxes.pop(widest)
+        spans = [max((code >> shift) & 0xFF for code, _ in box)
+                 - min((code >> shift) & 0xFF for code, _ in box)
+                 for shift in (16, 8, 0)]
+        shift = (16, 8, 0)[spans.index(max(spans))]
+        box.sort(key=lambda item: (item[0] >> shift) & 0xFF)
+        total = sum(count for _, count in box)
+        running = 0
+        cut = 1
+        for position, (_, count) in enumerate(box):
+            running += count
+            cut = position + 1
+            if running * 2 >= total:
+                break
+        cut = min(max(cut, 1), len(box) - 1)
+        boxes.append(box[:cut])
+        boxes.append(box[cut:])
+    colours = []
+    for box in boxes:
+        total = sum(count for _, count in box)
+        colours.append(tuple(
+            int(round(sum(((code >> shift) & 0xFF) * count
+                          for code, count in box) / total))
+            for shift in (16, 8, 0)))
+    return colours
+
+
+def _nearest_map(codes, palette):
+    """Return ``{colour code: palette index}`` for the nearest palette colour."""
+    codes = list(codes)
+    try:
+        import numpy as np
+    except ImportError:
+        np = None
+    if np is not None and len(codes) > 64:
+        source = np.asarray([((code >> 16) & 0xFF, (code >> 8) & 0xFF,
+                              code & 0xFF) for code in codes], dtype=np.int32)
+        target = np.asarray(palette, dtype=np.int32)
+        result = {}
+        step = 4096
+        for start in range(0, len(codes), step):
+            part = source[start:start + step]
+            difference = (part[:, None, :] - target[None, :, :]).astype(np.int32)
+            nearest = (difference * difference).sum(axis=2).argmin(axis=1)
+            for code, index in zip(codes[start:start + step], nearest):
+                result[code] = int(index)
+        return result
+    result = {}
+    for code in codes:
+        red, green, blue = (code >> 16) & 0xFF, (code >> 8) & 0xFF, code & 0xFF
+        best = 0
+        best_distance = None
+        for index, (pr, pg, pb) in enumerate(palette):
+            distance = (red - pr) ** 2 + (green - pg) ** 2 + (blue - pb) ** 2
+            if best_distance is None or distance < best_distance:
+                best_distance = distance
+                best = index
+                if distance == 0:
+                    break
+        result[code] = best
+    return result
+
+
+def quantise_rgba(rgba, width, height):
+    """Return ``(indices, palette, transparent_index)`` for RGBA8 pixels.
+
+    Pixels are top row first. A pixel with alpha below :data:`TRANSPARENT_ALPHA`
+    becomes the transparent key; the key gets a palette colour no opaque pixel
+    uses, because the engine compares colours, not indices, when it masks.
+    At most 256 colours survive: 255 opaque plus the key when there is one.
+    """
+    if len(rgba) != width * height * 4:
+        raise IffError(f"{width}x{height} RGBA needs {width * height * 4} "
+                       f"bytes, got {len(rgba)}")
+    counts = {}
+    transparent = False
+    for offset in range(0, len(rgba), 4):
+        if rgba[offset + 3] < TRANSPARENT_ALPHA:
+            transparent = True
+            continue
+        code = (rgba[offset] << 16) | (rgba[offset + 1] << 8) | rgba[offset + 2]
+        counts[code] = counts.get(code, 0) + 1
+
+    limit = 255 if transparent else 256
+    if len(counts) <= limit:
+        palette = [(code >> 16, (code >> 8) & 0xFF, code & 0xFF)
+                   for code in counts]
+        mapping = {code: index for index, code in enumerate(counts)}
+    else:
+        palette = _median_cut(counts, limit)
+        # Two boxes can round to the same mean colour; keep one of them, since
+        # a duplicate would make the transparent key ambiguous.
+        unique = []
+        seen = set()
+        for colour in palette:
+            if colour not in seen:
+                seen.add(colour)
+                unique.append(colour)
+        palette = unique
+        mapping = _nearest_map(counts, palette)
+
+    if transparent:
+        palette = [_free_colour(palette)] + palette
+        transparent_index = 0
+        shift = 1
+    else:
+        transparent_index = None
+        shift = 0
+
+    indices = bytearray(width * height)
+    for position in range(width * height):
+        offset = position * 4
+        if transparent and rgba[offset + 3] < TRANSPARENT_ALPHA:
+            indices[position] = 0
+        else:
+            code = (rgba[offset] << 16) | (rgba[offset + 1] << 8) \
+                | rgba[offset + 2]
+            indices[position] = mapping[code] + shift
+    return bytes(indices), palette, transparent_index
+
+
+def build_rim(width, height, indices, palette, transparent_index=None,
+              compress=True):
+    """Return the bytes of a ``.rim`` picture from indices and a palette."""
+    if width <= 0 or height <= 0:
+        raise IffError(f"degenerate size {width}x{height}")
+    if len(indices) != width * height:
+        raise IffError(f"{width}x{height} needs {width * height} indices, "
+                       f"got {len(indices)}")
+    if len(palette) > 256:
+        raise IffError(f"palette has {len(palette)} colours, at most 256 fit")
+    if transparent_index is not None and \
+            not 0 <= transparent_index < len(palette):
+        raise IffError(f"transparent index {transparent_index} is not in "
+                       f"a palette of {len(palette)} colours")
+    if transparent_index is not None:
+        key_colour = palette[transparent_index]
+        if sum(1 for colour in palette if colour == key_colour) > 1:
+            raise IffError("the transparent colour is also an opaque colour")
+    planes = max(1, (len(palette) - 1).bit_length())
+
+    masking = (MASKING_HAS_TRANSPARENT_COLOUR
+               if transparent_index is not None else MASKING_NONE)
+    bmhd = _BMHD.pack(
+        width, height, 0, 0, planes, masking,
+        COMPRESSION_PACKBITS if compress else COMPRESSION_NONE, 0,
+        transparent_index if transparent_index is not None else 0,
+        1, 1, width, height)
+
+    cmap = bytearray(3 * (1 << planes))
+    for index, (red, green, blue) in enumerate(palette):
+        cmap[index * 3:index * 3 + 3] = bytes((red, green, blue))
+
+    row_bytes = (width + 7) // 8
+    body = bytearray()
+    for y in range(height):
+        row = indices[y * width:(y + 1) * width]
+        for plane in range(planes):
+            line = _plane_row(row, width, row_bytes, plane)
+            body += encode_packbits(line) if compress else line
+
+    if transparent_index is not None:
+        red, green, blue = palette[transparent_index]
+        tran = bytes((6, 0, 0, 0, 0, red, green, blue))
+    else:
+        tran = bytes(8)
+    prop = b"ILBM" + _chunk(b"TRAN", tran)
+    form = (b"ILBM" + _chunk(b"BMHD", bmhd) + _chunk(b"CMAP", bytes(cmap))
+            + _chunk(b"BODY", bytes(body)))
+    return _chunk(b"LIST", b"ILBM" + _chunk(b"PROP", prop)
+                  + _chunk(b"FORM", form))
+
+
+def encode_rim(rgba, width, height, compress=True):
+    """Return the bytes of a ``.rim`` picture for top-down RGBA8 pixels."""
+    indices, palette, transparent_index = quantise_rgba(rgba, width, height)
+    return build_rim(width, height, indices, palette, transparent_index,
+                     compress)

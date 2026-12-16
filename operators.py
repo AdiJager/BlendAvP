@@ -4319,6 +4319,135 @@ class RIF_OT_show_directory(bpy.types.Operator):
         return {"FINISHED"}
 
 
+def _rim_image_rgba(image):
+    """Return (width, height, RGBA8 bytes, top row first) for a Blender image.
+
+    Blender keeps pixels in floats 0..1, bottom row first; a .rim stores 8-bit
+    channels, top row first. `foreach_get` fills the whole buffer in one call:
+    a Python loop over a 1024 x 1024 image is seconds of work.
+    """
+    width, height = image.size
+    if width <= 0 or height <= 0:
+        raise ValueError(f"{image.name!r} has no pixels ({width} x {height})")
+    count = width * height * 4
+    try:
+        import numpy as np
+    except ImportError:
+        np = None
+    if np is not None:
+        buffer = np.empty(count, dtype=np.float32)
+        image.pixels.foreach_get(buffer)
+        rows = np.flipud(buffer.reshape(height, width, 4))
+        pixels = np.round(np.clip(rows, 0.0, 1.0) * 255.0).astype(np.uint8)
+        return width, height, pixels.tobytes()
+    values = [0.0] * count
+    image.pixels.foreach_get(values)
+    out = bytearray(count)
+    for y in range(height):
+        source = (height - 1 - y) * width * 4
+        for index in range(width * 4):
+            value = values[source + index]
+            out[y * width * 4 + index] = int(
+                round(min(max(value, 0.0), 1.0) * 255.0))
+    return width, height, bytes(out)
+
+
+def _write_rim_image(image, filepath, compress=True):
+    """Write a Blender image to `filepath` as a .rim picture; return its bytes."""
+    from .rif import iff
+
+    width, height, rgba = _rim_image_rgba(image)
+    data = iff.encode_rim(rgba, width, height, compress=compress)
+    path = Path(filepath)
+    if not path.parent.exists():
+        path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data)
+    return data
+
+
+class RIF_OT_save_rim_image(bpy.types.Operator, ExportHelper):
+    """Save the image being edited as a .rim texture."""
+
+    bl_idname = "image.save_as_rim"
+    bl_label = "Save As RIM"
+    bl_description = (
+        "Save this image as a .rim picture: the game's own texture format. The "
+        "picture is reduced to at most 256 palette colours and its alpha "
+        "becomes one transparent colour key")
+
+    filename_ext = ".rim"
+    filter_glob: StringProperty(default="*.rim", options={"HIDDEN"})
+    image_name: StringProperty(name="Image", default="", options={"HIDDEN"})
+    compress: BoolProperty(
+        name="Compress",
+        description=(
+            "Store the bitplane rows with ByteRun1 (PackBits), which the "
+            "loader reads back"),
+        default=True)
+
+    @staticmethod
+    def _image(context):
+        """Return the image the operator is invoked on, or None."""
+        image = getattr(context, "edit_image", None)
+        if image is not None:
+            return image
+        space = getattr(context, "space_data", None)
+        return getattr(space, "image", None)
+
+    def invoke(self, context, event):
+        """Open the file browser beside the image being edited."""
+        import os
+
+        image = self._image(context)
+        if image is None:
+            self.report({"ERROR"},
+                        "No image to save: open one in the Image Editor")
+            return {"CANCELLED"}
+        self.image_name = image.name
+        if not self.filepath:
+            folder = ""
+            raw = getattr(image, "filepath", "") or ""
+            if raw:
+                folder = os.path.dirname(bpy.path.abspath(raw))
+            if not folder or not os.path.isdir(folder):
+                folder = os.path.dirname(bpy.data.filepath) if \
+                    bpy.data.filepath else ""
+            name = bpy.path.clean_name(image.name) + self.filename_ext
+            self.filepath = os.path.join(folder, name) if folder else name
+        context.window_manager.fileselect_add(self)
+        return {"RUNNING_MODAL"}
+
+    def execute(self, context):
+        """Write the image to `self.filepath` as a .rim picture."""
+        import os
+
+        image = bpy.data.images.get(self.image_name) if self.image_name else None
+        if image is None:
+            image = self._image(context)
+        if image is None:
+            self.report({"ERROR"},
+                        "No image to save: open one in the Image Editor")
+            return {"CANCELLED"}
+        filepath = self.filepath
+        if not filepath:
+            folder = os.path.dirname(bpy.data.filepath) if bpy.data.filepath \
+                else ""
+            name = bpy.path.clean_name(image.name) + self.filename_ext
+            filepath = os.path.join(folder, name) if folder else name
+        path = bpy.path.ensure_ext(filepath, self.filename_ext)
+        try:
+            data = _write_rim_image(image, path, self.compress)
+        except (OSError, ValueError) as error:
+            self.report({"ERROR"},
+                        f"{image.name!r} could not be saved as .rim: {error}")
+            return {"CANCELLED"}
+        width, height = image.size
+        self.report({"INFO"},
+                    f"Saved {os.path.basename(path)}: "
+                    f"{width} x {height}, {len(data)} bytes")
+        return {"FINISHED"}
+
+
 class RIF_MT_add_avp(bpy.types.Menu):
     """AvP submenu inside Object > Add."""
 
@@ -4369,6 +4498,16 @@ def _menu_func_export(self, context):
                          text="Aliens vs Predator RIF")
 
 
+def _menu_func_image_save_as_rim(self, context):
+    """Add Save As RIM to the Image Editor's Image menu."""
+    space = getattr(context, "space_data", None)
+    if getattr(space, "image", None) is None:
+        return
+    self.layout.separator()
+    self.layout.operator(RIF_OT_save_rim_image.bl_idname,
+                         text="Save As RIM (.rim)")
+
+
 _CLASSES = (
     RIF_LightSettings,
     RIF_AddonPreferences,
@@ -4382,6 +4521,7 @@ _CLASSES = (
     RIF_OT_show_directory,
     RIF_OT_link_modules,
     RIF_OT_validate_level,
+    RIF_OT_save_rim_image,
     RIF_MT_add_avp,
 )
 
@@ -4396,11 +4536,13 @@ def register():
         type=RIF_LightSettings)
     bpy.types.TOPBAR_MT_file_export.append(_menu_func_export)
     bpy.types.VIEW3D_MT_add.append(_menu_func_add)
+    bpy.types.IMAGE_MT_image.append(_menu_func_image_save_as_rim)
 
 
 def unregister():
     """Unregister everything registered by register()."""
     from . import placeables
+    bpy.types.IMAGE_MT_image.remove(_menu_func_image_save_as_rim)
     bpy.types.VIEW3D_MT_add.remove(_menu_func_add)
     bpy.types.TOPBAR_MT_file_export.remove(_menu_func_export)
     del bpy.types.Object.rif_light
