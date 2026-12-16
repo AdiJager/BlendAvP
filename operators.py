@@ -84,7 +84,7 @@ import bpy
 from bpy.props import (
     StringProperty, FloatProperty, IntProperty, EnumProperty, BoolProperty,
 )
-from bpy_extras.io_utils import ExportHelper
+from bpy_extras.io_utils import ExportHelper, ImportHelper
 from mathutils import Vector
 from .rif.builder import build_rif_bytes, build_rif_multi, build_rif_level
 from .rif.chunks.environment import (
@@ -4365,6 +4365,96 @@ def _write_rim_image(image, filepath, compress=True):
     return data
 
 
+def _rim_image_pixels(image, width, height, rgba):
+    """Fill `image` with top-down RGBA8 bytes, in Blender's bottom-up order."""
+    count = width * height * 4
+    try:
+        import numpy as np
+    except ImportError:
+        np = None
+    if np is not None:
+        pixels = np.frombuffer(rgba, dtype=np.uint8).reshape(height, width, 4)
+        flipped = np.flipud(pixels).astype(np.float32) / 255.0
+        image.pixels.foreach_set(flipped.ravel())
+        return
+    values = [0.0] * count
+    for y in range(height):
+        source = (height - 1 - y) * width * 4
+        target = y * width * 4
+        for offset in range(width * 4):
+            values[target + offset] = rgba[source + offset] / 255.0
+    image.pixels.foreach_set(values)
+
+
+def _load_rim_image(filepath, name=None):
+    """Return a packed Blender image built from the .rim at `filepath`.
+
+    The picture is decoded by the add-on's own reader (`rif/iff.py`) and packed
+    into the .blend as PNG. Blender cannot load a .rim itself, and an unpacked
+    image loses its pixels on the next open; packing is what keeps the texture.
+    Raises `iff.IffError` when the reader cannot decode the picture.
+    """
+    from .rif import iff
+
+    path = Path(filepath)
+    picture = iff.parse_ilbm(path.read_bytes())
+    width, height = picture.width, picture.height
+    rgba = picture.rgba()
+    image = bpy.data.images.new(name or path.stem, width=width, height=height,
+                                alpha=True)
+    _rim_image_pixels(image, width, height, rgba)
+    # Do NOT touch colorspace_settings here: assigning it (even the same sRGB
+    # the new image already has) makes pack() a no-op and the image stays
+    # GENERATED, so the picture would be lost on the next open.
+    image.use_fake_user = True
+    image.pack()
+    image.update()
+    return image
+
+
+class RIF_OT_open_rim_image(bpy.types.Operator, ImportHelper):
+    """Open a .rim picture as an image in Blender."""
+
+    bl_idname = "image.open_rim"
+    bl_label = "Open RIM"
+    bl_description = (
+        "Open a .rim picture (the game's IFF ILBM texture format) as an image. "
+        "The picture is packed into the .blend as PNG, because Blender cannot "
+        "read .rim files on its own")
+
+    filename_ext = ".rim"
+    filter_glob: StringProperty(default="*.rim", options={"HIDDEN"})
+
+    def execute(self, context):
+        """Decode the .rim file and show the picture in the Image Editor."""
+        import os
+
+        from .rif import iff
+
+        filepath = self.filepath
+        if not filepath:
+            self.report({"ERROR"}, "No .rim file chosen")
+            return {"CANCELLED"}
+        try:
+            image = _load_rim_image(filepath)
+        except iff.IffError as error:
+            self.report({"ERROR"},
+                        f"Could not open {os.path.basename(filepath)} as .rim: "
+                        f"{error}")
+            return {"CANCELLED"}
+        except OSError as error:
+            self.report({"ERROR"},
+                        f"Could not read {os.path.basename(filepath)}: {error}")
+            return {"CANCELLED"}
+        space = getattr(context, "space_data", None)
+        if space is not None and hasattr(space, "image"):
+            space.image = image
+        self.report({"INFO"},
+                    f"Opened {os.path.basename(filepath)}: "
+                    f"{image.size[0]} x {image.size[1]}")
+        return {"FINISHED"}
+
+
 class RIF_OT_save_rim_image(bpy.types.Operator, ExportHelper):
     """Save the image being edited as a .rim texture."""
 
@@ -4498,12 +4588,14 @@ def _menu_func_export(self, context):
                          text="Aliens vs Predator RIF")
 
 
-def _menu_func_image_save_as_rim(self, context):
-    """Add Save As RIM to the Image Editor's Image menu."""
+def _menu_func_image_rim(self, context):
+    """Add Open RIM (and Save As RIM when a picture is shown) to Image > Image."""
+    self.layout.separator()
+    self.layout.operator(RIF_OT_open_rim_image.bl_idname,
+                         text="Open RIM (.rim)")
     space = getattr(context, "space_data", None)
     if getattr(space, "image", None) is None:
         return
-    self.layout.separator()
     self.layout.operator(RIF_OT_save_rim_image.bl_idname,
                          text="Save As RIM (.rim)")
 
@@ -4521,6 +4613,7 @@ _CLASSES = (
     RIF_OT_show_directory,
     RIF_OT_link_modules,
     RIF_OT_validate_level,
+    RIF_OT_open_rim_image,
     RIF_OT_save_rim_image,
     RIF_MT_add_avp,
 )
@@ -4536,13 +4629,13 @@ def register():
         type=RIF_LightSettings)
     bpy.types.TOPBAR_MT_file_export.append(_menu_func_export)
     bpy.types.VIEW3D_MT_add.append(_menu_func_add)
-    bpy.types.IMAGE_MT_image.append(_menu_func_image_save_as_rim)
+    bpy.types.IMAGE_MT_image.append(_menu_func_image_rim)
 
 
 def unregister():
     """Unregister everything registered by register()."""
     from . import placeables
-    bpy.types.IMAGE_MT_image.remove(_menu_func_image_save_as_rim)
+    bpy.types.IMAGE_MT_image.remove(_menu_func_image_rim)
     bpy.types.VIEW3D_MT_add.remove(_menu_func_add)
     bpy.types.TOPBAR_MT_file_export.remove(_menu_func_export)
     del bpy.types.Object.rif_light

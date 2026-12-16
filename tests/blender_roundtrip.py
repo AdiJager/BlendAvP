@@ -5699,6 +5699,90 @@ def test_save_rim_image_writes_the_picture_with_the_top_row_first():
     print("    zapis z obrazu: gorny wiersz pierwszy")
 
 
+@test
+def test_open_rim_image_roundtrip_and_packs_the_picture():
+    """Opening a .rim gives an image with the same pixels, packed for the .blend.
+
+    The picture is written by the add-on's own encoder and read back by the
+    operator's loader: the image must have the right size, keep the opaque
+    pixels and the holes, and be packed. Blender cannot read .rim itself, and
+    an unpacked image loses its pixels when the .blend is reopened.
+    """
+    from rif import iff
+
+    operators = load_operators()
+    width, height = 8, 4
+    source = bytearray(_rim_rgba(width, height, {(0, 0), (7, 3)}))
+    # The reader reports a hole as RGB (0, 0, 0) with alpha 0, so make the
+    # source holes black for an exact comparison.
+    for position in range(width * height):
+        if source[position * 4 + 3] < 128:
+            source[position * 4:position * 4 + 3] = bytes(3)
+    source = bytes(source)
+    path = Path(__file__).resolve().parent / "_rim_open_probe.rim"
+    path.write_bytes(iff.encode_rim(source, width, height, compress=True))
+    try:
+        image = operators._load_rim_image(str(path))
+        assert tuple(image.size) == (width, height), image.size
+        assert image.packed_file is not None, "not packed"
+        assert image.use_fake_user, "image would be dropped as an orphan"
+        buffer = [0.0] * (width * height * 4)
+        image.pixels.foreach_get(buffer)
+        got = bytearray(len(buffer))
+        for y in range(height):
+            source_row = (height - 1 - y) * width * 4
+            target_row = y * width * 4
+            for offset in range(width * 4):
+                got[source_row + offset] = int(
+                    round(buffer[target_row + offset] * 255.0))
+        assert bytes(got) == source, "pixels changed on the way through the image"
+        bpy.data.images.remove(image)
+    finally:
+        if path.exists():
+            path.unlink()
+    print("    open: obraz z .rim zgodny, spakowany, fake user")
+
+
+@test
+def test_open_rim_image_refuses_eleven_planes_with_a_readable_message():
+    """A picture the reader cannot decode fails with a sentence, not a crash.
+
+    The one retail texture with 11 bitplanes (gamersedition.rim) needs more
+    than the byte-wide palette index the reader holds; patching a valid file's
+    BMHD plane count proves that the loader refuses it and says why.
+    """
+    from rif import iff
+
+    operators = load_operators()
+    width, height = 4, 2
+    path = Path(__file__).resolve().parent / "_rim_open_bad.rim"
+    path.write_bytes(iff.encode_rim(_rim_rgba(width, height), width, height,
+                                    compress=False))
+    try:
+        data = bytearray(path.read_bytes())
+        bmhd = data.find(b"BMHD")
+        assert bmhd > 0, "BMHD not found in our own picture"
+        data[bmhd + 16] = 11       # the planes byte is 8 bytes into BMHD's payload
+        path.write_bytes(bytes(data))
+        assert bpy.data.images.get("_rim_open_bad") is None
+        try:
+            operators._load_rim_image(str(path))
+        except ValueError as error:
+            # IffError subclasses ValueError; the operator's module may hold
+            # its own copy of the reader, so catch the base class.
+            text = str(error)
+            assert "bitplane" in text.lower(), text
+            assert "11" in text, text
+        else:
+            raise AssertionError("an 11-bitplane picture was opened")
+        assert bpy.data.images.get("_rim_open_bad") is None, \
+            "a half-built image was left behind"
+    finally:
+        if path.exists():
+            path.unlink()
+    print("    open: 11 bitplanow odrzucone z czytelnym komunikatem")
+
+
 if __name__ == "__main__":
     ok = run_all()
     # sys.exit() crashes Blender when called from the Text Editor (operator
