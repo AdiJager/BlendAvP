@@ -1502,7 +1502,10 @@ def _film_number_problems(context):
     known = set(placeables.FILM_NUMBERS)
     problems = []
     seen = set()
-    for obj in bpy.data.objects:
+    # The open scene only: the .blend also holds the texture gallery and the
+    # shape gallery, whose messages belong to no level and must not be reported.
+    scene = getattr(context, "scene", None)
+    for obj in getattr(scene, "objects", ()) or ():
         if obj.get(placeables.PLACEABLE_PROP) != placeables.KIND_MESSAGE:
             continue
         settings = obj.rif_placeable
@@ -1522,18 +1525,41 @@ def _film_number_problems(context):
     return problems
 
 
+def _scene_materials(context):
+    """Return the materials the objects of the open scene use, once each.
+
+    A .blend carries more than the level: the texture gallery and the shape
+    gallery are scenes of their own, and their materials come from the unpacked
+    library with lower-case `graphics\\...` paths. Scanning `bpy.data.materials`
+    therefore reported screens no level uses. The validator has to look at what
+    the open scene actually draws, which is what gets exported.
+    """
+    scene = getattr(context, "scene", None)
+    materials = []
+    seen = set()
+    for obj in getattr(scene, "objects", ()) or ():
+        for slot in getattr(obj, "material_slots", ()) or ():
+            material = slot.material
+            if material is not None and material.name not in seen:
+                seen.add(material.name)
+                materials.append(material)
+    return materials
+
+
 def _fmv_case_problems(context):
     """Return a problem for every material that spells `FMVs` in another case.
 
     The engine's test is `strstr(ImageName, "FMVs")` (`smacker.c:129`), which is
     case-sensitive, while opening the file is not. A path with `fmvs` therefore
-    draws but never registers, and the screen stays a still picture.
+    draws but never registers, and the screen stays a still picture. Only the
+    materials of the open scene are inspected: the library and the galleries
+    live in scenes of their own and are not part of the level.
     """
     from .rif.texture_library import RIM_PATH_PROP
 
     problems = []
     seen = set()
-    for material in bpy.data.materials:
+    for material in _scene_materials(context):
         path = str(material.get(RIM_PATH_PROP) or "")
         if not path or "FMVs" in path:
             continue
@@ -3030,9 +3056,13 @@ def _virtual_switch_problems(context, objs=None):
                              KIND_SELF_DESTRUCT, PLACEABLE_PROP)
 
     problems = []
-    # Every object in the file by default, not the caller's meshes: a virtual switch is an
-    # empty, so a mesh-only walk would never see one.
-    for obj in (bpy.data.objects if objs is None else objs):
+    if objs is None:
+        # Every object of the open scene by default, not the caller's meshes: a
+        # virtual switch is an empty, so a mesh-only walk would never see one.
+        # Other scenes are not part of the level and are left alone.
+        scene = getattr(context, "scene", None)
+        objs = getattr(scene, "objects", ()) or ()
+    for obj in objs:
         kind = obj.get(PLACEABLE_PROP)
         if kind not in (KIND_AREA_SWITCH, KIND_MULTI_SWITCH):
             continue
@@ -3092,7 +3122,7 @@ def _texture_anim_problems(context, objs):
     problems = []
     animated = set()
 
-    for material in bpy.data.materials:
+    for material in _scene_materials(context):
         frames = getattr(material, "rif_anim_frames", None)
         if not frames:
             continue
