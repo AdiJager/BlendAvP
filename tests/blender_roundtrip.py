@@ -4075,7 +4075,7 @@ def test_validator_reports_a_single_module_level():
     _make_cube("Only")
 
     problems = operators._module_layout_problems(
-        list(bpy.context.scene.objects), None)
+        bpy.context, list(bpy.context.scene.objects), None)
     assert not problems, f"a lone module with no generator: {problems}"
     print("    sam modul, bez generatora: brak ostrzezen")
 
@@ -4091,7 +4091,7 @@ def test_validator_reports_single_module_with_a_generator():
     bpy.data.objects["Only"][placeables.PLACEABLE_PROP] = placeables.KIND_NPC
 
     problems = operators._module_layout_problems(
-        list(bpy.context.scene.objects), None)
+        bpy.context, list(bpy.context.scene.objects), None)
     assert problems, "a one-module level with a generator must be reported"
     assert "one module" in problems[0].lower(), problems[0]
     print(f"    walidator: {problems[0][:90]}")

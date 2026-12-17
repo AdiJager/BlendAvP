@@ -2661,17 +2661,16 @@ def _path_layout_problems(context, objs):
     return problems
 
 
-def _has_generators():
+def _has_generators(context):
     """True when the scene holds an NPC generator.
 
     A single-module level is exportable; what the caveat is about is generators
     that can never fire because their module is always visible. With no
     generator in the scene there is nothing to warn about.
     """
-    import bpy as _bpy
     from .placeables import KIND_NPC, PLACEABLE_PROP
 
-    scene = getattr(_bpy.context, "scene", None)
+    scene = getattr(context, "scene", None)
     for obj in getattr(scene, "objects", None) or ():
         if obj.get(PLACEABLE_PROP) == KIND_NPC:
             return True
@@ -3279,7 +3278,7 @@ def _visibility_link_problems(context, objs, hierarchy):
     return problems
 
 
-def _module_layout_problems(objs, hierarchy, visibility=None):
+def _module_layout_problems(context, objs, hierarchy, visibility=None):
     """Return a list of things wrong with the level's modules, worst first.
 
     One source of truth: the export warnings and the Validate Level command
@@ -3300,7 +3299,7 @@ def _module_layout_problems(objs, hierarchy, visibility=None):
         # matters when something has to spawn, so it is reported when the scene
         # actually holds a generator -- warning on every fresh scene that has one
         # module said "this is wrong" about work in progress.
-        if _has_generators():
+        if _has_generators(context):
             problems.append(
                 f"Only one module. The engine will not create an NPC while the "
                 f"generator's module is visible, and with a single module every "
@@ -3560,7 +3559,7 @@ def _report_layout(operator, context, objs, hierarchy, visibility=None):
     Covers modules and sound emitters both, from the same rule sets the Debug
     command reads, so the two can never disagree about what is wrong.
     """
-    for problem in _module_layout_problems(objs, hierarchy,
+    for problem in _module_layout_problems(context, objs, hierarchy,
                                           visibility):
         _report(operator, {"WARNING"}, problem)
     for problem in _sound_layout_problems(context):
@@ -3792,7 +3791,7 @@ class RIF_OT_validate_level(bpy.types.Operator):
         # export would write rather than assuming the Outliner was used.
         hierarchy = _build_hierarchy(objs, "OUTLINER")
         visibility = _visibility_links(objs, "LIST")
-        problems.extend(_module_layout_problems(objs, hierarchy,
+        problems.extend(_module_layout_problems(context, objs, hierarchy,
                                               visibility))
         problems.extend(_virtual_switch_problems(context))
         problems.extend(_integrity_problems(context, objs))
