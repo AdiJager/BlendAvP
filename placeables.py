@@ -151,7 +151,10 @@ KIND_SOUND = "SOUND"
 
 # Empty display type per kind: a generator is a point, a waypoint is a volume.
 DISPLAY_BY_KIND = {
-    KIND_PLAYER_START_SP: "ARROWS",
+    # The single-player start is a point with an orientation: it shares the
+    # single-arrow cone of the multiplayer spawn so both player markers read
+    # the same in the viewport (the developer asked for one look).
+    KIND_PLAYER_START_SP: "CONE",
     KIND_PLAYER_START_MP: "CONE",
     KIND_NPC: "SPHERE",
     KIND_DEFAULT_ENEMY: "SPHERE",
@@ -1599,7 +1602,7 @@ PLACEABLES = (
             "AVPSTART: where the campaign or single-player level begins. "
             "Carries a full orientation matrix, unlike the multiplayer spawn. "
             "Not required on a skirmish map."),
-        "EMPTY_ARROWS", CAT_PLAYER_START, KIND_PLAYER_START_SP,
+        "EMPTY_SINGLE_ARROW", CAT_PLAYER_START, KIND_PLAYER_START_SP,
         legacy_marker=PLAYER_START_MARKER),
     _PlaceableSpec(
         "player_start_mp", "Multiplayer Spawn", (

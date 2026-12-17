@@ -5783,6 +5783,28 @@ def test_open_rim_image_refuses_eleven_planes_with_a_readable_message():
     print("    open: 11 bitplanow odrzucone z czytelnym komunikatem")
 
 
+@test
+def test_single_player_gizmo_looks_like_the_multiplayer_spawn():
+    """The single-player start uses the same marker as a multiplayer spawn.
+
+    Both are player-start points and the developer asked for one look: the
+    viewport display (Empty display type, set from `display` when the menu
+    entry creates the object) and the menu icon must match the multiplayer
+    spawn's.
+    """
+    placeables = load_package_module("placeables")
+    specs = {spec.key: spec for spec in placeables.PLACEABLES}
+    single = specs["player_start_sp"]
+    multi = specs["player_start_mp"]
+    assert single.display == multi.display == "CONE", \
+        (single.display, multi.display)
+    assert single.icon == multi.icon == "EMPTY_SINGLE_ARROW", \
+        (single.icon, multi.icon)
+    assert placeables.DISPLAY_BY_KIND[placeables.KIND_PLAYER_START_SP] == \
+        placeables.DISPLAY_BY_KIND[placeables.KIND_PLAYER_START_MP]
+    print("    Single Player: CONE + EMPTY_SINGLE_ARROW jak Multiplayer Spawn")
+
+
 if __name__ == "__main__":
     ok = run_all()
     # sys.exit() crashes Blender when called from the Text Editor (operator
