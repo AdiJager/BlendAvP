@@ -2352,6 +2352,44 @@ def _addressable_objects(context):
             if obj.type == "MESH" or obj.get(PLACEABLE_PROP)}
 
 
+def _switch_linkable(context):
+    """Return {name: kind} for every object a linked-switch list may name.
+
+    The engine resolves each linked name through `FindSBWithName` and
+    dereferences the result without a check (`BH_LNKSW.C:42`), so the list may
+    hold switch strategies only: an Area Switch or a Multi Switch (a binary
+    switch, or a nested link switch when it has links of its own), or a lever's
+    binary switch. A name that matches nothing crashes the engine; a name that
+    matches a non-switch is ignored by the check. Both are left out of the
+    file, and the validator reports them instead.
+    """
+    from .placeables import KIND_AREA_SWITCH, KIND_MULTI_SWITCH, PLACEABLE_PROP
+
+    linkable = {}
+    scene = getattr(context, "scene", None)
+    for obj in getattr(scene, "objects", ()) or ():
+        kind = obj.get(PLACEABLE_PROP)
+        if kind in (KIND_AREA_SWITCH, KIND_MULTI_SWITCH):
+            linkable[obj.name] = kind
+        elif getattr(obj, "rif_placed_switch", False):
+            linkable[obj.name] = "LEVER"
+    return linkable
+
+
+def _collect_switch_links(obj, settings, linkable, level_name):
+    """Return the LinkedSwitches ids of one switch, leaving out bad rows."""
+    from .rif.chunks.trigger import target_id
+
+    links = []
+    for entry in settings.switch_links:
+        name = entry.link_name.strip()
+        kind = linkable.get(name)
+        if not name or name == obj.name or kind is None:
+            continue
+        links.append(target_id(level_name, name, kind))
+    return links
+
+
 def _collect_multi_switches(context, objs, level_name):
     """Return (switches, problems) for the scene's MultiSwitch objects.
 
@@ -2368,6 +2406,7 @@ def _collect_multi_switches(context, objs, level_name):
     from .rif.chunks.trigger import target_id
 
     addressable = _addressable_objects(context)
+    linkable = _switch_linkable(context)
 
     switches = []
     problems = []
@@ -2405,6 +2444,7 @@ def _collect_multi_switches(context, objs, level_name):
             time_seconds=(float(settings.switch_time)
                           if mode in TIMED_MODES else 0.0),
             rest_state=1 if settings.switch_rest_on else 0,
+            links=_collect_switch_links(obj, settings, linkable, level_name),
         ))
 
     return switches, problems
@@ -2427,6 +2467,7 @@ def _collect_area_switches(context, objs, level_name):
     from .rif.chunks.trigger import target_id
 
     addressable = _addressable_objects(context)
+    linkable = _switch_linkable(context)
 
     switches = []
     problems = []
@@ -2478,6 +2519,7 @@ def _collect_area_switches(context, objs, level_name):
             time_seconds=(float(settings.switch_time)
                           if mode in TIMED_MODES else 0.0),
             rest_state=1 if settings.switch_rest_on else 0,
+            links=_collect_switch_links(obj, settings, linkable, level_name),
         ))
 
     return switches, problems
@@ -3076,7 +3118,33 @@ def _virtual_switch_problems(context, objs=None):
                 f"exported twice. Clear Lever or change the placeable type")
             continue
 
-        if settings.switch_rest_on and settings.switch_mode == "1":
+        links = [entry.link_name.strip() for entry in settings.switch_links
+                 if entry.link_name.strip()]
+        if links:
+            # A link switch with links is a gate: its own state may start on
+            # (retail's `exitmultiswitch` does), and the linked switches decide
+            # when the targets fire.
+            linkable = _switch_linkable(context)
+            addressable = _addressable_objects(context)
+            for name in links:
+                if name == obj.name:
+                    problems.append(
+                        f"{obj.name!r} lists itself as a linked switch, so its "
+                        f"own state is the only condition it waits for")
+                elif name in linkable:
+                    continue
+                elif name in addressable:
+                    problems.append(
+                        f"{obj.name!r} waits for linked switch {name!r}, which "
+                        f"is not a switch. The engine only accepts Area "
+                        f"Switches, Multi Switches and Levers in that list")
+                else:
+                    problems.append(
+                        f"{obj.name!r} waits for linked switch {name!r}, and "
+                        f"no Area Switch, Multi Switch or Lever of this scene "
+                        f"has that name. The engine matches on an id derived "
+                        f"from the name, so nothing would ever turn it on")
+        if not links and settings.switch_rest_on and settings.switch_mode == "1":
             problems.append(
                 f"{obj.name!r} is an "
                 f"{'Area' if kind == KIND_AREA_SWITCH else 'Multi'} Switch that starts "

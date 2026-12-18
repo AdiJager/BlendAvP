@@ -26,6 +26,12 @@ What the fields mean, from the shipping data and the tools documentation:
     Targets     ObjectID plus a request. Request 0 is an off message and 1 is
                 an on message -- "(on)/(off) represent the form of message that
                 that switch will send to the target"
+    Links       the LinkedSwitches list. A switch carrying one stops being a
+                switch and becomes a LinkSwitch (`I_BehaviourLinkSwitch`): it
+                fires its targets only while it is itself on and *every* linked
+                switch is on. That is how retail gates a trigger on several
+                interactions at once, e.g. Genshd1's four levers
+                (`linktomessage09`) or Temple's four pipes (`linktoshutters`)
 """
 
 from __future__ import annotations
@@ -183,10 +189,15 @@ class MultiSwitch:
     685 of its 843 retail instances carry the default `size` of 1000 -- because
     nothing walks into it. Other switches drive it, which is how the game
     expresses "only do this when every condition is met".
+
+    With `links` it is loaded as a LinkSwitch (`Objsetup.cpp:1503-1509`): the
+    switch has to be on itself and every linked switch on before its targets
+    are sent, which is the AND gate behind the multi-interaction triggers.
     """
 
     def __init__(self, name, position, targets=(), mode=MODE_WAIT,
-                 time_seconds=0.0, rest_state=0, flags=DEFAULT_SWITCH_FLAGS):
+                 time_seconds=0.0, rest_state=0, flags=DEFAULT_SWITCH_FLAGS,
+                 links=()):
         self.name = str(name)
         self.position = tuple(int(v) for v in position)
         self.targets = list(targets)
@@ -194,6 +205,7 @@ class MultiSwitch:
         self.time_seconds = float(time_seconds)
         self.rest_state = int(rest_state)
         self.flags = int(flags)
+        self.links = list(links)
 
     def chunk(self):
         """Return the VIOBJECT to write into SPECLOBJ."""
@@ -204,7 +216,7 @@ class MultiSwitch:
             self.name,
             MultiSwitchStrategyChunk(
                 self.targets, self.mode, self.time_seconds, self.rest_state,
-                flags=self.flags),
+                flags=self.flags, links=self.links),
             location=self.position,
             size=DEFAULT_OBJECTIVE_SIZE,
         )
@@ -216,10 +228,15 @@ class AreaSwitch:
     `VirtualObjectChunk` carries it, the same as a death volume and a mission
     objective. The box is what the engine tests, so the object is measured
     rather than marked.
+
+    With `links` it is loaded as a LinkSwitch too: walking into the volume is
+    what turns the link switch itself on, and the targets fire once every
+    linked switch is on.
     """
 
     def __init__(self, name, low, high, targets=(), mode=MODE_WAIT,
-                 time_seconds=0.0, rest_state=0, flags=DEFAULT_SWITCH_FLAGS):
+                 time_seconds=0.0, rest_state=0, flags=DEFAULT_SWITCH_FLAGS,
+                 links=()):
         self.name = str(name)
         self.low = tuple(int(v) for v in low)
         self.high = tuple(int(v) for v in high)
@@ -228,6 +245,7 @@ class AreaSwitch:
         self.time_seconds = float(time_seconds)
         self.rest_state = int(rest_state)
         self.flags = int(flags)
+        self.links = list(links)
 
     def chunk(self):
         """Return the VIOBJECT to write into SPECLOBJ."""
@@ -239,7 +257,8 @@ class AreaSwitch:
             self.name,
             AreaSwitchStrategyChunk(
                 self.low, self.high, self.targets, self.mode,
-                self.time_seconds, self.rest_state, flags=self.flags),
+                self.time_seconds, self.rest_state, flags=self.flags,
+                links=self.links),
             location=centre,
             size=max(span, 1),
         )

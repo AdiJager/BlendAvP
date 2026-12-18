@@ -1969,9 +1969,10 @@ def test_placeable_properties_register_in_blender():
             f"{field} is declared as a string annotation, so Blender would "
             "skip it — remove `from __future__ import annotations`")
 
-    # The group carries a collection of switch targets, and Blender will not
-    # build it unless the target group is registered first.
+    # The group carries collections of switch targets and linked switches, and
+    # Blender will not build it unless both groups are registered first.
     bpy.utils.register_class(placeables.RIF_SwitchTarget)
+    bpy.utils.register_class(placeables.RIF_SwitchLink)
     bpy.utils.register_class(group)
     bpy.types.Object.rif_placeable = bpy.props.PointerProperty(type=group)
     holder = None
@@ -1999,6 +2000,7 @@ def test_placeable_properties_register_in_blender():
         del bpy.types.Object.rif_placeable
         bpy.utils.unregister_class(group)
         bpy.utils.unregister_class(placeables.RIF_SwitchTarget)
+        bpy.utils.unregister_class(placeables.RIF_SwitchLink)
 
 
 @test
@@ -2099,9 +2101,10 @@ def test_placeable_panel_draws_for_every_kind():
     panel = placeables.RIF_PT_placeable
     group = placeables.RIF_PlaceableSettings
 
-    # The group carries a collection of switch targets, and Blender will not
-    # build it unless the target group is registered first.
+    # The group carries collections of switch targets and linked switches, and
+    # Blender will not build it unless both groups are registered first.
     bpy.utils.register_class(placeables.RIF_SwitchTarget)
+    bpy.utils.register_class(placeables.RIF_SwitchLink)
     bpy.utils.register_class(group)
     bpy.types.Object.rif_placeable = bpy.props.PointerProperty(type=group)
     holder = None
@@ -2133,6 +2136,7 @@ def test_placeable_panel_draws_for_every_kind():
         del bpy.types.Object.rif_placeable
         bpy.utils.unregister_class(group)
         bpy.utils.unregister_class(placeables.RIF_SwitchTarget)
+        bpy.utils.unregister_class(placeables.RIF_SwitchLink)
 
 
 class _PanelHost:
@@ -2346,9 +2350,10 @@ def test_global_generator_panel_fields_reach_the_chunk():
     """
     placeables = load_package_module("placeables")
     group = placeables.RIF_PlaceableSettings
-    # The group carries a collection of switch targets, and Blender will not
-    # build it unless the target group is registered first.
+    # The group carries collections of switch targets and linked switches, and
+    # Blender will not build it unless both groups are registered first.
     bpy.utils.register_class(placeables.RIF_SwitchTarget)
+    bpy.utils.register_class(placeables.RIF_SwitchLink)
     bpy.utils.register_class(group)
     bpy.types.Object.rif_placeable = bpy.props.PointerProperty(type=group)
     holder = None
@@ -2401,6 +2406,7 @@ def test_global_generator_panel_fields_reach_the_chunk():
         del bpy.types.Object.rif_placeable
         bpy.utils.unregister_class(group)
         bpy.utils.unregister_class(placeables.RIF_SwitchTarget)
+        bpy.utils.unregister_class(placeables.RIF_SwitchLink)
 
 
 @test
@@ -2806,6 +2812,7 @@ def test_area_switch_can_target_a_lamp():
     placeables = load_package_module("placeables")
     group = placeables.RIF_PlaceableSettings
     bpy.utils.register_class(placeables.RIF_SwitchTarget)
+    bpy.utils.register_class(placeables.RIF_SwitchLink)
     bpy.utils.register_class(group)
     bpy.types.Object.rif_placeable = bpy.props.PointerProperty(type=group)
     try:
@@ -2921,7 +2928,7 @@ def test_both_switch_collectors_resolve_their_targets():
     """
     placeables = load_package_module("placeables")
     group = placeables.RIF_PlaceableSettings
-    for cls in (placeables.RIF_SwitchTarget, group):
+    for cls in (placeables.RIF_SwitchTarget, placeables.RIF_SwitchLink, group):
         if not cls.is_registered:
             bpy.utils.register_class(cls)
     bpy.types.Object.rif_placeable = bpy.props.PointerProperty(type=group)
@@ -3329,7 +3336,7 @@ def test_virtual_switch_rules_are_reported():
     _ensure_surface_properties()
     placeables = load_package_module("placeables")
     group = placeables.RIF_PlaceableSettings
-    for cls in (placeables.RIF_SwitchTarget, group):
+    for cls in (placeables.RIF_SwitchTarget, placeables.RIF_SwitchLink, group):
         if not cls.is_registered:
             bpy.utils.register_class(cls)
     bpy.types.Object.rif_placeable = bpy.props.PointerProperty(type=group)
@@ -5862,7 +5869,8 @@ def test_message_and_switch_checks_only_look_at_the_open_scene():
     """
     placeables = load_package_module("placeables")
     operators = load_operators()
-    for cls in (placeables.RIF_SwitchTarget, placeables.RIF_PlaceableSettings):
+    for cls in (placeables.RIF_SwitchTarget, placeables.RIF_SwitchLink,
+                placeables.RIF_PlaceableSettings):
         if not cls.is_registered:
             bpy.utils.register_class(cls)
     bpy.types.Object.rif_placeable = bpy.props.PointerProperty(
@@ -5921,6 +5929,69 @@ def test_message_and_switch_checks_only_look_at_the_open_scene():
         bpy.data.scenes.remove(other_scene)
         del bpy.types.Object.rif_placeable
     print("    film i virtual switch: tylko otwarta scena")
+
+
+@test
+def test_switch_links_are_written_as_linked_switches():
+    """A linked-switch list reaches the file as LinkedSwitches, real switches only.
+
+    Retail gates its multi-interaction triggers on a LinkSwitch: Genshd1's four
+    levers feed `linktomessage09`, Temple's four pipes feed `linktoshutters`.
+    The engine resolves every linked id with FindSBWithName and dereferences it
+    without a check (`BH_LNKSW.C:42`), so only Area/Multi Switches and Levers
+    may be named; anything else is left out of the file and reported.
+    """
+    import struct
+
+    placeables = load_package_module("placeables")
+    group = placeables.RIF_PlaceableSettings
+    for cls in (placeables.RIF_SwitchTarget, placeables.RIF_SwitchLink, group):
+        if not cls.is_registered:
+            bpy.utils.register_class(cls)
+    bpy.types.Object.rif_placeable = bpy.props.PointerProperty(type=group)
+    try:
+        gate, sensor, lamp = _cubes_at([
+            (0.0, 0.0, 0.0), (2.0, 0.0, 0.0), (4.0, 0.0, 0.0)])
+        gate.name = "Gate"
+        sensor.name = "Sensor"
+        lamp.name = "Lamp"
+        for obj, kind in ((gate, placeables.KIND_MULTI_SWITCH),
+                          (sensor, placeables.KIND_AREA_SWITCH)):
+            obj[placeables.PLACEABLE_PROP] = kind
+            obj.rif_placeable.kind = kind
+        # On at Rest + Wait is how retail builds a pure gate (`exitmultiswitch`),
+        # so that combination must not be reported when links are present.
+        sensor.rif_placeable.switch_rest_on = True
+        sensor.rif_placeable.switch_mode = "1"
+        sensor.rif_placeable.switch_links.add().link_name = "Lamp"
+        for name in ("Sensor", "Lamp", "Gone", "Gate"):
+            gate.rif_placeable.switch_links.add().link_name = name
+
+        operators = load_operators()
+        trigger = load_package_module("rif.chunks.trigger")
+        objs = operators._gather_meshes(bpy.context, False)
+        multi, _problems = operators._collect_multi_switches(
+            bpy.context, objs, "Bugout")
+        operators._collect_area_switches(bpy.context, objs, "Bugout")
+        collected = next(spec for spec in multi if spec.name == "Gate")
+        assert collected.links == [trigger.virtual_object_id("Sensor")], \
+            collected.links
+        payload = collected.chunk().children[1].payload()
+        ntargets = struct.unpack_from("<i", payload, 36)[0]
+        offset = 40 + ntargets * 12
+        assert struct.unpack_from("<i", payload, offset)[0] == 1, payload
+        assert payload[offset + 4:offset + 12] == \
+            trigger.virtual_object_id("Sensor")
+
+        problems = " ".join(operators._virtual_switch_problems(bpy.context))
+        assert "Lamp" in problems and "is not a switch" in problems, problems
+        assert "Gone" in problems and "no Area Switch" in problems, problems
+        assert "lists itself" in problems, problems
+        assert "starts on while in Wait mode" not in problems, problems
+        print("    linki: tylko prawdziwe przelaczniki trafiaja do pliku; "
+              "bledy w walidatorze")
+    finally:
+        del bpy.types.Object.rif_placeable
 
 
 if __name__ == "__main__":

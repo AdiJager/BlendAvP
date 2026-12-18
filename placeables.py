@@ -226,6 +226,44 @@ class RIF_OT_switch_target_remove(bpy.types.Operator):
         return {"FINISHED"}
 
 
+class RIF_OT_switch_link_add(bpy.types.Operator):
+    """Add a linked switch to the selected switch."""
+
+    bl_idname = "rif.switch_link_add"
+    bl_label = "Add linked switch"
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context):
+        """Append an empty linked-switch row to the active object's switch."""
+        obj = context.active_object
+        if obj is None or not hasattr(obj, "rif_placeable"):
+            return {"CANCELLED"}
+        links = obj.rif_placeable.switch_links
+        links.add()
+        obj.rif_placeable.switch_link_index = len(links) - 1
+        return {"FINISHED"}
+
+
+class RIF_OT_switch_link_remove(bpy.types.Operator):
+    """Remove the last linked switch from the selected switch."""
+
+    bl_idname = "rif.switch_link_remove"
+    bl_label = "Remove linked switch"
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context):
+        """Drop the last linked switch, so the panel and the file stay in step."""
+        obj = context.active_object
+        if obj is None or not hasattr(obj, "rif_placeable"):
+            return {"CANCELLED"}
+        links = obj.rif_placeable.switch_links
+        if not len(links):
+            return {"CANCELLED"}
+        links.remove(len(links) - 1)
+        obj.rif_placeable.switch_link_index = len(links) - 1
+        return {"FINISHED"}
+
+
 class RIF_ModuleLink(bpy.types.PropertyGroup):
     """One module this module is linked to, by name."""
 
@@ -489,6 +527,19 @@ class RIF_SwitchTarget(bpy.types.PropertyGroup):
             ("16", "off, code 8", "Off, with code 8"),
         ],
         default="1")
+
+
+class RIF_SwitchLink(bpy.types.PropertyGroup):
+    """One switch this switch waits for before firing its targets."""
+
+    link_name: bpy.props.StringProperty(
+        name="Switch",
+        description=(
+            "Name of a switch that must be on for this switch to fire -- an "
+            "Area Switch, a Multi Switch, or a Lever. It is the Blender "
+            "object's name, and renaming that object breaks the link, because "
+            "the engine matches on an id derived from the name"),
+        default="")
 
 
 # The four emitter types and the numbers retail uses for each, from a census
@@ -838,6 +889,8 @@ class RIF_PlaceableSettings(bpy.types.PropertyGroup):
         default=False)
     switch_targets: bpy.props.CollectionProperty(type=RIF_SwitchTarget)
     switch_target_index: bpy.props.IntProperty(default=-1)
+    switch_links: bpy.props.CollectionProperty(type=RIF_SwitchLink)
+    switch_link_index: bpy.props.IntProperty(default=-1)
     self_destruct_timer: bpy.props.IntProperty(
         name="Countdown (s)",
         description=(
@@ -4498,6 +4551,30 @@ class RIF_PT_placeable(bpy.types.Panel):
                 targets.label(text="A switch with no targets does nothing",
                               icon="INFO")
 
+            links = layout.box()
+            links.label(text="Linked Switches", icon="LINKED")
+            row = links.row(align=True)
+            row.operator("rif.switch_link_add", icon="ADD", text="Add")
+            row.operator("rif.switch_link_remove", icon="REMOVE",
+                         text="Remove")
+            for link in settings.switch_links:
+                row = links.row(align=True)
+                row.prop(link, "link_name", text="")
+            if settings.switch_links:
+                links.label(
+                    text=f"{len(settings.switch_links)} linked switch(es)",
+                    icon="INFO")
+                links.label(
+                    text="Fires only when on and every linked switch is on",
+                    icon="INFO")
+                links.label(
+                    text="Area/Multi Switches and Levers only",
+                    icon="INFO")
+            else:
+                links.label(
+                    text="Empty: an ordinary switch, nothing to wait for",
+                    icon="INFO")
+
         if kind == KIND_SELF_DESTRUCT:
             box = layout.box()
             box.label(text="Self Destruct", icon="ERROR")
@@ -4813,12 +4890,15 @@ CLASSES = (
     RIF_PT_module,
     # Before the settings that carry a collection of them.
     RIF_SwitchTarget,
+    RIF_SwitchLink,
     RIF_ModuleLink,
     RIF_OT_module_link_add,
     RIF_OT_module_link_auto,
     RIF_OT_module_link_remove,
     RIF_OT_switch_target_add,
     RIF_OT_switch_target_remove,
+    RIF_OT_switch_link_add,
+    RIF_OT_switch_link_remove,
     RIF_OT_alt_location_select,
     RIF_PlaceableSettings,
     RIF_PT_placeable,
