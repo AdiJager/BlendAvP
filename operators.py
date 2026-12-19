@@ -3126,11 +3126,11 @@ def _duplicate_location_problems(name, markers):
 def _virtual_switch_problems(context, objs=None):
     """Return problems for virtual switches that cannot do what their panel says.
 
-    `On at Rest` is the field the loader turns into the switch's starting state for a Multi
+    `Starts On` is the field the loader turns into the switch's starting state for a Multi
     or Area Switch (`Objsetup.cpp:1573`), and bit `0x1` in its flags is ignored -- unlike the
-    lever, where that bit is what `Starts On` writes (`:1478`). A volume-triggered switch
-    that starts on can never react, because a volume only sends `I_request_on`
-    (`bh_binsw.c:327`) and a switch already on ignores it (`:547-548`).
+    lever, where that bit is what writes the same starts-on state (`:1478`). A
+    volume-triggered switch that starts on can never react, because a volume only sends
+    `I_request_on` (`bh_binsw.c:327`) and a switch already on ignores it (`:547-548`).
 
     The Link Switch (61) is the opposite: its own state is forced on every frame
     (`BH_LNKSW.C:388-393`), so what matters is its single target. Its linked
@@ -3194,7 +3194,7 @@ def _virtual_switch_problems(context, objs=None):
                 f"{obj.name!r} is an "
                 f"{'Area' if kind == KIND_AREA_SWITCH else 'Multi'} Switch that starts "
                 f"on while in Wait mode. A switch that is already on ignores the first "
-                f"request, so nothing will ever trigger it -- set On at Rest off, or "
+                f"request, so nothing will ever trigger it -- set Starts On off, or "
                 f"use Toggle")
     return problems
 

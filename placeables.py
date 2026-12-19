@@ -485,11 +485,21 @@ class RIF_SwitchTarget(bpy.types.PropertyGroup):
              "Off, with code 1: a mission objective stops being visible, a "
              "message stops being armed"),
             ("4", "off, code 2", "Off, with code 2"),
+            ("13", "on, code 6",
+             "On, with code 6. A mission objective becomes possible but is not "
+             "completed -- send another on to complete it; a placed lamp "
+             "switches to strobe, and other targets behave as with code 0"),
+            ("12", "off, code 6",
+             "Off, with code 6. A mission objective and a placed lamp ignore it; "
+             "other targets treat it like plain off"),
             ("17", "on, code 8",
-             "On, with code 8. Vaults sends this from three of its multi "
-             "switches, so the code is real, but what it does depends on the "
-             "target and has not been traced for any of them"),
-            ("16", "off, code 8", "Off, with code 8"),
+             "On, with code 8. A placed lamp switches to flicker mode; "
+             "switches, kill volumes and self destructions ignore the code, "
+             "and a track does not start"),
+            ("16", "off, code 8",
+             "Off, with code 8. A placed lamp ignores this request -- a code "
+             "only changes the light's type, and only when it is turned on; "
+             "other targets treat it like plain off"),
         ],
         default="1")
 
@@ -834,10 +844,14 @@ class RIF_PlaceableSettings(bpy.types.PropertyGroup):
             "and Toggle"),
         default=2.0, min=0.0, max=600.0)
     switch_rest_on: bpy.props.BoolProperty(
-        name="On at Rest",
+        name="Starts On",
         description=(
-            "Where the switch sits before anything acts on it. Off in 689 of "
-            "the game's 690 switches"),
+            "Starts the level with this switch already on (the game's RestState). "
+            "Its targets get no 'on' message at load -- only switches that read "
+            "its state see it. In Wait, Timer and Time Delay a switch that is "
+            "already on ignores the first request: useful as an always-true "
+            "condition, but an Area Switch would never react to its volume -- "
+            "use Toggle or Time Delay (Autoexec) for that"),
         default=False)
     switch_targets: bpy.props.CollectionProperty(type=RIF_SwitchTarget)
     switch_target_index: bpy.props.IntProperty(default=-1)
@@ -2973,7 +2987,11 @@ bpy.types.Object.rif_switch_security = bpy.props.IntProperty(
 
 bpy.types.Object.rif_switch_starts_on = bpy.props.BoolProperty(
     name="Starts On",
-    description="The switch begins in its unusual state", default=False)
+    description=(
+        "Starts the level with the lever already on (BinSwitchFlag_StartsOn). "
+        "Its target gets no 'on' request at load. In Wait mode a lever that is "
+        "already on ignores its first activation"),
+    default=False)
 
 bpy.types.Object.rif_switch_off_same = bpy.props.BoolProperty(
     name="Second activation sends the same",
@@ -4561,16 +4579,16 @@ class RIF_PT_placeable(bpy.types.Panel):
             box.label(text="Needs a switch to complete it", icon="ERROR")
 
         if kind in (KIND_AREA_SWITCH, KIND_MULTI_SWITCH):
+            # The targets are what the switch is for, so they come first; the
+            # behavior is how it decides to send them.
+            _draw_switch_targets(layout, settings, kind)
+
             box = layout.box()
-            box.label(
-                text=("Area switch" if kind == KIND_AREA_SWITCH
-                      else "Multi switch"), icon="TRIA_RIGHT")
+            box.label(text="Behavior", icon="TIME")
             box.prop(settings, "switch_mode")
             if settings.switch_mode in ("0", "4", "5"):
                 box.prop(settings, "switch_time")
             box.prop(settings, "switch_rest_on")
-
-            _draw_switch_targets(layout, settings, kind)
 
         if kind == KIND_LINK_SWITCH:
             box = layout.box()

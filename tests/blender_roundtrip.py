@@ -3346,7 +3346,7 @@ def test_a_stale_autoexec_lever_is_written_as_time_delay():
 
 @test
 def test_virtual_switch_rules_are_reported():
-    """On at Rest in Wait mode can never fire, and a lever that is also a switch is doubled.
+    """Starts On in Wait mode can never fire, and a lever that is also a switch is doubled.
 
     A volume sends only `I_request_on` (`bh_binsw.c:327`) and a switch that starts on
     ignores it (`:547-548`), so the first combination is a dead trigger. The second writes
@@ -3381,7 +3381,7 @@ def test_virtual_switch_rules_are_reported():
         dead.rif_placeable.switch_rest_on = False
         rest = operators._virtual_switch_problems(bpy.context, [dead])
         assert not rest, rest
-        print("    dwie reguly: Wait + On at Rest, oraz dwoja strategia")
+        print("    dwie reguly: Wait + Starts On, oraz dwoja strategia")
     finally:
         del bpy.types.Object.rif_placeable
 
