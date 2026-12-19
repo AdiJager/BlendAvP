@@ -380,6 +380,7 @@ def build_rif_level(objects, level_name, texture_paths=None, texture_sizes=None,
                     mission_objective=None,
                     area_switches=None,
                     multi_switches=None,
+                    link_switches=None,
                     self_destructs=None,
                     messages=None,
                     particles=None) -> bytes:
@@ -947,6 +948,11 @@ def build_rif_level(objects, level_name, texture_paths=None, texture_sizes=None,
             switch.chunk() if hasattr(switch, "chunk") else switch)
 
     for switch in (area_switches or []):
+        speclobj_children.append(
+            switch.chunk() if hasattr(switch, "chunk") else switch)
+
+    # The gates that wait for several switches before firing (LinkSwitch, 61).
+    for switch in (link_switches or []):
         speclobj_children.append(
             switch.chunk() if hasattr(switch, "chunk") else switch)
 
@@ -1605,13 +1611,19 @@ def _placed_light_for(obj):
     if not getattr(obj, "rif_placed_light", False):
         return None
 
-    from .chunks.light import PlacedLightChunk, pack_colour
+    from .chunks.light import (PLACED_LIGHT_FLAG_ON,
+                               PLACED_LIGHT_FLAG_SWAP_COLOUR,
+                               PlacedLightChunk, pack_colour)
 
     up = getattr(obj, "rif_light_colour", (1.0, 1.0, 1.0))
     down = getattr(obj, "rif_light_off_colour", (0.0, 0.0, 0.0))
     flags = 0
     if getattr(obj, "rif_light_on_at_start", True):
-        flags |= 0x1
+        flags |= PLACED_LIGHT_FLAG_ON
+    if getattr(obj, "rif_light_swap_colour", False):
+        # SwapColourBright: on and off switch between the two colours instead of
+        # dimming to black (`bh_light.c:956-967`).
+        flags |= PLACED_LIGHT_FLAG_SWAP_COLOUR
     return PlacedLightChunk(
         brightness=getattr(obj, "rif_light_brightness", 1.0),
         range_mm=int(round(getattr(obj, "rif_light_range", 10.0) * 1000.0)),

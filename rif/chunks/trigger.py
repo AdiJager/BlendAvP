@@ -45,7 +45,7 @@ STRAT_DEATH_VOLUME = 77
 #: a message, a kill volume or another switch.
 VIRTUAL_TARGET_KINDS = frozenset({
     "MESSAGE", "DEATH_VOLUME", "MISSION_OBJECTIVE", "AREA_SWITCH",
-    "MULTI_SWITCH", "SELF_DESTRUCT",
+    "MULTI_SWITCH", "LINK_SWITCH", "SELF_DESTRUCT",
 })
 
 
@@ -53,7 +53,24 @@ def target_id(level_name, name, kind):
     """Return the id a switch target carries, by what the target is."""
     if kind in VIRTUAL_TARGET_KINDS:
         return virtual_object_id(name)
+    if kind == "SOUND":
+        return sound_id(name)
     return object_id(level_name, name)
+
+
+def sound_id(name):
+    """Return the ObjectID a placed sound emitter carries.
+
+    `Sound_Object_Chunk::CalculateID` hashes `snd_name` alone -- no level name,
+    unlike an object's id -- and zeroes the eighth byte (`SNDCHUNK.CPP:116-125`).
+    The engine resolves every switch target by that eight-byte id
+    (`FindSBWithName` / `NAME_ISEQUAL`, `STRATDEF.C:273-308`), so a sound target
+    written as an object id never matched and the sound ignored its requests.
+    Retail: 223 switch targets across 29 levels equal a sound's `md5(snd_name)`.
+    """
+    digest = bytearray(hashlib.md5(str(name).encode("latin-1")).digest())
+    digest[7] = 0
+    return bytes(digest[:8])
 
 
 def object_id(level_name, name):

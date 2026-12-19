@@ -545,6 +545,8 @@ class RIF_OT_export(bpy.types.Operator, ExportHelper):
                                                   level_name)[0],
                 multi_switches=_collect_multi_switches(context, objs,
                                                    level_name)[0],
+                link_switches=_collect_link_switches(context, objs,
+                                                     level_name)[0],
                 self_destructs=_collect_self_destructs(context, objs)[0],
                 messages=_collect_messages(context, objs)[0],
                 particles=_collect_particles(context, objs)[0],
@@ -1183,6 +1185,7 @@ def _collect_spawns(context, objs=None):
                       placeables.KIND_MISSION_OBJECTIVE,
                       placeables.KIND_AREA_SWITCH,
                       placeables.KIND_MULTI_SWITCH,
+                      placeables.KIND_LINK_SWITCH,
                       placeables.KIND_SELF_DESTRUCT,
                       placeables.KIND_MESSAGE,
                       placeables.KIND_PARTICLE_GENERATOR,
@@ -2352,42 +2355,19 @@ def _addressable_objects(context):
             if obj.type == "MESH" or obj.get(PLACEABLE_PROP)}
 
 
-def _switch_linkable(context):
-    """Return {name: kind} for every object a linked-switch list may name.
+def _collect_switch_links(context, gate, level_name):
+    """Return the LinkedSwitches ids of one gate, from the switches targeting it.
 
-    The engine resolves each linked name through `FindSBWithName` and
-    dereferences the result without a check (`BH_LNKSW.C:42`), so the list may
-    hold switch strategies only: an Area Switch or a Multi Switch (a binary
-    switch, or a nested link switch when it has links of its own), or a lever's
-    binary switch. A name that matches nothing crashes the engine; a name that
-    matches a non-switch is ignored by the check. Both are left out of the
-    file, and the validator reports them instead.
+    Retail sets the list the other way round: every switch that is a condition
+    sends its target at the Link Switch, and the engine's `LinkedSwitches` is
+    exactly that set (all 121 retail gates agree). Deriving it from the scene
+    means the artist wires one target per switch and a rename keeps working.
     """
-    from .placeables import KIND_AREA_SWITCH, KIND_MULTI_SWITCH, PLACEABLE_PROP
-
-    linkable = {}
-    scene = getattr(context, "scene", None)
-    for obj in getattr(scene, "objects", ()) or ():
-        kind = obj.get(PLACEABLE_PROP)
-        if kind in (KIND_AREA_SWITCH, KIND_MULTI_SWITCH):
-            linkable[obj.name] = kind
-        elif getattr(obj, "rif_placed_switch", False):
-            linkable[obj.name] = "LEVER"
-    return linkable
-
-
-def _collect_switch_links(obj, settings, linkable, level_name):
-    """Return the LinkedSwitches ids of one switch, leaving out bad rows."""
+    from .placeables import switch_contributors
     from .rif.chunks.trigger import target_id
 
-    links = []
-    for entry in settings.switch_links:
-        name = entry.link_name.strip()
-        kind = linkable.get(name)
-        if not name or name == obj.name or kind is None:
-            continue
-        links.append(target_id(level_name, name, kind))
-    return links
+    return [target_id(level_name, other.name, kind)
+            for other, kind in switch_contributors(gate, context)]
 
 
 def _collect_multi_switches(context, objs, level_name):
@@ -2406,7 +2386,6 @@ def _collect_multi_switches(context, objs, level_name):
     from .rif.chunks.trigger import target_id
 
     addressable = _addressable_objects(context)
-    linkable = _switch_linkable(context)
 
     switches = []
     problems = []
@@ -2444,7 +2423,6 @@ def _collect_multi_switches(context, objs, level_name):
             time_seconds=(float(settings.switch_time)
                           if mode in TIMED_MODES else 0.0),
             rest_state=1 if settings.switch_rest_on else 0,
-            links=_collect_switch_links(obj, settings, linkable, level_name),
         ))
 
     return switches, problems
@@ -2467,7 +2445,6 @@ def _collect_area_switches(context, objs, level_name):
     from .rif.chunks.trigger import target_id
 
     addressable = _addressable_objects(context)
-    linkable = _switch_linkable(context)
 
     switches = []
     problems = []
@@ -2519,7 +2496,69 @@ def _collect_area_switches(context, objs, level_name):
             time_seconds=(float(settings.switch_time)
                           if mode in TIMED_MODES else 0.0),
             rest_state=1 if settings.switch_rest_on else 0,
-            links=_collect_switch_links(obj, settings, linkable, level_name),
+        ))
+
+    return switches, problems
+
+
+def _collect_link_switches(context, objs, level_name):
+    """Return (link_switches, problems) for the scene's Link Switch objects.
+
+    The retail LinkSwitch (strategy 61) is a virtual object with no trigger of
+    its own: it carries one target and a list of switches, and fires the target
+    while every listed switch is on (`BH_LNKSW.C:28-70`). Its own state is
+    forced on by `switch_always_on` (`Objsetup.cpp:1263`), so the list is the
+    whole condition. Only the first target row is used -- the strategy has a
+    single `Target` (`Strachnk.hpp:425`).
+    """
+    from .placeables import KIND_LINK_SWITCH, PLACEABLE_PROP
+    from .rif.chunks.switch import LinkSwitch, SwitchTarget
+    from .rif.chunks.trigger import target_id
+
+    addressable = _addressable_objects(context)
+
+    switches = []
+    problems = []
+    for obj in sorted(context.scene.objects, key=lambda o: o.name):
+        if obj.get(PLACEABLE_PROP) != KIND_LINK_SWITCH:
+            continue
+        world = obj.matrix_world.translation
+        rif_position = blender_to_rif_axis(world.x, world.y, world.z)
+        position = tuple(int(round(v * 1000.0)) for v in rif_position)
+
+        settings = obj.rif_placeable
+        target = None
+        for index, entry in enumerate(settings.switch_targets):
+            name = entry.target_name.strip()
+            if index:
+                problems.append(
+                    f"Link Switch {obj.name!r} sends to one target only, so "
+                    f"its row {index + 1} is ignored")
+                continue
+            if not name:
+                problems.append(
+                    f"Link Switch {obj.name!r} has a target with no object "
+                    f"named, so there is nothing to send to")
+                continue
+            if name not in addressable:
+                problems.append(
+                    f"Link Switch {obj.name!r} sends to {name!r}, and no mesh "
+                    f"of this scene has that name. The engine matches on an id "
+                    f"derived from the name, so this target would never be found")
+            target = SwitchTarget(
+                target_id(level_name, name, addressable.get(name)),
+                int(entry.target_request))
+
+        if target is None:
+            # No target at all: a gate that would send nothing. The panel says
+            # so; writing the object would only add a switch the game never
+            # uses.
+            continue
+        switches.append(LinkSwitch(
+            name=obj.name,
+            position=position,
+            target=target,
+            links=_collect_switch_links(context, obj, level_name),
         ))
 
     return switches, problems
@@ -3092,9 +3131,14 @@ def _virtual_switch_problems(context, objs=None):
     lever, where that bit is what `Starts On` writes (`:1478`). A volume-triggered switch
     that starts on can never react, because a volume only sends `I_request_on`
     (`bh_binsw.c:327`) and a switch already on ignores it (`:547-548`).
+
+    The Link Switch (61) is the opposite: its own state is forced on every frame
+    (`BH_LNKSW.C:388-393`), so what matters is its single target. Its linked
+    switches are derived from the switches that target it (retail wires the gate
+    that way, all 121 of them), so there is no link list to go wrong here.
     """
-    from .placeables import (KIND_AREA_SWITCH, KIND_MULTI_SWITCH,
-                             KIND_SELF_DESTRUCT, PLACEABLE_PROP)
+    from .placeables import (KIND_AREA_SWITCH, KIND_LINK_SWITCH,
+                             KIND_MULTI_SWITCH, PLACEABLE_PROP)
 
     problems = []
     if objs is None:
@@ -3103,48 +3147,49 @@ def _virtual_switch_problems(context, objs=None):
         # Other scenes are not part of the level and are left alone.
         scene = getattr(context, "scene", None)
         objs = getattr(scene, "objects", ()) or ()
+    addressable = _addressable_objects(context)
     for obj in objs:
         kind = obj.get(PLACEABLE_PROP)
-        if kind not in (KIND_AREA_SWITCH, KIND_MULTI_SWITCH):
+        if kind not in (KIND_AREA_SWITCH, KIND_MULTI_SWITCH, KIND_LINK_SWITCH):
             continue
         settings = obj.rif_placeable
 
         if getattr(obj, "rif_placed_switch", False):
             # Two strategies for one object: the lever wins in the object loop and the
             # virtual switch is written again as a VIOBJECT of its own.
+            label = {KIND_AREA_SWITCH: "Area", KIND_MULTI_SWITCH: "Multi",
+                     KIND_LINK_SWITCH: "Link"}.get(kind, "virtual")
             problems.append(
-                f"{obj.name!r} is both a lever and an "
-                f"{'Area' if kind == KIND_AREA_SWITCH else 'Multi'} Switch, so it is "
+                f"{obj.name!r} is both a lever and a {label} Switch, so it is "
                 f"exported twice. Clear Lever or change the placeable type")
             continue
 
-        links = [entry.link_name.strip() for entry in settings.switch_links
-                 if entry.link_name.strip()]
-        if links:
-            # A link switch with links is a gate: its own state may start on
-            # (retail's `exitmultiswitch` does), and the linked switches decide
-            # when the targets fire.
-            linkable = _switch_linkable(context)
-            addressable = _addressable_objects(context)
-            for name in links:
-                if name == obj.name:
+        if kind == KIND_LINK_SWITCH:
+            rows = list(settings.switch_targets)
+            if len(rows) > 1:
+                problems.append(
+                    f"Link Switch {obj.name!r} sends to one target only, so "
+                    f"its row {len(rows)} and any after it are ignored")
+            for entry in rows[:1]:
+                name = entry.target_name.strip()
+                if not name:
                     problems.append(
-                        f"{obj.name!r} lists itself as a linked switch, so its "
-                        f"own state is the only condition it waits for")
-                elif name in linkable:
-                    continue
-                elif name in addressable:
+                        f"Link Switch {obj.name!r} has a target with no object "
+                        f"named, so there is nothing to send to")
+                elif name not in addressable:
                     problems.append(
-                        f"{obj.name!r} waits for linked switch {name!r}, which "
-                        f"is not a switch. The engine only accepts Area "
-                        f"Switches, Multi Switches and Levers in that list")
-                else:
+                        f"Link Switch {obj.name!r} sends to {name!r}, and no "
+                        f"mesh of this scene has that name. The engine matches "
+                        f"on an id derived from the name, so this target would "
+                        f"never be found")
+                elif name == obj.name:
                     problems.append(
-                        f"{obj.name!r} waits for linked switch {name!r}, and "
-                        f"no Area Switch, Multi Switch or Lever of this scene "
-                        f"has that name. The engine matches on an id derived "
-                        f"from the name, so nothing would ever turn it on")
-        if not links and settings.switch_rest_on and settings.switch_mode == "1":
+                        f"Link Switch {obj.name!r} sends its target to itself, "
+                        f"so opening the gate requests the gate and nothing "
+                        f"else happens")
+            continue
+
+        if settings.switch_rest_on and settings.switch_mode == "1":
             problems.append(
                 f"{obj.name!r} is an "
                 f"{'Area' if kind == KIND_AREA_SWITCH else 'Multi'} Switch that starts "

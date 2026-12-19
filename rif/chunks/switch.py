@@ -26,12 +26,14 @@ What the fields mean, from the shipping data and the tools documentation:
     Targets     ObjectID plus a request. Request 0 is an off message and 1 is
                 an on message -- "(on)/(off) represent the form of message that
                 that switch will send to the target"
-    Links       the LinkedSwitches list. A switch carrying one stops being a
-                switch and becomes a LinkSwitch (`I_BehaviourLinkSwitch`): it
-                fires its targets only while it is itself on and *every* linked
-                switch is on. That is how retail gates a trigger on several
-                interactions at once, e.g. Genshd1's four levers
-                (`linktomessage09`) or Temple's four pipes (`linktoshutters`)
+    Links       the LinkedSwitches list. Only the Link Switch (61) carries one:
+                it fires its target while *every* linked switch is on, which is
+                how retail gates a trigger on several interactions at once --
+                Genshd1's four levers (`linktomessage09`) or Temple's four
+                pipes (`linktoshutters`). A 66 or 68 with a non-zero list is
+                loaded as a LinkSwitch too (`Objsetup.cpp:1503-1509`), which
+                would take the switch's own state away from it, so those are
+                written with zero links
 """
 
 from __future__ import annotations
@@ -42,6 +44,7 @@ from ..chunk_writer import Chunk
 
 STRAT_MULTI_SWITCH = 66
 STRAT_AREA_SWITCH = 68
+STRAT_LINK_SWITCH = 61
 
 # Switch modes, as the shipping data sorts them. The documentation names five
 # (Timer, Time Delay, Time Delay Autoexec, Wait, Toggle) and retail's Mode
@@ -119,14 +122,13 @@ class MultiSwitchStrategyChunk(Chunk):
 
     def __init__(self, targets=(), mode=MODE_WAIT, time_seconds=0.0,
                  rest_state=0, security=0,
-                 flags=DEFAULT_SWITCH_FLAGS, links=()):
+                 flags=DEFAULT_SWITCH_FLAGS):
         self.targets = list(targets)
         self.mode = int(mode)
         self.time = int(round(float(time_seconds) * ONE_FIXED))
         self.rest_state = int(rest_state)
         self.security = int(security)
         self.flags = int(flags)
-        self.links = list(links)
         assert len(self.targets) <= MAX_TARGETS, len(self.targets)
 
     def payload(self) -> bytes:
@@ -142,9 +144,10 @@ class MultiSwitchStrategyChunk(Chunk):
         for target in self.targets:
             buf += target.pack()
 
-        buf += struct.pack("<i", len(self.links))
-        for link in self.links:
-            buf += bytes(link)
+        # `NumLinks` is always zero here: a 66 or 68 with links is loaded as a
+        # LinkSwitch and would leave this switch's own state without a trigger.
+        # The linked-switch list lives on the Link Switch (61) alone.
+        buf += struct.pack("<i", 0)
 
         # `pad1` was `UseRestStateAfter`; retail leaves it zero in all 690.
         # The flags go out unsigned: `SwitchUpdated` is `0x80000000`, which a
@@ -167,9 +170,9 @@ class AreaSwitchStrategyChunk(MultiSwitchStrategyChunk):
 
     def __init__(self, low, high, targets=(), mode=MODE_WAIT, time_seconds=0.0,
                  rest_state=0, security=0,
-                 flags=DEFAULT_SWITCH_FLAGS, links=()):
+                 flags=DEFAULT_SWITCH_FLAGS):
         super().__init__(targets, mode, time_seconds, rest_state, security,
-                         flags, links)
+                         flags)
         self.low = tuple(int(v) for v in low)
         self.high = tuple(int(v) for v in high)
 
@@ -189,15 +192,10 @@ class MultiSwitch:
     685 of its 843 retail instances carry the default `size` of 1000 -- because
     nothing walks into it. Other switches drive it, which is how the game
     expresses "only do this when every condition is met".
-
-    With `links` it is loaded as a LinkSwitch (`Objsetup.cpp:1503-1509`): the
-    switch has to be on itself and every linked switch on before its targets
-    are sent, which is the AND gate behind the multi-interaction triggers.
     """
 
     def __init__(self, name, position, targets=(), mode=MODE_WAIT,
-                 time_seconds=0.0, rest_state=0, flags=DEFAULT_SWITCH_FLAGS,
-                 links=()):
+                 time_seconds=0.0, rest_state=0, flags=DEFAULT_SWITCH_FLAGS):
         self.name = str(name)
         self.position = tuple(int(v) for v in position)
         self.targets = list(targets)
@@ -205,7 +203,6 @@ class MultiSwitch:
         self.time_seconds = float(time_seconds)
         self.rest_state = int(rest_state)
         self.flags = int(flags)
-        self.links = list(links)
 
     def chunk(self):
         """Return the VIOBJECT to write into SPECLOBJ."""
@@ -216,7 +213,7 @@ class MultiSwitch:
             self.name,
             MultiSwitchStrategyChunk(
                 self.targets, self.mode, self.time_seconds, self.rest_state,
-                flags=self.flags, links=self.links),
+                flags=self.flags),
             location=self.position,
             size=DEFAULT_OBJECTIVE_SIZE,
         )
@@ -228,15 +225,10 @@ class AreaSwitch:
     `VirtualObjectChunk` carries it, the same as a death volume and a mission
     objective. The box is what the engine tests, so the object is measured
     rather than marked.
-
-    With `links` it is loaded as a LinkSwitch too: walking into the volume is
-    what turns the link switch itself on, and the targets fire once every
-    linked switch is on.
     """
 
     def __init__(self, name, low, high, targets=(), mode=MODE_WAIT,
-                 time_seconds=0.0, rest_state=0, flags=DEFAULT_SWITCH_FLAGS,
-                 links=()):
+                 time_seconds=0.0, rest_state=0, flags=DEFAULT_SWITCH_FLAGS):
         self.name = str(name)
         self.low = tuple(int(v) for v in low)
         self.high = tuple(int(v) for v in high)
@@ -245,7 +237,6 @@ class AreaSwitch:
         self.time_seconds = float(time_seconds)
         self.rest_state = int(rest_state)
         self.flags = int(flags)
-        self.links = list(links)
 
     def chunk(self):
         """Return the VIOBJECT to write into SPECLOBJ."""
@@ -257,8 +248,79 @@ class AreaSwitch:
             self.name,
             AreaSwitchStrategyChunk(
                 self.low, self.high, self.targets, self.mode,
-                self.time_seconds, self.rest_state, flags=self.flags,
-                links=self.links),
+                self.time_seconds, self.rest_state, flags=self.flags),
             location=centre,
             size=max(span, 1),
+        )
+
+
+class LinkSwitchStrategyChunk(Chunk):
+    """AVPSTRAT — a 61: a gate that fires its target when every linked switch is on.
+
+    `StratLinkSwitch` (`Strachnk.hpp:442`) is a `BinSwitchStrategy` plus the
+    linked list: `flags`, `Mode`, `Time`, `Security`, ONE `Target`, then
+    `NumLinks` and the ids (`STRACHNK.CPP:906-949`). The loader turns it into
+    `I_BehaviourLinkSwitch` (`Objsetup.cpp:1209-1298`). On a virtual object
+    (no shape) it sets `switch_always_on`, so the gate's own state is forced on
+    every frame (`BH_LNKSW.C:388-393`) and only the linked switches decide when
+    the target fires.
+    """
+
+    identifier = "AVPSTRAT"
+    strategy_type = STRAT_LINK_SWITCH
+
+    def __init__(self, target, flags=0, mode=MODE_WAIT, time_seconds=0.0,
+                 security=0, links=()):
+        self.target = target
+        self.flags = int(flags)
+        self.mode = int(mode)
+        self.time = int(round(float(time_seconds) * ONE_FIXED))
+        self.security = int(security)
+        self.links = list(links)
+
+    def payload(self) -> bytes:
+        """Serialise the strategy, whose length depends on the link list."""
+        buf = bytearray()
+        buf += struct.pack("<2i", 0, 0)                     # index, spare2
+        buf += struct.pack("<i", self.strategy_type)
+        buf += struct.pack("<2i", 0, 0)                     # Type, ExtraData
+
+        buf += struct.pack("<4i", self.flags, self.mode, self.time,
+                           self.security)
+        buf += self.target.pack()
+
+        buf += struct.pack("<i", len(self.links))
+        for link in self.links:
+            buf += bytes(link)
+
+        return bytes(buf)
+
+
+class LinkSwitch:
+    """A virtual gate that fires its one target when every linked switch is on.
+
+    `VirtualObjectChunk` carries it, like a Multi Switch. The 61 record holds a
+    single target, so a gate with several destinations is several of these or
+    a Multi Switch on their far side. The gate itself has no trigger: on a
+    virtual object `switch_always_on` keeps it ready, and the linked switches
+    are the whole condition. The target fires while all of them are on and gets
+    the off request when one drops, unless the flags say otherwise.
+    """
+
+    def __init__(self, name, position, target, links=()):
+        self.name = str(name)
+        self.position = tuple(int(v) for v in position)
+        self.target = target
+        self.links = list(links)
+
+    def chunk(self):
+        """Return the VIOBJECT to write into SPECLOBJ."""
+        from .objective import DEFAULT_OBJECTIVE_SIZE
+        from .trigger import VirtualObjectChunk
+
+        return VirtualObjectChunk(
+            self.name,
+            LinkSwitchStrategyChunk(self.target, links=self.links),
+            location=self.position,
+            size=DEFAULT_OBJECTIVE_SIZE,
         )

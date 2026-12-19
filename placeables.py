@@ -143,6 +143,9 @@ KIND_DEATH_VOLUME = "DEATH_VOLUME"
 KIND_MISSION_OBJECTIVE = "MISSION_OBJECTIVE"
 KIND_AREA_SWITCH = "AREA_SWITCH"
 KIND_MULTI_SWITCH = "MULTI_SWITCH"
+# The retail LinkSwitch (strategy 61): a virtual gate that fires its one
+# target while every linked switch is on.
+KIND_LINK_SWITCH = "LINK_SWITCH"
 KIND_SELF_DESTRUCT = "SELF_DESTRUCT"
 KIND_MESSAGE = "MESSAGE"
 KIND_PARTICLE_GENERATOR = "PARTICLE_GENERATOR"
@@ -223,44 +226,6 @@ class RIF_OT_switch_target_remove(bpy.types.Operator):
             return {"CANCELLED"}
         targets.remove(len(targets) - 1)
         obj.rif_placeable.switch_target_index = len(targets) - 1
-        return {"FINISHED"}
-
-
-class RIF_OT_switch_link_add(bpy.types.Operator):
-    """Add a linked switch to the selected switch."""
-
-    bl_idname = "rif.switch_link_add"
-    bl_label = "Add linked switch"
-    bl_options = {"REGISTER", "UNDO"}
-
-    def execute(self, context):
-        """Append an empty linked-switch row to the active object's switch."""
-        obj = context.active_object
-        if obj is None or not hasattr(obj, "rif_placeable"):
-            return {"CANCELLED"}
-        links = obj.rif_placeable.switch_links
-        links.add()
-        obj.rif_placeable.switch_link_index = len(links) - 1
-        return {"FINISHED"}
-
-
-class RIF_OT_switch_link_remove(bpy.types.Operator):
-    """Remove the last linked switch from the selected switch."""
-
-    bl_idname = "rif.switch_link_remove"
-    bl_label = "Remove linked switch"
-    bl_options = {"REGISTER", "UNDO"}
-
-    def execute(self, context):
-        """Drop the last linked switch, so the panel and the file stay in step."""
-        obj = context.active_object
-        if obj is None or not hasattr(obj, "rif_placeable"):
-            return {"CANCELLED"}
-        links = obj.rif_placeable.switch_links
-        if not len(links):
-            return {"CANCELLED"}
-        links.remove(len(links) - 1)
-        obj.rif_placeable.switch_link_index = len(links) - 1
         return {"FINISHED"}
 
 
@@ -527,19 +492,6 @@ class RIF_SwitchTarget(bpy.types.PropertyGroup):
             ("16", "off, code 8", "Off, with code 8"),
         ],
         default="1")
-
-
-class RIF_SwitchLink(bpy.types.PropertyGroup):
-    """One switch this switch waits for before firing its targets."""
-
-    link_name: bpy.props.StringProperty(
-        name="Switch",
-        description=(
-            "Name of a switch that must be on for this switch to fire -- an "
-            "Area Switch, a Multi Switch, or a Lever. It is the Blender "
-            "object's name, and renaming that object breaks the link, because "
-            "the engine matches on an id derived from the name"),
-        default="")
 
 
 # The four emitter types and the numbers retail uses for each, from a census
@@ -889,8 +841,6 @@ class RIF_PlaceableSettings(bpy.types.PropertyGroup):
         default=False)
     switch_targets: bpy.props.CollectionProperty(type=RIF_SwitchTarget)
     switch_target_index: bpy.props.IntProperty(default=-1)
-    switch_links: bpy.props.CollectionProperty(type=RIF_SwitchLink)
-    switch_link_index: bpy.props.IntProperty(default=-1)
     self_destruct_timer: bpy.props.IntProperty(
         name="Countdown (s)",
         description=(
@@ -1791,6 +1741,16 @@ PLACEABLES = (
         "EMPTY_SINGLE_ARROW", CAT_GAMEPLAY, KIND_MULTI_SWITCH),
 
     _PlaceableSpec(
+        "link_switch", "Link Switch  (gate)", (
+            "A gate with no trigger of its own: it fires its target while "
+            "every linked switch is on, and sends it off again when one drops. "
+            "This is the retail LinkSwitch (strategy 61), a virtual object and "
+            "always ready -- how a level waits for several things to happen, "
+            "such as four levers before a message or four pipes before a "
+            "shutter"),
+        "EMPTY_SINGLE_ARROW", CAT_GAMEPLAY, KIND_LINK_SWITCH),
+
+    _PlaceableSpec(
         "self_destruct", "Self Destruct  (countdown)", (
             "Arms a countdown that destroys the level -- the escape sequence. A "
             "switch starts it, the same way a switch arms a kill volume, so "
@@ -2547,6 +2507,7 @@ class RIF_PT_module(bpy.types.Panel):
                 inner.prop(obj, "rif_light_range")
                 inner.prop(obj, "rif_light_colour")
                 inner.prop(obj, "rif_light_off_colour")
+                inner.prop(obj, "rif_light_swap_colour")
                 inner.prop(obj, "rif_light_on_at_start")
                 # No mass here: a lamp has no physics body (`add_placed_light`),
                 # so a mass field would promise something the engine ignores. No hit
@@ -2791,6 +2752,15 @@ bpy.types.Object.rif_light_off_colour = bpy.props.FloatVectorProperty(
     description=("Color while the light is off. The engine fades between "
                  "the two, so this is what a dying lamp cools to"),
     subtype="COLOR", default=(0.0, 0.0, 0.0), min=0.0, max=1.0, size=3)
+
+bpy.types.Object.rif_light_swap_colour = bpy.props.BoolProperty(
+    name="Off Color Instead Of Dark",
+    description=(
+        "With it a switch turns the light to its Off Color instead of "
+        "darkening it: the engine's SwapColourBright flag (`bh_light.c:956-967`) "
+        "keeps the brightness and swaps the colour. Without it a standard off "
+        "sets brightness to zero and the Off Color is only where a fade ends"),
+    default=False)
 
 bpy.types.Object.rif_light_type = bpy.props.EnumProperty(
     name="Type",
@@ -4346,6 +4316,75 @@ CATEGORY_MENUS = {category: _make_category_menu(category, label)
                   for category, label in CATEGORY_LABELS}
 
 
+_SWITCH_KIND_LABELS = {
+    KIND_AREA_SWITCH: "Area Switch",
+    KIND_MULTI_SWITCH: "Multi Switch",
+    KIND_LINK_SWITCH: "Link Switch",
+    "LEVER": "Lever",
+}
+
+
+def switch_contributors(gate, context):
+    """Return [(object, kind)] of the switches that target `gate`.
+
+    Retail wires a gate the other way round: each switch that is a condition
+    sends its target at the Link Switch, and the 61 record's `LinkedSwitches`
+    is exactly that set -- all 121 retail gates agree, with no gate waiting for
+    a switch that never targets it. The list is derived from the scene, so a
+    renamed object keeps its place. Only switches count: an Area, Multi or Link
+    Switch placeable whose `switch_targets` names the gate, or a Lever whose
+    target points at it. The request code on the row is ignored, because the
+    engine ignores requests sent to an always-on gate (`BH_LNKSW.C:388-393`).
+    """
+    contributors = []
+    scene = getattr(context, "scene", None)
+    for other in getattr(scene, "objects", ()) or ():
+        if other == gate:
+            continue
+        kind = other.get(PLACEABLE_PROP)
+        if kind in (KIND_AREA_SWITCH, KIND_MULTI_SWITCH, KIND_LINK_SWITCH):
+            settings = getattr(other, "rif_placeable", None)
+            if settings is None:
+                continue
+            if any(entry.target_name.strip() == gate.name
+                   for entry in settings.switch_targets):
+                contributors.append((other, kind))
+        elif getattr(other, "rif_placed_switch", False):
+            target = getattr(other, "rif_switch_target", None)
+            if target is not None and target.name == gate.name:
+                contributors.append((other, "LEVER"))
+    contributors.sort(key=lambda item: item[0].name)
+    return contributors
+
+
+def _draw_switch_targets(layout, settings, kind):
+    """Draw the Targets box every switch shares; return it."""
+    targets = layout.box()
+    targets.label(text="Targets", icon="LINKED")
+    row = targets.row(align=True)
+    row.operator("rif.switch_target_add", icon="ADD", text="Add")
+    row.operator("rif.switch_target_remove", icon="REMOVE", text="Remove")
+    for target in settings.switch_targets:
+        row = targets.row(align=True)
+        row.prop(target, "target_request", text="")
+        row.prop(target, "target_name", text="")
+    if settings.switch_targets:
+        # The count lives here rather than in the title: a heading that
+        # changes with the data is not a heading.
+        targets.label(
+            text=f"{len(settings.switch_targets)} target(s)", icon="INFO")
+    elif kind == KIND_LINK_SWITCH:
+        targets.label(text="A Link Switch with no target does nothing",
+                      icon="INFO")
+    else:
+        targets.label(text="A switch with no targets does nothing", icon="INFO")
+    if kind == KIND_LINK_SWITCH:
+        targets.label(
+            text="A Link Switch sends to one target -- the first row",
+            icon="INFO")
+    return targets
+
+
 class RIF_PT_placeable(bpy.types.Panel):
     """Properties of the selected AvP gameplay object."""
 
@@ -4531,48 +4570,37 @@ class RIF_PT_placeable(bpy.types.Panel):
                 box.prop(settings, "switch_time")
             box.prop(settings, "switch_rest_on")
 
-            targets = layout.box()
-            targets.label(text="Targets", icon="LINKED")
-            row = targets.row(align=True)
-            row.operator("rif.switch_target_add", icon="ADD", text="Add")
-            row.operator("rif.switch_target_remove", icon="REMOVE",
-                         text="Remove")
-            for index, target in enumerate(settings.switch_targets):
-                row = targets.row(align=True)
-                row.prop(target, "target_request", text="")
-                row.prop(target, "target_name", text="")
-            if settings.switch_targets:
-                # The count lives here rather than in the title: a heading that
-                # changes with the data is not a heading.
-                targets.label(
-                    text=f"{len(settings.switch_targets)} target(s)",
-                    icon="INFO")
-            else:
-                targets.label(text="A switch with no targets does nothing",
-                              icon="INFO")
+            _draw_switch_targets(layout, settings, kind)
+
+        if kind == KIND_LINK_SWITCH:
+            box = layout.box()
+            box.label(text="Link Switch", icon="TRIA_RIGHT")
+            box.label(text="Always ready: the linked switches are the condition",
+                      icon="INFO")
+            _draw_switch_targets(layout, settings, kind)
 
             links = layout.box()
             links.label(text="Linked Switches", icon="LINKED")
-            row = links.row(align=True)
-            row.operator("rif.switch_link_add", icon="ADD", text="Add")
-            row.operator("rif.switch_link_remove", icon="REMOVE",
-                         text="Remove")
-            for link in settings.switch_links:
-                row = links.row(align=True)
-                row.prop(link, "link_name", text="")
-            if settings.switch_links:
+            contributors = switch_contributors(obj, context)
+            if contributors:
+                for other, kind in contributors:
+                    row = links.row(align=True)
+                    row.label(
+                        text=f"{other.name}  ({_SWITCH_KIND_LABELS[kind]})",
+                        icon="LINKED")
                 links.label(
-                    text=f"{len(settings.switch_links)} linked switch(es)",
+                    text=f"{len(contributors)} linked switch(es)", icon="INFO")
+                links.label(
+                    text="Derived from the switches that target this one",
                     icon="INFO")
                 links.label(
-                    text="Fires only when on and every linked switch is on",
-                    icon="INFO")
-                links.label(
-                    text="Area/Multi Switches and Levers only",
+                    text="Fires its target while every one of them is on",
                     icon="INFO")
             else:
                 links.label(
-                    text="Empty: an ordinary switch, nothing to wait for",
+                    text="No switch targets this gate yet", icon="INFO")
+                links.label(
+                    text="Empty: fires its target at once",
                     icon="INFO")
 
         if kind == KIND_SELF_DESTRUCT:
@@ -4890,15 +4918,12 @@ CLASSES = (
     RIF_PT_module,
     # Before the settings that carry a collection of them.
     RIF_SwitchTarget,
-    RIF_SwitchLink,
     RIF_ModuleLink,
     RIF_OT_module_link_add,
     RIF_OT_module_link_auto,
     RIF_OT_module_link_remove,
     RIF_OT_switch_target_add,
     RIF_OT_switch_target_remove,
-    RIF_OT_switch_link_add,
-    RIF_OT_switch_link_remove,
     RIF_OT_alt_location_select,
     RIF_PlaceableSettings,
     RIF_PT_placeable,
