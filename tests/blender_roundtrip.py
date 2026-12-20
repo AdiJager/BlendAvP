@@ -6041,6 +6041,28 @@ def test_message_text_only_does_not_need_a_film():
 
 
 @test
+def test_message_text_preview_uses_the_language_table():
+    """The Message panel's preview is entry n of the game's language.txt.
+
+    The catalogue is the cached one the film names already use, keyed by number
+    (1-based, the same number message_string holds).  No game directory means
+    no preview, and an unknown number shows nothing rather than raising.
+    """
+    placeables = load_package_module("placeables")
+    assert placeables._message_text("", 48) is None
+    saved = placeables._scan_film_names
+    try:
+        placeables._scan_film_names = lambda game_directory: {
+            48: "Genshd1 - COM: You made it marine, let's get this APC prepped and moving."}
+        assert placeables._message_text("game", 48) == \
+            "Genshd1 - COM: You made it marine, let's get this APC prepped and moving."
+        assert placeables._message_text("game", 49) is None
+    finally:
+        placeables._scan_film_names = saved
+    print("    podglad Message: wpis numeru z language.txt, cache")
+
+
+@test
 def test_link_switch_links_come_from_the_switches_that_target_it():
     """A Link Switch's linked switches are the switches whose target it is.
 

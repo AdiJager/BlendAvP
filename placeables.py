@@ -677,6 +677,18 @@ def _scan_film_names(game_directory):
     return _film_catalog(game_directory)[1]
 
 
+def _message_text(game_directory, number):
+    """Return the game's text for a Message number, or None when it is not known.
+
+    The same table the film names come from: entry `number` of language.txt is
+    what the engine prints for `message_string` (1-based, 1..449).  The lookup is
+    against the cached catalogue, so a redraw costs no disk read or decode.
+    """
+    if not game_directory:
+        return None
+    return _scan_film_names(game_directory).get(int(number))
+
+
 def _read_film_names(source):
     """Return {number: "Level - text"} parsed from the game's text table."""
     names = {}
@@ -4648,6 +4660,16 @@ class RIF_PT_placeable(bpy.types.Panel):
             box = layout.box()
             box.label(text="Message", icon="INFO")
             box.prop(settings, "message_string")
+            game_directory = _game_directory(context)
+            # Show what the number selects, from the game's own language.txt.
+            # The catalogue is the one the film names come from (cached on the
+            # file stamps), so a redraw only does a dictionary lookup.  With a
+            # Film Number set that number replaces the text index below, so the
+            # message number is not what would be printed then.
+            if not settings.film:
+                text = _message_text(game_directory, int(settings.message_string))
+                if text:
+                    box.label(text=text[:78], icon="TEXT")
             box.prop(settings, "message_shown_at_start")
             # A film and a text line share one field in the file, so the film
             # number replaces the text index rather than adding to it.
@@ -4656,7 +4678,6 @@ class RIF_PT_placeable(bpy.types.Panel):
             # list is shown as a hint and the number is typed. It is scanned
             # once per session: the folder is the authority and the artist can
             # install another copy of the game without reopening Blender.
-            game_directory = _game_directory(context)
             if _scan_films(game_directory):
                 shown = ", ".join(str(n) for n in _film_numbers_hint())
                 box.label(text=f"Films in the game: {shown}", icon="FILE_MOVIE")
