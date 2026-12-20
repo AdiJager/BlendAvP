@@ -504,41 +504,45 @@ class RIF_SwitchTarget(bpy.types.PropertyGroup):
         default="1")
 
 
-# The four emitter types and the numbers retail uses for each, from a census
-# of all 570 generators in the 63 shipped levels. `probability` is 0 in every
-# one of them, so it is not listed.
+# The four emitter types and the numbers retail uses most for each, from a census
+# of all 570 generators in the 63 shipped levels read in the on-disk field order
+# (type, flags, time, probability, speed, quantity). Spark uses time and
+# probability only -- its speed and quantity are 0 in every one of its 272
+# records. Steam, black smoke and flame use speed and quantity only -- their time
+# and probability are 0 in every record.
 #: Emission settings and the sound each type usually carries. The sound column
 #: is the combination retail uses most for that type: sparks are a one-shot
 #: crackle, steam a loop with no pitch shift, smoke the same loop pitched down,
 #: and fire a low roar.
 PARGEN_DEFAULTS = {
-    "0": {"frequency": 0.0, "rate": 80, "speed": 0.10,
+    "0": {"frequency": 2.0, "probability": 80, "rate": 0, "speed": 0.0,
           "sound": "sparks.wav", "inner": 5.0, "outer": 15.0,
           "volume": 127, "pitch": 0, "loop": False},
-    "1": {"frequency": 0.0, "rate": 0, "speed": 0.0,
+    "1": {"frequency": 0.0, "probability": 0, "rate": 50, "speed": 4.0,
           "sound": "edsteam.wav", "inner": 5.555, "outer": 16.666,
           "volume": 127, "pitch": 0, "loop": True},
-    "2": {"frequency": 0.0, "rate": 0, "speed": 0.0,
+    "2": {"frequency": 0.0, "probability": 0, "rate": 100, "speed": 4.0,
           "sound": "edsteam.wav", "inner": 5.0, "outer": 20.0,
           "volume": 63, "pitch": -640, "loop": True},
-    "3": {"frequency": 0.0, "rate": 0, "speed": 0.0,
+    "3": {"frequency": 0.0, "probability": 0, "rate": 50, "speed": 10.0,
           "sound": "fireroar.wav", "inner": 5.0, "outer": 30.0,
           "volume": 127, "pitch": 0, "loop": True},
 }
 
 
 def _apply_particle_defaults(settings, _context):
-    """Write the numbers retail uses for the type just chosen.
+    """Write the emission numbers the chosen type usually carries.
 
-    A rate of 0 is the game's own value for steam, smoke and flame: the
-    engine divides by `max(quantity, 1)`, so it means one particle a second,
-    and with speed 0 that particle does not move. That is what the game's
-    steam looks like, and an artist who wants a plume has to raise both.
+    Spark takes its interval from Frequency and its chance from Probability; the
+    other three take the interval from Rate and the speed from Speed, and ignore
+    the other two. All four fields are set so that a type switch does not leave a
+    number that belongs to the previous type behind.
     """
     chosen = PARGEN_DEFAULTS.get(settings.particle_type)
     if not chosen:
         return
     settings.particle_frequency = chosen["frequency"]
+    settings.particle_probability = chosen["probability"]
     settings.particle_quantity = chosen["rate"]
     settings.particle_speed = chosen["speed"]
 
@@ -895,7 +899,7 @@ class RIF_PlaceableSettings(bpy.types.PropertyGroup):
         description=(
             "Seconds between emissions. SPARK ONLY: the other three take their "
             "interval from Quantity instead, and ignore this"),
-        default=0.0, min=0.0, max=600.0)
+        default=2.0, min=0.0, max=600.0)
     particle_quantity: bpy.props.IntProperty(
         name="Rate",
         description=(
@@ -903,28 +907,26 @@ class RIF_PlaceableSettings(bpy.types.PropertyGroup):
             "The engine divides the frame by it, so it is a rate and not a "
             "count: a bigger number means MORE particles, and 0 is treated as "
             "1, which is one a second. Spark ignores it and uses Frequency"),
-        default=80, min=0, max=65535)
+        default=0, min=0, max=65535)
     particle_probability: bpy.props.IntProperty(
         name="Probability (%)",
         description=(
-            "Chance of emitting at all, 0 to 100. Retail's commonest value is "
-            "0, and the engine tests a random number against it, so 0 means "
-            "almost never rather than always"),
-        default=0, min=0, max=100)
+            "Chance of a burst being emitted, 0 to 100. Spark only: the other "
+            "three types ignore it"),
+        default=80, min=0, max=100)
     particle_speed: bpy.props.FloatProperty(
         name="Speed (m/s)",
         description=(
-            "How fast the particles leave. At 0 they all stay at the emitter "
-            "and pile up on top of each other, which looks like a single "
-            "particle however many are being made -- retail writes 0 for "
-            "steam, smoke and flame and 0.10 for sparks. Raise this before "
-            "raising Rate"),
-        default=0.10, min=0.0, max=600.0)
+            "How fast the particles leave. At 0 they stay at the emitter and "
+            "pile up on top of each other, which looks like a single particle "
+            "however many are being made. Steam, black smoke and flame use it; "
+            "a spark has its own random velocity"),
+        default=0.0, min=0.0, max=600.0)
     particle_active: bpy.props.BoolProperty(
         name="Active",
         description=(
-            "Emit from the start. All 570 of the game's generators are active, "
-            "and a switch can turn one on or off"),
+            "Emit from the start. With this off the emitter waits until a "
+            "switch turns it on"),
         default=True)
     particle_sound: bpy.props.EnumProperty(
         name="Sound",
@@ -1048,24 +1050,21 @@ class RIF_PlaceableSettings(bpy.types.PropertyGroup):
     death_damage: bpy.props.IntProperty(
         name="Damage",
         description=(
-            "Damage per second. 0 kills outright, which is what 53 of the 57 "
-            "volumes in the game do; anything else is a rate the player can "
-            "sometimes survive"),
+            "Damage per second. 0 kills outright; anything else is a rate the "
+            "player can sometimes survive"),
         default=0, min=0, max=100000)
     death_starts_on: bpy.props.BoolProperty(
         name="On at Start",
         description=(
             "Active when the level loads. Off means the volume does nothing "
-            "until a switch turns it on -- 46 of the 57 retail volumes start on"),
+            "until a switch turns it on"),
         default=True)
     death_collision_required: bpy.props.BoolProperty(
-        name="Needs Contact",
+        name="Only Colliding Targets",
         description=(
-            "Only harm things that are touching something. Leave this OFF for "
-            "a pit: the engine skips anything that did not collide this frame, "
-            "and a falling player touches nothing, so an on volume never sees "
-            "them. Retail clears it on 10 of its 57 volumes, which are the "
-            "ones under a drop"),
+            "Only harms targets colliding with something this frame. Leave "
+            "this off for a pit: a falling player collides with nothing, so "
+            "the volume never sees them"),
         default=False)
     object_mass: bpy.props.IntProperty(
         name="Mass",
@@ -1801,8 +1800,8 @@ PLACEABLES = (
         "particle_generator", "Particle Generator", (
             "An emitter. It runs only while its module is VISIBLE, which is the "
             "opposite of an enemy generator -- one the player can never see does "
-            "nothing, silently. 570 of them across 44 levels. Spark and flame "
-            "also light the room; steam and black smoke only emit"),
+            "nothing, silently. Spark and flame also light the room; steam and "
+            "black smoke only emit"),
         "EMPTY_SINGLE_ARROW", CAT_EFFECTS, KIND_PARTICLE_GENERATOR),
 
     # -- Preconfigured emitters -------------------------------------------
@@ -1811,28 +1810,26 @@ PLACEABLES = (
     # menu name: setting `particle_type` fires `_apply_particle_defaults`.
     _PlaceableSpec(
         "particle_spark", "Sparks", (
-            "PARGENER type 0: fifteen sparks and a flash of light, 272 of them "
-            "across the shipped levels. Lights the room as well as emitting, so "
-            "a few go a long way"),
+            "PARGENER type 0: fifteen sparks and a flash of light. Lights the "
+            "room as well as emitting, so a few go a long way"),
         "EMPTY_SINGLE_ARROW", CAT_EFFECTS, KIND_PARTICLE_GENERATOR,
         flags={"particle_type": "0"}),
     _PlaceableSpec(
         "particle_steam", "Steam", (
-            "PARGENER type 1: a white plume, 178 in retail. Emits no light, and "
-            "the retail rate is 0 -- one particle a second that does not move, "
-            "which is what a vent looks like. Raise Rate and Speed for a jet"),
+            "PARGENER type 1: a white plume that emits no light. Raise Rate and "
+            "Speed for a jet"),
         "EMPTY_SINGLE_ARROW", CAT_EFFECTS, KIND_PARTICLE_GENERATOR,
         flags={"particle_type": "1"}),
     _PlaceableSpec(
         "particle_smoke", "Black Smoke", (
-            "PARGENER type 2: dark smoke, 55 in retail. Emits no light. Useful "
-            "behind a fire to give it something to rise through"),
+            "PARGENER type 2: dark smoke, no light. Useful behind a fire to "
+            "give it something to rise through"),
         "EMPTY_SINGLE_ARROW", CAT_EFFECTS, KIND_PARTICLE_GENERATOR,
         flags={"particle_type": "2"}),
     _PlaceableSpec(
         "particle_flame", "Flame", (
-            "PARGENER type 3: fire, 65 in retail, and the only other type that "
-            "lights the room. Pair it with Black Smoke for a burning room"),
+            "PARGENER type 3: fire, and the only other type that lights the "
+            "room. Pair it with Black Smoke for a burning room"),
         "EMPTY_SINGLE_ARROW", CAT_EFFECTS, KIND_PARTICLE_GENERATOR,
         flags={"particle_type": "3"}),
     _PlaceableSpec(

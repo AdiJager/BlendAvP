@@ -2908,7 +2908,9 @@ def test_a_virtual_target_keeps_its_virtual_id():
             == trigger.object_id("Bugout", "Lamp.011"))
     assert (trigger.target_id("Bugout", "AreaSwitch", "AREA_SWITCH")
             == trigger.virtual_object_id("AreaSwitch"))
-    print("    wiadomosc i przelacznik po wirtualnym, lampa po obiektowym")
+    assert (trigger.target_id("Bugout", "Steam.Fan.001", "PARTICLE_GENERATOR")
+            == trigger.virtual_object_id("Steam.Fan.001"))
+    print("    wiadomosc, przelacznik i emiter po wirtualnym, lampa po obiektowym")
 
 
 @test
@@ -4750,6 +4752,46 @@ def test_a_negative_fan_strength_draws_things_in():
         "<i", builder._build_fan_strategy_chunk(fan).payload(), 28)[0]
     assert still == 0, still
     print("    -0.5 -> -50, 0.5 -> 50, 0 -> 0")
+
+
+@test
+def test_pargenda_puts_the_inactive_flag_right_after_type():
+    """The engine reads PARGENDA flags right after type, not after the two spares.
+
+    `AVP_Particle_Generator_Data_Chunk`'s loader reads type, flags, the four shorts,
+    the two spares (`AVPCHUNK.CPP:827-844`); the header struct lists the shorts first.
+    The writer followed the struct, so `time` and `probability` landed where the engine
+    reads `flags`: a silent pair (0, 0) read as active, and the Bugout Fan emitters
+    fired from level load instead of waiting for the switch.
+    """
+    particle = load_package_module("rif.chunks.particle")
+    trigger = load_package_module("rif.chunks.trigger")
+
+    off = particle.ParticleGenerator(
+        name="Sparks.Fan.001", position=(1000, 2000, 3000),
+        particle_type=particle.PARGEN_TYPE_SPARK, frequency_seconds=2.0,
+        probability=80, quantity=0, speed_metres=0.0, active=False)
+    payload = off.chunk().data.payload()
+    ptype, flags = struct.unpack_from("<2i", payload, 0)
+    time_t, prob, speed, qty = struct.unpack_from("<4H", payload, 8)
+    spare1, spare2 = struct.unpack_from("<2i", payload, 16)
+    assert ptype == particle.PARGEN_TYPE_SPARK, ptype
+    assert flags == particle.PARGEN_FLAG_INACTIVE, flags
+    assert (time_t, prob, speed, qty) == (20, 80, 0, 0), (time_t, prob, speed, qty)
+    assert (spare1, spare2) == (0, 0), (spare1, spare2)
+    assert payload[24:32] == trigger.virtual_object_id("Sparks.Fan.001")
+    assert payload[68:].split(b"\x00")[0] == b"Sparks.Fan.001"
+
+    on = particle.ParticleGenerator(
+        name="Steam.Fan.001", position=(0, 0, 0),
+        particle_type=particle.PARGEN_TYPE_STEAM, quantity=50,
+        speed_metres=4.0, active=True)
+    payload = on.chunk().data.payload()
+    ptype, flags = struct.unpack_from("<2i", payload, 0)
+    time_t, prob, speed, qty = struct.unpack_from("<4H", payload, 8)
+    assert (ptype, flags) == (particle.PARGEN_TYPE_STEAM, 0), (ptype, flags)
+    assert (time_t, prob, speed, qty) == (0, 0, 400, 50), (time_t, prob, speed, qty)
+    print("    PARGENDA: typ, flags, czas, szansa, szybkosc, ilosc")
 
 
 @test

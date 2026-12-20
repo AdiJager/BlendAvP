@@ -17,7 +17,15 @@ rarely do:
 
 The Active button is inverted: `ParticleGeneratorFlag_Inactive` is set to mean
 the emitter is off, the same way `TextMessageFlag_NotActiveAtStart` works on a
-message. All 570 retail generators have it clear.
+message. In the 570 retail generators 278 have it clear and 292 have it set, so
+most emitters start off and a switch turns them on.
+
+The on-disk order is the parser's, not the C struct's: the engine reads `flags`
+right after `type`, before the four unsigned shorts (`AVPCHUNK.CPP:827-844`),
+while the struct in `AVPCHUNK.HPP` lists the shorts first. Writing the struct
+order put `time` and `probability` where the engine reads `flags` -- which
+happened to be zero for a silent parameter pair, so an emitter meant to start
+inactive loaded as active.
 
 There are four emitter types and their order is not the one you would guess:
 
@@ -117,6 +125,10 @@ class ParticleGeneratorDataChunk(Chunk):
         """Serialise the record: a fixed part, then the name."""
         buf = bytearray()
         buf += struct.pack("<i", self.particle_type)
+        # The engine reads flags right after type (`AVPCHUNK.CPP:827-844`), before the
+        # four shorts; the header struct lists them first. Follow the parser.
+        flags = 0 if self.active else PARGEN_FLAG_INACTIVE
+        buf += struct.pack("<i", flags)
         buf += struct.pack(
             "<4H",
             self.frequency & 0xFFFF,
@@ -125,8 +137,6 @@ class ParticleGeneratorDataChunk(Chunk):
             self.quantity & 0xFFFF,
         )
         buf += struct.pack("<2i", 0, 0)                  # spare1, spare2
-        flags = 0 if self.active else PARGEN_FLAG_INACTIVE
-        buf += struct.pack("<i", flags)
         buf += self.object_id                            # +24
         buf += self.parent_id                            # +32
         buf += struct.pack("<3i", *self.location)        # +40
