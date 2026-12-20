@@ -42,7 +42,15 @@ MAX_TEXT_INDEX = 450
 # not an extent -- so a value taken from the scene would be invented.
 DEFAULT_OBJECTIVE_SIZE = 1000
 
-DEFAULT_OBJECTIVE_FLAGS = 3
+# `flags` holds two bits the engine reads when it sets the goal's starting state
+# (`SetupMissionObjectives`, `Objsetup.cpp:3295-3307`). `Visible` (0x1) is always
+# written: it is an internal state of the old mission-profile system with no
+# in-game effect. `Possible` (0x2) is the one that matters -- without it
+# `bAchievable()` is false and every request is ignored until a switch sends
+# MakePossible.
+OBJECTIVE_FLAG_VISIBLE = 0x1
+OBJECTIVE_FLAG_POSSIBLE = 0x2
+DEFAULT_OBJECTIVE_FLAGS = OBJECTIVE_FLAG_VISIBLE | OBJECTIVE_FLAG_POSSIBLE
 DEFAULT_COMPLETION_EFFECT = 1
 
 
@@ -131,12 +139,14 @@ class MissionObjective:
     completion block, and `BH_TYPES.C:2471` routes the request that fires it.
     """
 
-    def __init__(self, name, position, description=0, complete=0, order=0):
+    def __init__(self, name, position, description=0, complete=0, order=0,
+                 flags=DEFAULT_OBJECTIVE_FLAGS):
         self.name = str(name)
         self.position = tuple(int(v) for v in position)
         self.description = int(description)
         self.complete = int(complete)
         self.order = int(order)
+        self.flags = int(flags)
 
     def chunk(self):
         """Return the VIOBJECT to write into SPECLOBJ."""
@@ -145,7 +155,7 @@ class MissionObjective:
         return VirtualObjectChunk(
             self.name,
             MissionObjectiveStrategyChunk(
-                self.description, self.complete, self.order),
+                self.description, self.complete, self.order, flags=self.flags),
             location=self.position,
             size=DEFAULT_OBJECTIVE_SIZE,
         )

@@ -1487,11 +1487,17 @@ def _message_trigger_problems(context):
 
 
 def _film_number_problems(context):
-    """Return a problem for every Film number with no `message<N>.smk`.
+    """Return a problem for a Message whose film will never play, or plays unasked.
 
     The engine resolves a film by name and gives up silently when it is not there
-    (`smacker.c:266-289`), so a wrong number looks like a broken screen rather
-    than a missing file.
+    (`smacker.c:266-289`), so a wrong Film Number looks like a broken screen rather
+    than a missing file. A message with Film Number 0 is text only and is fine: the
+    engine still passes the text number to the film starter, which returns at once
+    when no such file exists, and the line prints.
+
+    The one surprise is a text number that also has a film: a single field carries
+    both (`bh_mission.c:119`), so that film would play although Film Number is
+    None.
     """
     from . import placeables
 
@@ -1512,19 +1518,27 @@ def _film_number_problems(context):
         if obj.get(placeables.PLACEABLE_PROP) != placeables.KIND_MESSAGE:
             continue
         settings = obj.rif_placeable
-        # The same choice the export makes: the film number replaces the text
-        # index, and when it is unset the text index stands in for it.
-        number = int(settings.film) or int(settings.message_string)
-        if number <= 0 or number in known or number in seen:
+        number = int(settings.film)
+        if number:
+            if number in known or number in seen:
+                continue
+            seen.add(number)
+            problems.append(
+                f"Message {obj.name!r} asks for film {number} and there is no "
+                f"FMVs/message{number}.smk: the engine gives up without a word, "
+                f"so the film never starts. The shipped films are numbered "
+                f"{min(known)} to {max(known)}")
             continue
-        seen.add(number)
-        source = ("Film number" if int(settings.film)
-                  else "its text number, because Film number is 0")
-        problems.append(
-            f"Message {obj.name!r} asks for film {number} ({source}) and there "
-            f"is no FMVs/message{number}.smk: the game gives up without a word, "
-            f"so the screen only snows and the line prints with no film. The "
-            f"shipped films are numbered {min(known)} to {max(known)}")
+        # Film Number 0 is a text-only message: no check against the film list.
+        # A text number that has a film is still shared with it, so say so.
+        number = int(settings.message_string)
+        if number in known and number not in seen:
+            seen.add(number)
+            problems.append(
+                f"Message {obj.name!r} has Film Number None but its text number "
+                f"{number} also has FMVs/message{number}.smk -- the engine reads "
+                f"one field for both, so that film would play with the line. "
+                f"Pick a text number without a film for text only")
     return problems
 
 
@@ -2138,7 +2152,8 @@ def _collect_mission_objective(context, objs):
     level's ending decided by a number the artist may not have set.
     """
     from .placeables import KIND_MISSION_OBJECTIVE, PLACEABLE_PROP
-    from .rif.chunks.objective import MissionObjective
+    from .rif.chunks.objective import (OBJECTIVE_FLAG_POSSIBLE,
+                                       OBJECTIVE_FLAG_VISIBLE, MissionObjective)
 
     found = [obj for obj in context.scene.objects
              if obj.get(PLACEABLE_PROP) == KIND_MISSION_OBJECTIVE]
@@ -2165,12 +2180,16 @@ def _collect_mission_objective(context, objs):
     centre = tuple(int(round(v * 1000.0)) for v in rif_position)
 
     settings = obj.rif_placeable
+    flags = OBJECTIVE_FLAG_VISIBLE
+    if bool(settings.objective_possible):
+        flags |= OBJECTIVE_FLAG_POSSIBLE
     return MissionObjective(
         name=obj.name,
         position=centre,
         description=int(settings.objective_description),
         complete=int(settings.objective_complete),
         order=int(settings.objective_order),
+        flags=flags,
     ), problems
 
 
@@ -3199,6 +3218,85 @@ def _virtual_switch_problems(context, objs=None):
     return problems
 
 
+def _mission_objective_problems(context):
+    """Return warnings for a goal that starts impossible, or has text nobody sees.
+
+    Clearing `Possible` clears `MissionFlag_CurrentlyPossible`, and the engine then
+    ignores every request to the goal: `bAchievable()` is false until a switch sends
+    the MakePossible bit of the code (`on, code 6` = 13, or `on, code 2` = 5). A level
+    whose goal waits for that and no switch in the scene sends it can never finish.
+    A lever sends the code through its Extra Info field (bit 2).
+
+    `Complete Text` with the level-ending effect is never seen: `OnTriggering()` sets
+    `AvP.LevelCompleted` and `winmain.c:632-636` draws the statistics screen that same
+    frame, so the HUD text report queued a moment earlier never reaches the screen.
+    The text belongs in a Text Message, with the goal sent after a Time Delay switch.
+    """
+    from .placeables import (KIND_AREA_SWITCH, KIND_LINK_SWITCH,
+                             KIND_MISSION_OBJECTIVE, KIND_MULTI_SWITCH,
+                             PLACEABLE_PROP)
+
+    scene = getattr(context, "scene", None)
+    if scene is None:
+        return []
+
+    def makes_possible(value):
+        """True for a request that carries MakePossible with the state on."""
+        value = int(value)
+        return bool(value & 1) and bool((value >> 1) & 2)
+
+    problems = []
+    for obj in scene.objects:
+        if obj.get(PLACEABLE_PROP) != KIND_MISSION_OBJECTIVE:
+            continue
+        settings = getattr(obj, "rif_placeable", None)
+        if settings is None:
+            continue
+        if getattr(settings, "objective_complete", 0):
+            problems.append(
+                f"Mission Objective {obj.name!r} has Complete Text set, but a "
+                f"goal that ends the level goes to the statistics screen in the "
+                f"same frame, so the text is never seen. Clear it and show a "
+                f"Text Message, then send the goal 'on' through a Time Delay "
+                f"switch")
+        if bool(settings.objective_possible):
+            continue
+        enabled = False
+        for other in scene.objects:
+            other_settings = getattr(other, "rif_placeable", None)
+            if other_settings is None:
+                continue
+            if other.get(PLACEABLE_PROP) in (KIND_AREA_SWITCH, KIND_MULTI_SWITCH,
+                                             KIND_LINK_SWITCH):
+                for entry in other_settings.switch_targets:
+                    if entry.target_name.strip() != obj.name:
+                        continue
+                    if makes_possible(entry.target_request):
+                        enabled = True
+                        break
+            if enabled:
+                break
+            if not getattr(other, "rif_placed_switch", False):
+                continue
+            if getattr(other, "rif_switch_target", None) is not obj:
+                continue
+            if not (int(getattr(other, "rif_switch_extra", 0)) & 2):
+                continue
+            # A lever sends both states on its two presses, unless the second
+            # one is the same as the first or sends nothing at all.
+            press_on = bool(getattr(other, "rif_switch_press_state", False))
+            if press_on or not (getattr(other, "rif_switch_off_same", False)
+                                or getattr(other, "rif_switch_off_none", False)):
+                enabled = True
+                break
+        if not enabled:
+            problems.append(
+                f"Mission Objective {obj.name!r} starts not possible and no "
+                f"switch sends it MakePossible (on, code 6) - it can never "
+                f"complete")
+    return problems
+
+
 def _integrity_problems(context, objs):
     """Return a warning for a destructible object whose integrity cannot break it.
 
@@ -3907,6 +4005,7 @@ class RIF_OT_validate_level(bpy.types.Operator):
         problems.extend(_module_layout_problems(context, objs, hierarchy,
                                               visibility))
         problems.extend(_virtual_switch_problems(context))
+        problems.extend(_mission_objective_problems(context))
         problems.extend(_integrity_problems(context, objs))
         problems.extend(_fragment_sound_problems(context, objs))
         problems.extend(_fan_problems(context, objs))

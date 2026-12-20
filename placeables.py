@@ -800,6 +800,10 @@ class RIF_PlaceableSettings(bpy.types.PropertyGroup):
             "this generator has to stand in one of them, or the engine reports "
             "'Error setting up path' and asserts"),
         items=lambda self, context: _patrol_items(self, context))
+    # Not drawn in the panel: retail leaves Description Text and Order at 0 in
+    # all 31 objectives, and a goal that ends the level never gets to show
+    # Complete Text (the statistics screen takes the same frame). The properties
+    # stay so old scenes keep exporting whatever they hold.
     objective_description: bpy.props.IntProperty(
         name="Description Text",
         description=(
@@ -809,8 +813,19 @@ class RIF_PlaceableSettings(bpy.types.PropertyGroup):
         default=0, min=0, max=449)
     objective_complete: bpy.props.IntProperty(
         name="Complete Text",
-        description="Index into english.txt for the completion message; 0 is blank",
+        description=(
+            "Index into english.txt for the completion message; 0 is blank. A "
+            "goal that ends the level takes the statistics screen in the same "
+            "frame, so the text is never seen -- use a Text Message and a "
+            "delayed switch for the goal"),
         default=0, min=0, max=449)
+    objective_possible: bpy.props.BoolProperty(
+        name="Possible",
+        description=(
+            "Allow the goal to be completed from the start. With this off the "
+            "goal ignores requests until a switch sends it MakePossible "
+            "(on, code 6); a plain on then completes it"),
+        default=True)
     objective_order: bpy.props.IntProperty(
         name="Order",
         description=(
@@ -4566,13 +4581,18 @@ class RIF_PT_placeable(bpy.types.Panel):
         if kind == KIND_MISSION_OBJECTIVE:
             box = layout.box()
             box.label(text="Mission Objective", icon="CHECKMARK")
-            box.prop(settings, "objective_description")
-            box.prop(settings, "objective_complete")
-            box.prop(settings, "objective_order")
+            box.prop(settings, "objective_possible")
+            # `objective_complete` is not drawn: the goal ends the level in the
+            # same frame, so the text is never seen. Retail sends it as a Text
+            # Message and delays the goal (Time Delay). Old scenes still write
+            # their stored value.
+            if not settings.objective_possible:
+                box.label(text='Starts impossible: send "on, code 6" first, then "on"',
+                          icon="INFO")
             box.label(text="One objective per level", icon="INFO")
             # Said in the panel, not only in the tooltip: an objective that
             # never completes looks like a broken export, and the missing
-            # piece is a switch, which is not offered yet.
+            # piece is a switch.
             box.label(text="Needs a switch to complete it", icon="ERROR")
 
         if kind in (KIND_AREA_SWITCH, KIND_MULTI_SWITCH):
