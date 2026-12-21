@@ -2490,6 +2490,7 @@ class RIF_PT_module(bpy.types.Panel):
                               icon="INFO")
                 box.prop(obj, "rif_trigger_explosion")
                 box.prop(obj, "rif_fragment_sound")
+                box.operator("object.rif_audition_sound", icon="PLAY")
                 from . import sounds
                 if not getattr(obj, "rif_fragments", False):
                     box.label(text="Needs fragments: without pieces it does not "

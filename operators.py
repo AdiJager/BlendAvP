@@ -3806,14 +3806,19 @@ class RIF_OT_audition_sound(bpy.types.Operator):
         A placed sound and a particle generator both name a file from the
         level's Sound Directory, and both are worth hearing before the level is
         exported -- an emitter whose sound is wrong is easier to notice here
-        than in game.
+        than in game. A destructible Simple Object has the same kind of choice
+        in its Fragment Sound field, so it gets the button too.
         """
         from . import placeables
         obj = context.active_object
         if obj is None:
             return False
-        return obj.get(placeables.PLACEABLE_PROP) in (
-            placeables.KIND_SOUND, placeables.KIND_PARTICLE_GENERATOR)
+        if obj.get(placeables.PLACEABLE_PROP) in (
+                placeables.KIND_SOUND, placeables.KIND_PARTICLE_GENERATOR):
+            return True
+        return (getattr(obj, "rif_object_type", "")
+                == placeables.KIND_SIMPLE_OBJECT
+                and bool(getattr(obj, "rif_destructible", False)))
 
     def execute(self, context):
         """Carve the sound out of the library and play it."""
@@ -3827,10 +3832,16 @@ class RIF_OT_audition_sound(bpy.types.Operator):
             return {"CANCELLED"}
 
         kind = obj.get(placeables.PLACEABLE_PROP)
-        field = ("particle_sound"
-                 if kind == placeables.KIND_PARTICLE_GENERATOR
-                 else "sound_wav")
-        name = getattr(obj.rif_placeable, field)
+        if kind == placeables.KIND_PARTICLE_GENERATOR:
+            name = obj.rif_placeable.particle_sound
+        elif (getattr(obj, "rif_object_type", "")
+              == placeables.KIND_SIMPLE_OBJECT):
+            # The same precedence the exporter uses: a name carried by the
+            # model's own FRGSOUND wins over the Sound Directory list.
+            name = ((getattr(obj, "rif_fragment_sound_wav", "") or "").strip()
+                    or (getattr(obj, "rif_fragment_sound", "") or "").strip())
+        else:
+            name = obj.rif_placeable.sound_wav
         if not name or name == sounds.NONE_CHOICE:
             self.report({"ERROR"}, "No sound chosen")
             return {"CANCELLED"}
