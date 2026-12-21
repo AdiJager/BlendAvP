@@ -4713,9 +4713,9 @@ class RIF_PT_placeable(bpy.types.Panel):
             box.prop(settings, "particle_type")
             if settings.particle_type == "0":
                 box.prop(settings, "particle_frequency")
+                box.prop(settings, "particle_probability")
             else:
                 box.prop(settings, "particle_quantity")
-            box.prop(settings, "particle_probability")
             box.prop(settings, "particle_speed")
             box.prop(settings, "particle_active")
 
@@ -4740,7 +4740,7 @@ class RIF_PT_placeable(bpy.types.Panel):
                 sound.prop(settings, "particle_sound_loop")
             if settings.particle_type in ("0", "3"):
                 box.label(text="This one lights the room", icon="INFO")
-            if settings.particle_probability == 0:
+            if settings.particle_type == "0" and settings.particle_probability == 0:
                 box.label(text="0% means almost never", icon="ERROR")
             if settings.particle_speed <= 0:
                 # Every particle stays put and they overlap, so the result reads
