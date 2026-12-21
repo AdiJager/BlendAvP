@@ -3572,10 +3572,10 @@ def _draw_movement(layout, obj):
     sound.prop(obj, "rif_track_sound_start")
     sound.prop(obj, "rif_track_sound_loop")
     sound.prop(obj, "rif_track_sound_end")
+    sound.prop(obj, "rif_track_sound_outer")
+    sound.prop(obj, "rif_track_sound_inner")
     sound.prop(obj, "rif_track_sound_volume")
     sound.prop(obj, "rif_track_sound_pitch")
-    sound.prop(obj, "rif_track_sound_inner")
-    sound.prop(obj, "rif_track_sound_outer")
     sound.label(text="Resolves through the level's Sound Directory", icon="INFO")
     advanced = box.box()
     # "Offset" rather than "Advanced": the blades box above already carries that
