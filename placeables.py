@@ -556,8 +556,13 @@ def _apply_particle_defaults(settings, _context):
     except TypeError:
         settings.particle_sound = sounds.NONE_CHOICE
         return
-    settings.particle_sound_inner = chosen["inner"]
     settings.particle_sound_outer = chosen["outer"]
+    # The table keeps the retail distances in metres; the panel's Inner is a
+    # fraction of Outer so it cannot describe a full-volume radius past the
+    # falloff edge.
+    settings.particle_sound_inner = (float(chosen["inner"]) /
+                                      float(chosen["outer"])
+                                      if chosen["outer"] else 0.0)
     settings.particle_sound_volume = chosen["volume"]
     settings.particle_sound_pitch = chosen["pitch"]
     settings.particle_sound_loop = chosen["loop"]
@@ -964,29 +969,30 @@ class RIF_PlaceableSettings(bpy.types.PropertyGroup):
             "can play is a file an emitter can play"),
         items=lambda self, context: _sound_items(self, context))
     particle_sound_inner: bpy.props.FloatProperty(
-        name="Sound Inner (m)",
+        name="Inner",
         description=(
-            "Distance at which the sound is at full volume. Retail's sparks "
-            "use 1.25 m and its steam 0"),
-        default=0.0, min=0.0, max=600.0)
+            "How much of Outer is at full volume, as a fraction: 0.25 means "
+            "the nearest quarter is loud and it fades to silence at Outer. "
+            "0 is full volume all the way out; 1 never starts fading"),
+        default=0.0, min=0.0, max=1.0, subtype="FACTOR")
     particle_sound_outer: bpy.props.FloatProperty(
-        name="Sound Outer (m)",
+        name="Outer (m)",
         description=(
             "Distance at which it falls silent. Retail is consistent here: "
             "18.75 m for every emitter in the game"),
         default=18.75, min=0.0, max=600.0)
     particle_sound_loop: bpy.props.BoolProperty(
-        name="Sound Loops",
+        name="Loop",
         description=(
             "Repeat while the emitter runs. Steam, fans and lifts loop; a "
             "switch does not"),
         default=True)
     particle_sound_volume: bpy.props.IntProperty(
-        name="Sound Volume",
+        name="Volume",
         description="Loudness index, 0 to 127",
         default=127, min=0, max=127)
     particle_sound_pitch: bpy.props.IntProperty(
-        name="Sound Pitch",
+        name="Pitch",
         description=(
             "Pitch shift in 1/1536ths of an octave: 128 units is one semitone"),
         default=0, min=-6144, max=6144)
@@ -2490,7 +2496,8 @@ class RIF_PT_module(bpy.types.Panel):
                               icon="INFO")
                 box.prop(obj, "rif_trigger_explosion")
                 box.prop(obj, "rif_fragment_sound")
-                box.operator("object.rif_audition_sound", icon="PLAY")
+                box.operator("object.rif_audition_sound", icon="PLAY",
+                             text="Play")
                 from . import sounds
                 if not getattr(obj, "rif_fragments", False):
                     box.label(text="Needs fragments: without pieces it does not "
@@ -4732,13 +4739,13 @@ class RIF_PT_placeable(bpy.types.Panel):
             if settings.particle_sound != sounds.NONE_CHOICE:
                 # The same button a placed sound offers, and the same operator:
                 # it reads whichever field the object's kind uses.
-                sound.operator("object.rif_audition_sound",
-                               icon="PLAY", text="Play")
-                sound.prop(settings, "particle_sound_inner")
                 sound.prop(settings, "particle_sound_outer")
+                sound.prop(settings, "particle_sound_inner")
                 sound.prop(settings, "particle_sound_volume")
                 sound.prop(settings, "particle_sound_pitch")
                 sound.prop(settings, "particle_sound_loop")
+                sound.operator("object.rif_audition_sound", icon="PLAY",
+                               text="Play")
             if settings.particle_type in ("0", "3"):
                 box.label(text="This one lights the room", icon="INFO")
             if settings.particle_type == "0" and settings.particle_probability == 0:
@@ -4804,7 +4811,7 @@ class RIF_PT_placeable(bpy.types.Panel):
             row = box.row(align=True)
             row.prop(settings, "sound_autoplay")
             row.prop(settings, "sound_loop")
-            box.operator("object.rif_audition_sound", icon="PLAY")
+            box.operator("object.rif_audition_sound", icon="PLAY", text="Play")
 
         if kind in (KIND_PICKUP, KIND_OBJECT):
             # The fields SimpleStrategy carries that nothing exposed until now.

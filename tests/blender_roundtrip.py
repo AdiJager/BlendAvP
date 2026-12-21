@@ -4981,6 +4981,44 @@ def run_all():
 
 
 @test
+def test_particle_inner_is_a_fraction_of_outer():
+    """The emitter's Inner is a 0..1 fraction of Outer, like the Sound object.
+
+    The chunk still holds two millimetre distances, so the conversion has to
+    happen on export. Clamping matters for scenes saved while Inner was a
+    metre distance: without it such a value would push the full-volume radius
+    past Outer.
+    """
+    operators = load_operators()
+
+    class Settings:
+        pass
+
+    settings = Settings()
+    settings.particle_sound_outer = 20.0
+    settings.particle_sound_inner = 0.25
+    assert operators._particle_sound_mm(settings) == (5000, 20000)
+
+    settings.particle_sound_outer = 18.75
+    settings.particle_sound_inner = 0.0
+    assert operators._particle_sound_mm(settings) == (0, 18750)
+
+    settings.particle_sound_inner = 1.0
+    assert operators._particle_sound_mm(settings) == (18750, 18750)
+
+    settings.particle_sound_inner = 5.0
+    assert operators._particle_sound_mm(settings) == (18750, 18750)
+
+    placeables = load_package_module("placeables")
+    for kind, chosen in placeables.PARGEN_DEFAULTS.items():
+        settings.particle_sound_outer = chosen["outer"]
+        settings.particle_sound_inner = chosen["inner"] / chosen["outer"]
+        assert operators._particle_sound_mm(settings)[0] == int(
+            round(chosen["inner"] * 1000.0)), kind
+    print("    Inner 0..1 x Outer -> mm; stare metry sa przycinane")
+
+
+@test
 def test_a_mesh_without_uvs_is_reported():
     """A mesh with no UV layer is named, because its texture is projected flat.
 

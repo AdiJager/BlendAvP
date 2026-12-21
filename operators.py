@@ -76,6 +76,7 @@ Fix history:
 """
 from pathlib import Path
 import math
+import sys
 import traceback
 
 import pathlib
@@ -2212,6 +2213,47 @@ def _particle_orientation(obj):
     return (-x, -y, -z, w)
 
 
+def _particle_sound_mm(settings):
+    """Return (inner_mm, outer_mm) for an emitter's sound.
+
+    The panel keeps Outer in metres and Inner as a 0..1 fraction of it, like
+    the Sound object's Inner. The chunk stores both distances in millimetres.
+    Clamping covers scenes saved while Inner was still a metre distance.
+    """
+    outer_mm = int(round(float(settings.particle_sound_outer) * 1000.0))
+    fraction = min(max(float(settings.particle_sound_inner), 0.0), 1.0)
+    return int(round(fraction * outer_mm)), outer_mm
+
+
+@bpy.app.handlers.persistent
+def _migrate_legacy_particle_sound_inner(*_args):
+    """Turn pre-3.68.50 metre Inner values into fractions of Outer.
+
+    The panel used to store the distance in metres, so an old scene may hold
+    e.g. 5.555 where the new property expects 0..1. Anything above 1 can only
+    be such a leftover. Running again is harmless: converted values are at
+    most 1 and are left alone.
+    """
+    try:
+        objects = bpy.data.objects
+    except AttributeError:
+        # Called during registration, when bpy.data is still restricted.
+        # A load_post or the deferred timer retries once it is usable.
+        return None
+    placeables = sys.modules.get(__package__ + ".placeables")
+    if placeables is None:
+        return None
+    for obj in objects:
+        settings = getattr(obj, "rif_placeable", None)
+        if settings is None or settings.kind != placeables.KIND_PARTICLE_GENERATOR:
+            continue
+        outer = float(settings.particle_sound_outer)
+        inner = float(settings.particle_sound_inner)
+        if outer > 0.0 and inner > 1.0:
+            settings.particle_sound_inner = min(inner / outer, 1.0)
+    return None
+
+
 def _collect_particles(context, objs):
     """Return (emitters, problems) for the scene's particle generators.
 
@@ -2248,6 +2290,7 @@ def _collect_particles(context, objs):
 
         settings = obj.rif_placeable
         particle_type = int(settings.particle_type)
+        sound_inner_mm, sound_outer_mm = _particle_sound_mm(settings)
         emitters.append(ParticleGenerator(
             name=obj.name,
             position=position,
@@ -2263,11 +2306,8 @@ def _collect_particles(context, objs):
             # non-empty string and so cannot be tested for truth.
             sound_name=(None if settings.particle_sound == sounds.NONE_CHOICE
                         else settings.particle_sound or None),
-            # Millimetres in the chunk, metres in the panel.
-            sound_inner_mm=int(round(
-                float(settings.particle_sound_inner) * 1000.0)),
-            sound_outer_mm=int(round(
-                float(settings.particle_sound_outer) * 1000.0)),
+            sound_inner_mm=sound_inner_mm,
+            sound_outer_mm=sound_outer_mm,
             sound_volume=int(settings.particle_sound_volume),
             sound_pitch=int(settings.particle_sound_pitch),
             sound_loop=bool(settings.particle_sound_loop),
@@ -4882,11 +4922,20 @@ def register():
     bpy.types.TOPBAR_MT_file_export.append(_menu_func_export)
     bpy.types.VIEW3D_MT_add.append(_menu_func_add)
     bpy.types.IMAGE_MT_image.append(_menu_func_image_rim)
+    bpy.app.handlers.load_post.append(_migrate_legacy_particle_sound_inner)
+    _migrate_legacy_particle_sound_inner()
+    if not bpy.app.timers.is_registered(_migrate_legacy_particle_sound_inner):
+        bpy.app.timers.register(
+            _migrate_legacy_particle_sound_inner, first_interval=0.5)
 
 
 def unregister():
     """Unregister everything registered by register()."""
     from . import placeables
+    if bpy.app.timers.is_registered(_migrate_legacy_particle_sound_inner):
+        bpy.app.timers.unregister(_migrate_legacy_particle_sound_inner)
+    if _migrate_legacy_particle_sound_inner in bpy.app.handlers.load_post:
+        bpy.app.handlers.load_post.remove(_migrate_legacy_particle_sound_inner)
     bpy.types.IMAGE_MT_image.remove(_menu_func_image_rim)
     bpy.types.VIEW3D_MT_add.remove(_menu_func_add)
     bpy.types.TOPBAR_MT_file_export.remove(_menu_func_export)
