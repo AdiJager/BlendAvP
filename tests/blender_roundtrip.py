@@ -589,6 +589,25 @@ def test_the_lift_does_not_offer_the_track_behavior_options():
 
 
 @test
+def test_loop_back_and_forth_is_hidden_while_loop_is_on():
+    """Loop wins in the engine, so do not offer the loser beside it.
+
+    setup_track_controller uses if / else if (`Objsetup.cpp:289-292`): when
+    TrackFlag_Loop is set, loop_backandforth is never set. The panel should
+    therefore hide Loop Back and Forth while Loop is ticked.
+    """
+    import inspect
+
+    placeables = load_package_module("placeables")
+    source = inspect.getsource(placeables._draw_movement)
+    guard = 'if not getattr(obj, "rif_track_loop", False):'
+    assert guard in source, "the Loop guard for Loop Back and Forth is gone"
+    assert source.index(guard) < source.index(
+        'flags.prop(obj, "rif_track_loop_back_forth")')
+    print("    Loop Back and Forth rysowane tylko przy wyłączonym Loop")
+
+
+@test
 def test_a_door_module_is_not_floor_flipped():
     """A door is a module, but it is not a room: its floor is left as authored.
 
@@ -4867,7 +4886,7 @@ def test_particle_presets_carry_the_retail_sound():
     fan.rif_track_sound_loop = "FAN1.WAV"
     fan.rif_track_sound_end = "lift_end.wav"
     fan.rif_track_sound_volume = 127
-    fan.rif_track_sound_inner = 5.0
+    fan.rif_track_sound_inner = 0.5   # half of Outer Range (10 m) = 5 m
     fan.rif_track_sound_outer = 10.0
 
     chunks = builder._track_sounds_for(fan)

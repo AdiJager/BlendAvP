@@ -2226,13 +2226,13 @@ def _particle_sound_mm(settings):
 
 
 @bpy.app.handlers.persistent
-def _migrate_legacy_particle_sound_inner(*_args):
-    """Turn pre-3.68.50 metre Inner values into fractions of Outer.
+def _migrate_legacy_sound_inner_values(*_args):
+    """Turn legacy metre Inner values into fractions of Outer.
 
-    The panel used to store the distance in metres, so an old scene may hold
-    e.g. 5.555 where the new property expects 0..1. Anything above 1 can only
-    be such a leftover. Running again is harmless: converted values are at
-    most 1 and are left alone.
+    Both the particle generator's sound and a track's Inner Range used to
+    store metres, so an old scene may hold e.g. 5.555 where the new property
+    expects 0..1. Anything above 1 can only be such a leftover. Running again
+    is harmless: converted values are at most 1 and are left alone.
     """
     try:
         objects = bpy.data.objects
@@ -2245,12 +2245,17 @@ def _migrate_legacy_particle_sound_inner(*_args):
         return None
     for obj in objects:
         settings = getattr(obj, "rif_placeable", None)
-        if settings is None or settings.kind != placeables.KIND_PARTICLE_GENERATOR:
-            continue
-        outer = float(settings.particle_sound_outer)
-        inner = float(settings.particle_sound_inner)
-        if outer > 0.0 and inner > 1.0:
-            settings.particle_sound_inner = min(inner / outer, 1.0)
+        if (settings is not None and
+                settings.kind == placeables.KIND_PARTICLE_GENERATOR):
+            outer = float(settings.particle_sound_outer)
+            inner = float(settings.particle_sound_inner)
+            if outer > 0.0 and inner > 1.0:
+                settings.particle_sound_inner = min(inner / outer, 1.0)
+        if getattr(obj, "rif_track_enabled", False):
+            outer = float(getattr(obj, "rif_track_sound_outer", 10.0))
+            inner = float(getattr(obj, "rif_track_sound_inner", 0.5))
+            if outer > 0.0 and inner > 1.0:
+                obj.rif_track_sound_inner = min(inner / outer, 1.0)
     return None
 
 
@@ -2962,9 +2967,10 @@ def _track_destruct_problems(context, objs):
     """Return what is wrong with the objects that move and break.
 
     A moving object that also breaks is `TrackDestruct`, and that strategy holds
-    a track, an integrity and a destruction target -- nothing else. Explosions
-    live in the SimpleStrategy flags, so a moving object cannot carry one, and a
-    fan or a lift owns a different strategy that has no integrity at all.
+    a track, an integrity and a destruction target -- nothing else. The
+    Explosion field is therefore not shown for a moving object; its leftover
+    value is ignored by both exporter and engine. A fan owns a strategy with
+    no integrity at all, so Destructible on a fan will never break.
     """
     problems = []
     for obj in objs:
@@ -2977,11 +2983,6 @@ def _track_destruct_problems(context, objs):
             continue
         if not getattr(obj, "rif_track_enabled", False):
             continue
-        if int(getattr(obj, "rif_trigger_explosion", "0")):
-            problems.append(
-                f"{obj.name!r} moves and explodes. A moving object uses the "
-                f"TrackDestruct strategy, which has no explosion field, so the "
-                f"explosion will not happen")
     return problems
 
 
@@ -4922,20 +4923,20 @@ def register():
     bpy.types.TOPBAR_MT_file_export.append(_menu_func_export)
     bpy.types.VIEW3D_MT_add.append(_menu_func_add)
     bpy.types.IMAGE_MT_image.append(_menu_func_image_rim)
-    bpy.app.handlers.load_post.append(_migrate_legacy_particle_sound_inner)
-    _migrate_legacy_particle_sound_inner()
-    if not bpy.app.timers.is_registered(_migrate_legacy_particle_sound_inner):
+    bpy.app.handlers.load_post.append(_migrate_legacy_sound_inner_values)
+    _migrate_legacy_sound_inner_values()
+    if not bpy.app.timers.is_registered(_migrate_legacy_sound_inner_values):
         bpy.app.timers.register(
-            _migrate_legacy_particle_sound_inner, first_interval=0.5)
+            _migrate_legacy_sound_inner_values, first_interval=0.5)
 
 
 def unregister():
     """Unregister everything registered by register()."""
     from . import placeables
-    if bpy.app.timers.is_registered(_migrate_legacy_particle_sound_inner):
-        bpy.app.timers.unregister(_migrate_legacy_particle_sound_inner)
-    if _migrate_legacy_particle_sound_inner in bpy.app.handlers.load_post:
-        bpy.app.handlers.load_post.remove(_migrate_legacy_particle_sound_inner)
+    if bpy.app.timers.is_registered(_migrate_legacy_sound_inner_values):
+        bpy.app.timers.unregister(_migrate_legacy_sound_inner_values)
+    if _migrate_legacy_sound_inner_values in bpy.app.handlers.load_post:
+        bpy.app.handlers.load_post.remove(_migrate_legacy_sound_inner_values)
     bpy.types.IMAGE_MT_image.remove(_menu_func_image_rim)
     bpy.types.VIEW3D_MT_add.remove(_menu_func_add)
     bpy.types.TOPBAR_MT_file_export.remove(_menu_func_export)

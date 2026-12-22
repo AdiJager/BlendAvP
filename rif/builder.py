@@ -1541,10 +1541,10 @@ def _track_sounds_for(obj):
              (2, "rif_track_sound_end", False))
     volume = max(0, min(127, int(getattr(obj, "rif_track_sound_volume", 127))))
     pitch = int(getattr(obj, "rif_track_sound_pitch", 0))
-    inner = int(round(float(getattr(obj, "rif_track_sound_inner", 5.0)) * 1000.0))
     outer = int(round(float(getattr(obj, "rif_track_sound_outer", 10.0)) * 1000.0))
-    if inner > outer:
-        inner = outer
+    # Inner is a 0..1 fraction of Outer, like the Sound object's Inner.
+    fraction = min(max(float(getattr(obj, "rif_track_sound_inner", 0.5)), 0.0), 1.0)
+    inner = int(round(fraction * outer))
     chunks = []
     for index, prop, loops in slots:
         name = getattr(obj, prop, "") or ""

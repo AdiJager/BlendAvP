@@ -2494,7 +2494,8 @@ class RIF_PT_module(bpy.types.Panel):
                 if int(getattr(obj, "rif_object_mass", 50)) == 0:
                     box.label(text="Mass 0: it breaks but never moves",
                               icon="INFO")
-                box.prop(obj, "rif_trigger_explosion")
+                if not getattr(obj, "rif_track_enabled", False):
+                    box.prop(obj, "rif_trigger_explosion")
                 box.prop(obj, "rif_fragment_sound")
                 box.operator("object.rif_audition_sound", icon="PLAY",
                              text="Play")
@@ -2513,11 +2514,6 @@ class RIF_PT_module(bpy.types.Panel):
                 if getattr(obj, "rif_module_fan", False):
                     box.label(
                         text="A fan cannot break: its strategy has no integrity",
-                        icon="ERROR")
-                if getattr(obj, "rif_track_enabled", False) and int(
-                        getattr(obj, "rif_trigger_explosion", "0")):
-                    box.label(
-                        text="Explosions are not available on a moving object",
                         icon="ERROR")
             box.prop(obj, "rif_trigger_on_pickup")
             if (getattr(obj, "rif_trigger_on_destroy", False)
@@ -3356,8 +3352,11 @@ bpy.types.Object.rif_track_sound_pitch = bpy.props.IntProperty(
 
 bpy.types.Object.rif_track_sound_inner = bpy.props.FloatProperty(
     name="Inner Range",
-    description="Distance at which the sound is at full volume, in metres",
-    default=5.0, min=0.0, soft_max=100.0)
+    description=(
+        "How much of Outer Range is at full volume, as a 0..1 fraction: "
+        "0.25 means the nearest quarter is loud and it fades to silence at "
+        "Outer Range. 0 is full volume all the way out; 1 never starts fading"),
+    default=0.5, min=0.0, max=1.0, subtype="FACTOR")
 
 bpy.types.Object.rif_track_sound_outer = bpy.props.FloatProperty(
     name="Outer Range",
@@ -3549,12 +3548,6 @@ def _draw_movement(layout, obj):
         spin.label(text="Advanced", icon="FORCE_FORCE")
         spin.prop(obj, "rif_track_sections")
         spin.prop(obj, "rif_track_turn_degrees")
-    if getattr(obj, "rif_destructible", False):
-        # A moving object that breaks is a different strategy, so the author
-        # should see that the two boxes are combining into one behaviour.
-        hits = int(getattr(obj, "rif_integrity", 1))
-        inner.label(text=f"Breaks after {hits} hit(s) while it moves",
-                    icon="INFO")
     # A platform lift does not run the track controller: `add_platlift` reads
     # only `sections[0]`'s vertical travel and the sounds, and its own state
     # machine moves the platform (`bh_plift.c:41-190`). Showing loop, play-at-
@@ -3565,7 +3558,11 @@ def _draw_movement(layout, obj):
         flags.label(text="Behavior", icon="PLAY")
         flags.prop(obj, "rif_track_loop")
         flags.prop(obj, "rif_track_playing_at_start")
-        flags.prop(obj, "rif_track_loop_back_forth")
+        # The engine's setup_track_controller uses if / else if: Loop wins and
+        # loop_backandforth is never set while it is on (Objsetup.cpp:289-292).
+        # Hide the setting that the engine would ignore.
+        if not getattr(obj, "rif_track_loop", False):
+            flags.prop(obj, "rif_track_loop_back_forth")
         flags.prop(obj, "rif_track_smoothing")
     sound = box.box()
     sound.label(text="Sound", icon="SOUND")
