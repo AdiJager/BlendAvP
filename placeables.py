@@ -240,99 +240,363 @@ class RIF_ModuleLink(bpy.types.PropertyGroup):
         default="")
 
 
-def _first_animated_polygon(material, context):
-    """Return the active mesh's first polygon that uses `material`, or None."""
-    obj = context.active_object
-    if obj is None or obj.type != "MESH" or obj.data is None:
+def _uv_layer_by_name(mesh, name):
+    """Return the mesh's UV layer called `name`, or None."""
+    if mesh is None or not name:
         return None
-    mesh = obj.data
-    for slot_index, slot_material in enumerate(mesh.materials):
-        if slot_material != material:
-            continue
-        for polygon in mesh.polygons:
-            if polygon.material_index == slot_index:
-                return polygon
+    for layer in mesh.uv_layers:
+        if layer.name == name:
+            return layer
     return None
 
 
-def _polygon_uvs(polygon, mesh):
-    """Return the polygon's UVs in normalised space, or None without a UV layer."""
-    layer = mesh.uv_layers.active
-    if layer is None or len(layer.data) < len(mesh.loops):
+def _new_animation_uv_layer_name(mesh):
+    """Return a free, readable name for a frame's own UV layer."""
+    names = {layer.name for layer in mesh.uv_layers}
+    number = 1
+    while f"RIF_Anim_{number:02d}" in names:
+        number += 1
+    return f"RIF_Anim_{number:02d}"
+
+
+def _texture_animation_track(obj, index):
+    """Return obj's texture-animation track at `index`, or None."""
+    tracks = getattr(obj, "rif_texanims", None)
+    if tracks is None or index < 0 or index >= len(tracks):
         return None
-    return [tuple(layer.data[index].uv) for index in polygon.loop_indices]
+    return tracks[index]
+
+
+def _texture_animation_owner(track, context):
+    """Return the object that owns `track`, preferring the active object."""
+    candidates = []
+    active = getattr(context, "active_object", None)
+    if active is not None:
+        candidates.append(active)
+    candidates.extend(bpy.data.objects)
+    for obj in candidates:
+        for candidate in getattr(obj, "rif_texanims", ()):
+            if candidate.as_pointer() == track.as_pointer():
+                return obj
+    return None
+
+
+def _texture_animation_preview_updated(self, context):
+    """Select the preview frame's UV layer without touching any UV data."""
+    obj = _texture_animation_owner(self, context)
+    if obj is None or obj.type != "MESH" or obj.data is None:
+        return
+    frames = getattr(self, "frames", ())
+    index = int(self.preview_frame)
+    if index > len(frames):
+        # The numeric + on the last frame (count) steps to count + 1; wrap
+        # that step to frame 0. Any other overshoot is clamped to the last.
+        index = 0 if index == len(frames) + 1 else len(frames)
+        self.preview_frame = index
+    elif index < 0:
+        index = 0
+        self.preview_frame = 0
+    name = self.base_uv if index == 0 else frames[index - 1].uv_layer
+    layer = _uv_layer_by_name(obj.data, name)
+    if layer is None:
+        return
+    obj.data.uv_layers.active = layer
+    obj.data.uv_layers.active_render = layer
+
+
+def _animation_layer_names_in_use(obj, skip_index=-1):
+    """Return every UV-layer name a surviving track or frame refers to."""
+    used = set()
+    for index, track in enumerate(getattr(obj, "rif_texanims", ())):
+        if index == skip_index:
+            continue
+        if getattr(track, "base_uv", ""):
+            used.add(track.base_uv)
+        for frame in track.frames:
+            if getattr(frame, "uv_layer", ""):
+                used.add(frame.uv_layer)
+    return used
+
+
+class RIF_OT_anim_track_add(bpy.types.Operator):
+    """Start a UV animation track on this object. Pick the material whose triangles will animate and the original Base UV layer."""
+
+    bl_idname = "rif.anim_track_add"
+    bl_label = "Add Texture Animation"
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context):
+        """Add an object-level texture-animation track."""
+        obj = context.active_object
+        if obj is None or obj.type != "MESH" or obj.data is None:
+            self.report({"ERROR"}, "Select a mesh object")
+            return {"CANCELLED"}
+        mesh = obj.data
+        # Preview and Add Frame may have selected a frame's copy as the active
+        # editing layer. An existing track already names the original Base UV.
+        base_layer = None
+        for previous in obj.rif_texanims:
+            candidate = _uv_layer_by_name(mesh, previous.base_uv)
+            if candidate is not None:
+                base_layer = candidate
+                break
+        if base_layer is None:
+            base_layer = mesh.uv_layers.active
+        if base_layer is None:
+            self.report({"ERROR"}, "The mesh has no UV layer; unwrap it first")
+            return {"CANCELLED"}
+        material = getattr(obj, "active_material", None)
+        if material is None:
+            material = next((slot for slot in mesh.materials
+                             if slot is not None), None)
+        if material is None:
+            self.report({"ERROR"}, "This object has no material to animate")
+            return {"CANCELLED"}
+        if any(getattr(track, "material", None) == material
+               for track in obj.rif_texanims):
+            self.report({"ERROR"},
+                        "This material already has a texture animation on "
+                        "this object")
+            return {"CANCELLED"}
+        track = obj.rif_texanims.add()
+        track.material = material
+        track.base_uv = base_layer.name
+        mesh.uv_layers.active = base_layer
+        mesh.uv_layers.active_render = base_layer
+        return {"FINISHED"}
+
+
+class RIF_OT_anim_track_remove(bpy.types.Operator):
+    """Remove this track and the UV layers of its frames."""
+
+    bl_idname = "rif.anim_track_remove"
+    bl_label = "Remove Texture Animation"
+    bl_options = {"REGISTER", "UNDO"}
+
+    track_index: bpy.props.IntProperty(default=-1)
+
+    def execute(self, context):
+        """Remove the track and only the UV layers it owns."""
+        obj = context.active_object
+        track = _texture_animation_track(obj, self.track_index)
+        if track is None:
+            self.report({"ERROR"}, "No texture animation track to remove")
+            return {"CANCELLED"}
+        mesh = obj.data
+        base_name = track.base_uv
+        frame_names = [frame.uv_layer for frame in track.frames
+                       if frame.uv_layer]
+        obj.rif_texanims.remove(self.track_index)
+        still_used = _animation_layer_names_in_use(obj)
+        for name in dict.fromkeys(frame_names):
+            if name != base_name and name not in still_used:
+                layer = _uv_layer_by_name(mesh, name)
+                if layer is not None:
+                    mesh.uv_layers.remove(layer)
+        base_layer = _uv_layer_by_name(mesh, base_name)
+        if base_layer is not None:
+            mesh.uv_layers.active = base_layer
+            mesh.uv_layers.active_render = base_layer
+        return {"FINISHED"}
 
 
 class RIF_OT_anim_frame_add(bpy.types.Operator):
-    """Append a frame, copied from the last one so it can be nudged into place."""
+    """Add the next frame as a copy of the previous frame's UV layer, then select it for editing."""
 
     bl_idname = "rif.anim_frame_add"
     bl_label = "Add Frame"
     bl_options = {"REGISTER", "UNDO"}
 
+    track_index: bpy.props.IntProperty(default=-1)
+
     def execute(self, context):
-        """Add one frame to the material's animation."""
-        material = context.material
-        if material is None:
+        """Copy the previous frame's UV layer into a new editable layer."""
+        obj = context.active_object
+        track = _texture_animation_track(obj, self.track_index)
+        if track is None:
+            self.report({"ERROR"}, "No texture animation track to add to")
             return {"CANCELLED"}
-        frame = material.rif_anim_frames.add()
-        existing = material.rif_anim_frames
-        if len(existing) > 1:
-            previous = existing[len(existing) - 2]
-            frame.uv = previous.uv
-        material.rif_anim_frame_index = len(existing) - 1
+        mesh = obj.data
+        previous_name = (track.frames[-1].uv_layer if track.frames
+                         else track.base_uv)
+        name = _new_animation_uv_layer_name(mesh)
+        if getattr(obj, "mode", "") == "EDIT":
+            # In Edit Mode mesh.uv_layers[].data is empty: the live corners are
+            # in the edit-mode bmesh until the edit is flushed. Copy through
+            # bmesh instead of from the zero-length mesh-level array.
+            import bmesh
+            bm = bmesh.from_edit_mesh(mesh)
+            previous_layer = bm.loops.layers.uv.get(previous_name)
+            if previous_layer is None:
+                self.report({"ERROR"},
+                            f"The UV layer to copy is missing: "
+                            f"{previous_name!r}")
+                return {"CANCELLED"}
+            mesh.uv_layers.new(name=name)
+            bm = bmesh.from_edit_mesh(mesh)
+            previous_layer = bm.loops.layers.uv.get(previous_name)
+            layer = bm.loops.layers.uv.get(name)
+            if previous_layer is None or layer is None:
+                self.report({"ERROR"},
+                            f"The UV layer to copy is missing: "
+                            f"{previous_name!r}")
+                return {"CANCELLED"}
+            for face in bm.faces:
+                for loop in face.loops:
+                    loop[layer].uv = loop[previous_layer].uv.copy()
+            bmesh.update_edit_mesh(mesh)
+            # `layer` above is the bmesh layer handle; selecting a layer needs
+            # the RNA MeshUVLoopLayer of the same name.
+            layer = _uv_layer_by_name(mesh, name)
+        else:
+            previous = _uv_layer_by_name(mesh, previous_name)
+            if previous is None or len(previous.data) < len(mesh.loops):
+                self.report({"ERROR"},
+                            f"The UV layer to copy is missing: "
+                            f"{previous_name!r}")
+                return {"CANCELLED"}
+            values = [0.0] * (2 * len(mesh.loops))
+            previous.data.foreach_get("uv", values)
+            layer = mesh.uv_layers.new(name=name)
+            layer.data.foreach_set("uv", values)
+        frame = track.frames.add()
+        frame.uv_layer = name
+        track.preview_frame = len(track.frames)
+        mesh.uv_layers.active = layer
+        mesh.uv_layers.active_render = layer
         return {"FINISHED"}
 
 
 class RIF_OT_anim_frame_remove(bpy.types.Operator):
-    """Drop the last frame of the material's animation."""
+    """Delete this frame and the UV layer that belongs to it. The Base UV layer is never removed."""
 
     bl_idname = "rif.anim_frame_remove"
     bl_label = "Remove Frame"
     bl_options = {"REGISTER", "UNDO"}
 
+    track_index: bpy.props.IntProperty(default=-1)
+    frame_index: bpy.props.IntProperty(default=-1)
+
     def execute(self, context):
-        """Remove one frame."""
-        material = context.material
-        if material is None or not material.rif_anim_frames:
+        """Remove a frame (the last one by default) and its own UV layer."""
+        obj = context.active_object
+        track = _texture_animation_track(obj, self.track_index)
+        if track is None or not track.frames:
+            self.report({"ERROR"}, "There is no frame to remove")
             return {"CANCELLED"}
-        material.rif_anim_frames.remove(len(material.rif_anim_frames) - 1)
-        material.rif_anim_frame_index = max(
-            0, min(material.rif_anim_frame_index,
-                   len(material.rif_anim_frames) - 1))
+        count = len(track.frames)
+        index = int(self.frame_index)
+        if index < 0 or index >= count:
+            index = count - 1
+        layer_name = track.frames[index].uv_layer
+        track.frames.remove(index)
+        track.preview_frame = min(int(track.preview_frame), len(track.frames))
+        mesh = obj.data
+        still_used = _animation_layer_names_in_use(obj)
+        if (layer_name and layer_name != track.base_uv
+                and layer_name not in still_used):
+            layer = _uv_layer_by_name(mesh, layer_name)
+            if layer is not None:
+                mesh.uv_layers.remove(layer)
+        _texture_animation_preview_updated(track, context)
         return {"FINISHED"}
 
 
-class RIF_OT_anim_frame_capture(bpy.types.Operator):
-    """Copy the UVs of the selected frame from the first triangle using this material."""
+class RIF_OT_anim_migrate_legacy(bpy.types.Operator):
+    """Create object-level texture animations from the old material data, copying the original UV layers."""
 
-    bl_idname = "rif.anim_frame_capture"
-    bl_label = "Capture"
+    bl_idname = "rif.anim_migrate_legacy"
+    bl_label = "Convert Old Texture Animations"
     bl_options = {"REGISTER", "UNDO"}
 
     def execute(self, context):
-        """Write the captured UVs into the frame the panel is showing."""
-        material = context.material
-        if material is None or not material.rif_anim_frames:
-            return {"CANCELLED"}
-        polygon = _first_animated_polygon(material, context)
-        if polygon is None:
-            self.report({"ERROR"},
-                        "No polygon of the active mesh uses this material")
-            return {"CANCELLED"}
-        uvs = _polygon_uvs(polygon, context.active_object.data)
-        if uvs is None or len(uvs) < 3:
-            self.report({"ERROR"},
-                        "The animated face has no UVs; unwrap it first")
-            return {"CANCELLED"}
-        # A quad is fine: the exporter splits it into (0,1,2) and (0,2,3), so its first
-        # three corners are the UVs of the first triangle it produces.
-        uvs = uvs[:3]
-        index = min(material.rif_anim_frame_index,
-                    len(material.rif_anim_frames) - 1)
-        frame = material.rif_anim_frames[index]
-        frame.uv = (uvs[0][0], uvs[0][1], uvs[1][0], uvs[1][1],
-                    uvs[2][0], uvs[2][1])
+        """Convert every old material animation used in this scene."""
+        jobs = []
+        for obj in context.scene.objects:
+            mesh = getattr(obj, "data", None)
+            if obj.type != "MESH" or mesh is None:
+                continue
+            if not hasattr(obj, "rif_texanims"):
+                continue
+            seen = set()
+            for material in mesh.materials:
+                if material is None or material.name in seen:
+                    continue
+                seen.add(material.name)
+                frames = getattr(material, "rif_anim_frames", None)
+                if not frames:
+                    continue
+                if any(getattr(track, "material", None) == material
+                       for track in obj.rif_texanims):
+                    continue
+                jobs.append((obj, material, list(frames)))
+        if not jobs:
+            self.report({"INFO"}, "No old material texture animations to convert")
+            return {"FINISHED"}
+
+        for obj, material, frames in jobs:
+            mesh = obj.data
+            if mesh.uv_layers.active is None:
+                self.report({"ERROR"},
+                            f"{obj.name!r}: no UV layer to use as Base UV")
+                return {"CANCELLED"}
+            if len(frames) < 2:
+                self.report({"ERROR"},
+                            f"{material.name!r} has fewer than two frames; "
+                            "it is not an animation")
+                return {"CANCELLED"}
+            slots = {index for index, slot in enumerate(mesh.materials)
+                     if slot == material}
+            for polygon in mesh.polygons:
+                if polygon.material_index in slots and len(polygon.vertices) != 3:
+                    self.report(
+                        {"ERROR"},
+                        f"{obj.name!r}: old animation {material.name!r} "
+                        "uses a quad or n-gon. Convert needs triangles so the "
+                        "result can stay byte-identical")
+                    return {"CANCELLED"}
+
+        converted = []
+        for obj, material, frames in jobs:
+            mesh = obj.data
+            base_layer = mesh.uv_layers.active
+            base_name = base_layer.name
+            base_uvs = [tuple(entry.uv) for entry in base_layer.data]
+            slots = {index for index, slot in enumerate(mesh.materials)
+                     if slot == material}
+            track = obj.rif_texanims.add()
+            track.material = material
+            track.base_uv = base_name
+            track.speed_fps = float(getattr(material, "rif_anim_speed", 2.0))
+            track.uv_interpolation = bool(
+                getattr(material, "rif_anim_smooth", False))
+            track.loop = not bool(getattr(material, "rif_anim_stop", False))
+            for frame_number in range(1, len(frames)):
+                delta = [float(frames[frame_number].uv[index])
+                         - float(frames[0].uv[index]) for index in range(6)]
+                values = [value for pair in base_uvs for value in pair]
+                for polygon in mesh.polygons:
+                    if polygon.material_index not in slots:
+                        continue
+                    for corner, loop_index in enumerate(polygon.loop_indices):
+                        u, v = base_uvs[loop_index]
+                        values[2 * loop_index] = u + delta[2 * corner]
+                        values[2 * loop_index + 1] = v + delta[2 * corner + 1]
+                name = _new_animation_uv_layer_name(mesh)
+                layer = mesh.uv_layers.new(name=name)
+                layer.data.foreach_set("uv", values)
+                frame = track.frames.add()
+                frame.uv_layer = name
+            mesh.uv_layers.active = mesh.uv_layers.get(base_name)
+            mesh.uv_layers.active_render = mesh.uv_layers.get(base_name)
+            converted.append(material)
+
+        for material in dict.fromkeys(converted):
+            frames = getattr(material, "rif_anim_frames", None)
+            if frames:
+                frames.clear()
+        self.report({"INFO"},
+                    f"Converted {len(jobs)} old texture animation(s)")
         return {"FINISHED"}
 
 
@@ -2898,7 +3162,7 @@ bpy.types.Material.rif_material_invisible = bpy.props.BoolProperty(
         "straight through"),
     default=False)
 
-# ---- texture animation belongs to the material, not the object ----------
+# ---- legacy material texture animation data (kept for migration) ----------
 class RIF_AnimFrame(bpy.types.PropertyGroup):
     """One frame of a texture animation: a triangle's UVs in normalised space."""
 
@@ -2934,6 +3198,59 @@ bpy.types.Material.rif_anim_stop = bpy.props.BoolProperty(
 
 bpy.types.Material.rif_anim_frame_index = bpy.props.IntProperty(
     name="Frame", default=0, min=0)
+
+
+# ---- object-level texture animation: the original UV is never edited -------
+class RIF_TexAnimFrame(bpy.types.PropertyGroup):
+    """One frame of an object's texture animation: a full UV layer."""
+
+    uv_layer: bpy.props.StringProperty(
+        name="UV Layer",
+        description=(
+            "The UV layer holding this frame's own UVs. Edit it in the UV "
+            "Editor; Base UV is not touched"))
+
+
+class RIF_TexAnimTrack(bpy.types.PropertyGroup):
+    """One texture animation on an object, bound to one material."""
+
+    material: bpy.props.PointerProperty(
+        name="Material",
+        description=(
+            "Material whose triangles this track animates. Other materials "
+            "on this object are left alone"),
+        type=bpy.types.Material)
+    base_uv: bpy.props.StringProperty(
+        name="Base UV",
+        description=(
+            "The original UV layer, used as frame 0 and left untouched. "
+            "Frames after 0 live in their own UV layers"),
+        default="")
+    speed_fps: bpy.props.FloatProperty(
+        name="Speed (fps)",
+        description=(
+            "How many frames play per second. Stored in 16.16 fixed point: "
+            "0.5 means one frame every 2 seconds"),
+        default=2.0, min=0.25, max=30.0)
+    uv_interpolation: bpy.props.BoolProperty(
+        name="UV Interpolation",
+        description=(
+            "Blend the corner UVs smoothly between frames instead of snapping"),
+        default=False)
+    loop: bpy.props.BoolProperty(
+        name="Loop",
+        description=(
+            "Repeat the sequence. Off plays it once and holds the last frame"),
+        default=True)
+    frames: bpy.props.CollectionProperty(type=RIF_TexAnimFrame)
+    preview_frame: bpy.props.IntProperty(
+        name="Preview Frame",
+        description=(
+            "Which frame the viewport shows. This only selects a UV layer "
+            "for preview; export always writes the whole sequence"),
+        default=0, min=0,
+        update=_texture_animation_preview_updated)
+
 
 bpy.types.Object.rif_placed_switch = bpy.props.BoolProperty(
     name="Lever",
@@ -4902,29 +5219,6 @@ class RIF_PT_material_avp(bpy.types.Panel):
             box.prop(material, "rif_material_two_sided")
             box.prop(material, "rif_material_unlit")
 
-        box = layout.box()
-        box.label(text="Texture Animation", icon="TEXTURE")
-        frames = getattr(material, "rif_anim_frames", ())
-        if not frames:
-            box.label(text="Static: this texture never animates", icon="INFO")
-        else:
-            box.label(text=f"{len(frames)} frame(s) of UV animation", icon="INFO")
-        box.prop(material, "rif_anim_speed")
-        box.prop(material, "rif_anim_smooth")
-        box.prop(material, "rif_anim_stop")
-        row = box.row(align=True)
-        row.operator("rif.anim_frame_add", icon="ADD", text="Add Frame")
-        row.operator("rif.anim_frame_remove", icon="REMOVE", text="Remove Frame")
-        if frames:
-            box.prop(material, "rif_anim_frame_index")
-            row = box.row(align=True)
-            row.operator("rif.anim_frame_capture", icon="EYEDROPPER",
-                         text="Capture")
-            box.label(text="Frame 0 is the resting pose", icon="INFO")
-            box.label(text="Move the UVs, then Capture the next frame",
-                      icon="INFO")
-
-
 class RIF_PT_world_audio(bpy.types.Panel):
     """Audio settings for the current level, kept on the scene's World.
 
@@ -4970,12 +5264,78 @@ class RIF_PT_world_audio(bpy.types.Panel):
         box.label(text="The other weapons are always available", icon="INFO")
 
 
+class RIF_PT_texture_animation(bpy.types.Panel):
+    """Animated UVs for one material on this object."""
+
+    bl_label = "AvP Texture Animation"
+    bl_idname = "RIF_PT_texture_animation"
+    bl_space_type = "PROPERTIES"
+    bl_region_type = "WINDOW"
+    bl_context = "object"
+    bl_options = {"DEFAULT_CLOSED"}
+    bl_description = "Animated UVs for one material on this object."
+
+    @classmethod
+    def poll(cls, context):
+        """Every mesh can carry an object-level texture animation."""
+        obj = context.active_object
+        return obj is not None and obj.type == "MESH"
+
+    def draw(self, context):
+        """Draw the object-level tracks and their frame UV layers."""
+        layout = self.layout
+        obj = context.active_object
+        tracks = getattr(obj, "rif_texanims", ())
+        if not tracks:
+            layout.label(text="No texture animation on this object", icon="INFO")
+        for index, track in enumerate(tracks):
+            box = layout.box()
+            box.prop(track, "material")
+            box.prop(track, "base_uv")
+            box.prop(track, "speed_fps")
+            box.prop(track, "uv_interpolation")
+            box.prop(track, "loop")
+            frames = track.frames
+            box.label(
+                text=f"{len(frames) + 1} frame(s): Base UV + {len(frames)} layer(s)",
+                icon="INFO")
+            if frames:
+                if int(track.preview_frame) > len(frames):
+                    track.preview_frame = len(frames)
+                box.prop(track, "preview_frame")
+            for frame_number, frame in enumerate(frames, start=1):
+                row = box.row(align=True)
+                row.prop(frame, "uv_layer", text=f"Frame {frame_number}")
+            row = box.row(align=True)
+            add = row.operator("rif.anim_frame_add", icon="ADD",
+                               text="Add Frame")
+            add.track_index = index
+            take = row.operator("rif.anim_frame_remove", icon="REMOVE",
+                                text="Remove Frame")
+            take.track_index = index
+            take.frame_index = (int(track.preview_frame) - 1
+                                if track.preview_frame > 0 else -1)
+            remove = box.operator(
+                "rif.anim_track_remove", text="Remove Texture Animation",
+                icon="X")
+            remove.track_index = index
+        layout.operator("rif.anim_track_add", text="Add Texture Animation",
+                        icon="ADD")
+        if any(getattr(mat, "rif_anim_frames", None)
+               for mat in bpy.data.materials):
+            layout.operator("rif.anim_migrate_legacy", icon="IMPORT")
+
 
 CLASSES = (
     RIF_AnimFrame,
+    RIF_TexAnimFrame,
+    RIF_TexAnimTrack,
+    RIF_OT_anim_track_add,
+    RIF_OT_anim_track_remove,
     RIF_OT_anim_frame_add,
     RIF_OT_anim_frame_remove,
-    RIF_OT_anim_frame_capture,
+    RIF_OT_anim_migrate_legacy,
+    RIF_PT_texture_animation,
     RIF_PT_module,
     # Before the settings that carry a collection of them.
     RIF_SwitchTarget,
@@ -5017,6 +5377,12 @@ def register_placeables():
             "Frames of a UV animation for this material, captured from a triangle "
             "that uses it. Frame 0 is the resting pose; the exporter writes the "
             "others as offsets from it"))
+    bpy.types.Object.rif_texanims = bpy.props.CollectionProperty(
+        type=RIF_TexAnimTrack,
+        description=(
+            "Texture animation tracks on this object. Each track belongs to a "
+            "material; frame 0 is the Base UV layer and later frames live in "
+            "their own UV layers, so the original UV is never edited"))
     # The sound folder belongs to the level, and a .blend holds several scenes,
     # so it lives on the World rather than in the addon preferences.
     bpy.types.World.rif_sky_colour = bpy.props.FloatVectorProperty(
@@ -5175,6 +5541,7 @@ def register_placeables():
 
 def unregister_placeables():
     """Undo everything register_placeables() did."""
+    del bpy.types.Object.rif_texanims
     del bpy.types.Material.rif_anim_frames
     del bpy.types.World.rif_sound_directory
     del bpy.types.Object.rif_placeable

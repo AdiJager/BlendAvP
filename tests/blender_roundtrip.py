@@ -3469,25 +3469,47 @@ def test_invisible_wins_over_transparent():
 
 
 def _ensure_anim_properties():
-    """Give `bpy.types.Material` the animation properties the addon registers."""
-    if hasattr(bpy.types.Material, "rif_anim_frames"):
+    """Give `bpy.types.Object` the object-level animation properties."""
+    if hasattr(bpy.types.Object, "rif_texanims"):
         return
 
     class _TestAnimFrame(bpy.types.PropertyGroup):
-        """Stand-in for the addon's frame entry: three UV corners in normalised space."""
+        """One frame: the name of its own UV layer."""
 
-        uv: bpy.props.FloatVectorProperty(size=6, default=(0.0,) * 6)
+        uv_layer: bpy.props.StringProperty(default="")
+
+    class _TestAnimTrack(bpy.types.PropertyGroup):
+        """One object-level track bound to a material."""
+
+        material: bpy.props.PointerProperty(type=bpy.types.Material)
+        base_uv: bpy.props.StringProperty(default="")
+        speed_fps: bpy.props.FloatProperty(default=2.0)
+        uv_interpolation: bpy.props.BoolProperty(default=False)
+        loop: bpy.props.BoolProperty(default=True)
+        frames: bpy.props.CollectionProperty(type=_TestAnimFrame)
+        preview_frame: bpy.props.IntProperty(default=0)
 
     bpy.utils.register_class(_TestAnimFrame)
-    bpy.types.Material.rif_anim_frames = bpy.props.CollectionProperty(
-        type=_TestAnimFrame)
-    bpy.types.Material.rif_anim_speed = bpy.props.FloatProperty(default=2.0)
-    bpy.types.Material.rif_anim_smooth = bpy.props.BoolProperty(default=False)
-    bpy.types.Material.rif_anim_stop = bpy.props.BoolProperty(default=False)
+    bpy.utils.register_class(_TestAnimTrack)
+    bpy.types.Object.rif_texanims = bpy.props.CollectionProperty(
+        type=_TestAnimTrack)
 
 
-def _animated_cube(frame_uvs, speed=2.0):
-    """Return a cube whose only material carries `frame_uvs` as its animation."""
+def _copy_uv_layer(obj, name, shift=(0.0, 0.0)):
+    """Return a new UV layer holding the active layer plus a (u, v) shift."""
+    source = obj.data.uv_layers.active
+    values = [0.0] * (2 * len(obj.data.loops))
+    source.data.foreach_get("uv", values)
+    for index in range(0, len(values), 2):
+        values[index] += shift[0]
+        values[index + 1] += shift[1]
+    layer = obj.data.uv_layers.new(name=name)
+    layer.data.foreach_set("uv", values)
+    return layer
+
+
+def _animated_cube(frame_shifts, speed=2.0, uv_interpolation=False, loop=True):
+    """Return a cube with an object-level track and one layer per given frame."""
     _ensure_anim_properties()
     _ensure_surface_properties()
     _ensure_trigger_properties()
@@ -3496,11 +3518,18 @@ def _animated_cube(frame_uvs, speed=2.0):
     material.use_nodes = True
     obj.data.materials.clear()
     obj.data.materials.append(material)
-    material.rif_anim_speed = speed
-    for uvs in frame_uvs:
-        frame = material.rif_anim_frames.add()
-        frame.uv = uvs
-    return obj, material
+    base = obj.data.uv_layers.active
+    track = obj.rif_texanims.add()
+    track.material = material
+    track.base_uv = base.name
+    track.speed_fps = speed
+    track.uv_interpolation = uv_interpolation
+    track.loop = loop
+    for number, shift in enumerate(frame_shifts, start=1):
+        layer = _copy_uv_layer(obj, f"RIF_Anim_{number:02d}", shift)
+        frame = track.frames.add()
+        frame.uv_layer = layer.name
+    return obj, material, track
 
 
 def _anim_records(payload):
@@ -3534,15 +3563,16 @@ def _anim_records(payload):
 
 @test
 def test_texture_animation_writes_a_chunk_per_triangle():
-    """An animated material puts one TEXTANIM entry on every triangle of the shape.
+    """An animated object track puts one TEXTANIM entry on every triangle it names.
 
     A cube has six quads; each is split, because the loader writes three UVs per animated
     polygon (`chnkload.cpp:1859`) and the quad path needs merge data this exporter does
     not write.
     """
-    frame = (0.0, 0.0, 0.5, 0.0, 0.0, 0.5)
-    obj, _material = _animated_cube([frame, (0.1, 0.0, 0.6, 0.0, 0.1, 0.5)])
-    data = build_rif_bytes(obj.data, object_name="Cube")
+    obj, _material, _track = _animated_cube([(0.1, 0.0)], speed=2.0)
+    data = build_rif_bytes(
+        obj.data, object_name="Cube",
+        texture_animations=_builder._texture_animations_for(obj))
     payload = _chunk_payload(data, "TEXTANIM")
     assert payload, "TEXTANIM not written"
     records = _anim_records(payload)
@@ -3559,33 +3589,85 @@ def test_texture_animation_writes_a_chunk_per_triangle():
 
 
 @test
-def test_texture_animation_offsets_later_frames_from_the_first():
-    """Frame zero is the resting pose: later frames move the UVs by the captured offset.
-
-    One animation has to fit every triangle of the material, so the file stores each
-    triangle's own UVs plus how far the frame moved from frame zero.
-    """
-    frame_zero = (0.0, 0.0, 0.5, 0.0, 0.0, 0.5)
-    frame_one = (0.1, 0.0, 0.6, 0.0, 0.1, 0.5)
-    obj, _material = _animated_cube([frame_zero, frame_one])
-    data = build_rif_bytes(obj.data, object_name="Cube")
+def test_texture_animation_uses_each_frame_from_its_uv_layer():
+    """Every frame is its own UV layer, copied from the original without edits."""
+    obj, _material, track = _animated_cube([(0.1, 0.0)])
+    data = build_rif_bytes(
+        obj.data, object_name="Cube",
+        texture_animations=_builder._texture_animations_for(obj))
     records = _anim_records(_chunk_payload(data, "TEXTANIM"))
+    poly_number = records[0][0]
     uvs = records[0][2][0]["uvs"]
-    shift = round(0.1 * DEFAULT_UV_PIXELS)
+    polygon = obj.data.polygons[poly_number]
+    base_layer = obj.data.uv_layers[track.base_uv]
+    frame_layer = obj.data.uv_layers[track.frames[0].uv_layer]
     for corner in range(3):
-        x0, y0 = uvs[corner * 2], uvs[corner * 2 + 1]
-        x1, y1 = uvs[6 + corner * 2], uvs[6 + corner * 2 + 1]
-        assert y1 == y0, f"corner {corner} moved in v: {y0} -> {y1}"
-        assert x1 - x0 in (shift, shift + 1, shift - 1), \
-            f"corner {corner} moved {x1 - x0}, expected about {shift}"
-    print(f"    przesuniecie x = {uvs[6] - uvs[0]} px")
+        loop_index = polygon.loop_indices[corner]
+        base_uv = tuple(base_layer.data[loop_index].uv)
+        frame_uv = tuple(frame_layer.data[loop_index].uv)
+        base_px = uv_to_rif_pixels(base_uv[0], base_uv[1],
+                                   DEFAULT_UV_PIXELS, DEFAULT_UV_PIXELS)
+        frame_px = uv_to_rif_pixels(frame_uv[0], frame_uv[1],
+                                    DEFAULT_UV_PIXELS, DEFAULT_UV_PIXELS)
+        assert (uvs[corner * 2], uvs[corner * 2 + 1]) == \
+            (int(base_px[0]), int(base_px[1]))
+        assert (uvs[6 + corner * 2], uvs[6 + corner * 2 + 1]) == \
+            (int(frame_px[0]), int(frame_px[1]))
+    print("    klatka 0 = Base UV, klatka 1 = jej warstwa UV")
+
+
+@test
+def test_texture_animation_truncates_uv_like_the_static_uv_loader():
+    """Half-texel values must truncate, not alternate round-to-even widths."""
+    obj, _material, track = _animated_cube([(0.0, 0.0)])
+    polygon = obj.data.polygons[0]
+    base_layer = obj.data.uv_layers[track.base_uv]
+    frame_layer = obj.data.uv_layers[track.frames[0].uv_layer]
+    for corner, u in enumerate((0.015625, 0.015625, 0.3515625, 0.3515625)):
+        index = polygon.loop_indices[corner]
+        base_layer.data[index].uv = (u, 0.5)
+    for corner, u in enumerate((0.3671875, 0.3671875, 0.703125, 0.703125)):
+        index = polygon.loop_indices[corner]
+        frame_layer.data[index].uv = (u, 0.5)
+    data = build_rif_bytes(
+        obj.data, object_name="Cube",
+        texture_animations=_builder._texture_animations_for(obj))
+    uvs = _anim_records(_chunk_payload(data, "TEXTANIM"))[0][2][0]["uvs"]
+    width_zero = uvs[4] - uvs[0]
+    width_one = uvs[10] - uvs[6]
+    assert width_zero == width_one == 43, (width_zero, width_one, uvs)
+
+
+@test
+def test_texture_animation_preview_frame_clamps_and_wraps():
+    """Preview + on the last frame wraps to 0; any other overshoot clamps."""
+    import inspect
+
+    obj, _material, track = _animated_cube([(0.1, 0.0)])
+    placeables = load_package_module("placeables")
+    track.preview_frame = len(track.frames) + 1
+    placeables._texture_animation_preview_updated(track, bpy.context)
+    assert track.preview_frame == 0
+    assert obj.data.uv_layers.active.name == track.base_uv
+    track.preview_frame = 99
+    placeables._texture_animation_preview_updated(track, bpy.context)
+    assert track.preview_frame == len(track.frames)
+    assert obj.data.uv_layers.active.name == track.frames[-1].uv_layer
+    source = inspect.getsource(placeables.RIF_PT_texture_animation.draw)
+    assert source.index("for frame_number") < source.index(
+        '"rif.anim_frame_add"')
+    assert source.index("for frame_number") < source.index(
+        '"rif.anim_frame_remove"')
+    print("    Preview clamp/wrap; Add/Remove Frame pod listą klatek")
 
 
 @test
 def test_texture_animation_is_absent_without_frames():
     """A material with no frames writes no chunk, and the geometry is untouched."""
-    obj = _make_cube()
-    data = build_rif_bytes(obj.data, object_name="Cube")
+    obj, _material, _track = _animated_cube([])
+    data = build_rif_bytes(
+        obj.data, object_name="Cube",
+        texture_animations=_builder._texture_animations_for(obj))
     assert not _chunk_payload(data, "TEXTANIM"), "a chunk appeared with no frames"
     payload = _chunk_payload(data, "SHPHEAD1")
     assert _read_i32(payload, 28) == len(obj.data.polygons), \
@@ -3595,15 +3677,52 @@ def test_texture_animation_is_absent_without_frames():
 @test
 def test_texture_animation_reports_a_frame_outside_the_texture():
     """A frame outside 0..1 is an error: the sampler would clamp to the edge."""
-    _ensure_anim_properties()
-    obj, material = _animated_cube([(0.0, 0.0, 0.5, 0.0, 0.0, 0.5)])
-    frame = material.rif_anim_frames.add()
-    frame.uv = (1.5, 0.0, 0.5, 0.0, 0.0, 0.5)
+    obj, _material, track = _animated_cube([(0.0, 0.0)])
+    layer = obj.data.uv_layers[track.frames[0].uv_layer]
+    layer.data[0].uv = (1.5, 0.2)
     operators = load_operators()
-    objs = operators._gather_meshes(bpy.context, False)
-    problems = operators._texture_anim_problems(bpy.context, objs)
+    problems = operators._texture_anim_problems(bpy.context, [obj])
     assert any("outside" in problem for problem in problems), problems
     print(f"    zgloszone: {problems[0][:64]}...")
+
+
+@test
+def test_texture_animation_writes_the_object_track_flags():
+    """UV Interpolation is bit 0x8 and Loop off is noloop 0x4."""
+    obj, _material, _track = _animated_cube(
+        [(0.1, 0.0)], speed=3.0, uv_interpolation=True, loop=False)
+    data = build_rif_bytes(
+        obj.data, object_name="Cube",
+        texture_animations=_builder._texture_animations_for(obj))
+    sequence = _anim_records(_chunk_payload(data, "TEXTANIM"))[0][2][0]
+    assert sequence["speed"] == round(3.0 * 65536), sequence["speed"]
+    assert sequence["flags"] & 0x8, sequence["flags"]
+    assert sequence["flags"] & 0x4, sequence["flags"]
+
+
+@test
+def test_texture_animation_export_keeps_the_base_uv_untouched():
+    """Exporting animation reads the Base UV; it never rewrites its values."""
+    obj, _material, track = _animated_cube([(0.1, 0.0)])
+    base = obj.data.uv_layers[track.base_uv]
+    before = [tuple(entry.uv) for entry in base.data]
+    build_rif_bytes(
+        obj.data, object_name="Cube",
+        texture_animations=_builder._texture_animations_for(obj))
+    assert [tuple(entry.uv) for entry in base.data] == before
+
+
+@test
+def test_texture_animation_editmode_addframe_and_panel_name():
+    """Add Frame must copy through bmesh when the mesh's layer data is empty."""
+    import inspect
+
+    placeables = load_package_module("placeables")
+    source = inspect.getsource(placeables.RIF_OT_anim_frame_add.execute)
+    assert "bmesh.from_edit_mesh" in source
+    assert '"EDIT"' in source
+    assert placeables.RIF_PT_texture_animation.bl_label == "AvP Texture Animation"
+    print("    Edit Mode copy przez bmesh; panel AvP Texture Animation")
 
 
 def _ensure_link_properties():

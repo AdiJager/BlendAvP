@@ -87,7 +87,8 @@ from bpy.props import (
 )
 from bpy_extras.io_utils import ExportHelper, ImportHelper
 from mathutils import Vector
-from .rif.builder import build_rif_bytes, build_rif_multi, build_rif_level
+from .rif.builder import (build_rif_bytes, build_rif_multi, build_rif_level,
+                          _texture_animations_for)
 from .rif.chunks.environment import (
     ORIENTATION_UNITS_PER_TURN, generator_flags, GENERATE_ALIENS,
     GENERATE_MARINES,
@@ -375,6 +376,7 @@ class RIF_OT_export(bpy.types.Operator, ExportHelper):
             obj.data,
             object_name=obj.name,
             include_prelight=True,
+            texture_animations=_texture_animations_for(obj),
         )
 
     def _export_collection(self, context):
@@ -3361,61 +3363,107 @@ def _integrity_problems(context, objs):
 
 
 def _texture_anim_problems(context, objs):
-    """Return what is wrong with the materials' UV animations, worst first.
+    """Return what is wrong with the objects' texture animations.
 
-    Every failure here is silent in the game. `SetupAnimOnTriangle` returns without a word
-    when the polygon has no UVs (`chnkload.cpp:1823`), a material with no texture has
-    nothing to sample, and a frame outside the texture reads whatever the sampler clamps
-    to. Nothing else in the pipeline would tell the author.
+    Every failure here is silent in the game: the loader skips a polygon with no
+    UVs, a missing frame layer leaves no UV to write, and a frame outside the
+    texture reads whatever the sampler clamps to. Nothing else in the pipeline
+    would tell the author.
     """
-    from .rif.builder import rim_name_for_material
-
     problems = []
-    animated = set()
-
-    for material in _scene_materials(context):
-        frames = getattr(material, "rif_anim_frames", None)
-        if not frames:
-            continue
-        animated.add(material.name)
-
-        if not rim_name_for_material(material):
-            problems.append(
-                f"material {material.name!r} animates but has no texture, so there is "
-                f"nothing to sample")
-
-        if len(frames) > 255:
-            problems.append(
-                f"material {material.name!r} has {len(frames)} frames; retail never "
-                f"uses more than 6 and the runtime's frame counter may not hold them")
-
-        for index, frame in enumerate(frames):
-            values = list(frame.uv)
-            if len(values) != 6:
-                problems.append(
-                    f"frame {index} of {material.name!r} does not hold three UV "
-                    f"corners")
-                continue
-            outside = [value for value in values if value < 0.0 or value > 1.0]
-            if outside:
-                problems.append(
-                    f"frame {index} of {material.name!r} samples outside its "
-                    f"texture ({outside[0]:.2f})")
-
     for obj in objs:
+        tracks = getattr(obj, "rif_texanims", None)
         mesh = getattr(obj, "data", None)
-        if mesh is None or not getattr(mesh, "materials", None):
+        if not tracks or mesh is None:
             continue
-        if getattr(mesh, "uv_layers", None) and mesh.uv_layers.active:
-            continue
-        for material in mesh.materials:
-            if material is not None and material.name in animated:
+        layer_names = {layer.name for layer in mesh.uv_layers}
+        seen_materials = set()
+        for track_number, track in enumerate(tracks, start=1):
+            label = f"texture animation {track_number} of {obj.name!r}"
+            material = getattr(track, "material", None)
+            if material is None:
+                problems.append(f"{label} has no Material")
+                continue
+            if material not in list(mesh.materials):
                 problems.append(
-                    f"{obj.name!r} uses animated material {material.name!r} but has no "
-                    f"UV layer, so the loader skips the animation")
-                break
+                    f"{label}: material {material.name!r} is not in this "
+                    f"object's material slots")
+                continue
+            material_name = material.name
+            if material_name in seen_materials:
+                problems.append(
+                    f"{label} repeats material {material_name!r}; only the last "
+                    f"track for that material is exported")
+            seen_materials.add(material_name)
+
+            base_name = getattr(track, "base_uv", "") or ""
+            if base_name not in layer_names:
+                problems.append(
+                    f"{label}: Base UV layer {base_name!r} is missing")
+            frame_names = [getattr(frame, "uv_layer", "") or ""
+                           for frame in track.frames]
+            if not frame_names:
+                problems.append(f"{label} has no frames yet")
+                continue
+            for frame_number, layer_name in enumerate(frame_names, start=1):
+                if not layer_name:
+                    problems.append(
+                        f"frame {frame_number} of {label} has no UV layer")
+                elif layer_name == base_name:
+                    problems.append(
+                        f"frame {frame_number} of {label} uses the Base UV "
+                        f"layer {layer_name!r} as its own")
+                elif layer_name not in layer_names:
+                    problems.append(
+                        f"frame {frame_number} of {label} names missing UV "
+                        f"layer {layer_name!r}")
+            count = len(frame_names) + 1
+            if count > 32767:
+                problems.append(
+                    f"{label} has {count} frames; the engine holds at most "
+                    f"32767")
+            elif count > 6:
+                problems.append(
+                    f"{label} has {count} frames; retail never uses more than 6")
+
+            base_layer = _texture_uv_layer(mesh, base_name)
+            frame_layers = [_texture_uv_layer(mesh, name)
+                            for name in frame_names]
+            layers = [base_layer] + frame_layers
+            if any(layer is None or len(layer.data) < len(mesh.loops)
+                   for layer in layers):
+                continue
+            material_slots = [slot for slot, slot_material
+                              in enumerate(mesh.materials)
+                              if slot_material == material]
+            for frame_number, layer in enumerate(layers):
+                outside = None
+                for polygon in mesh.polygons:
+                    if polygon.material_index not in material_slots:
+                        continue
+                    for loop_index in polygon.loop_indices:
+                        u, v = layer.data[loop_index].uv
+                        if not (0.0 <= u <= 1.0 and 0.0 <= v <= 1.0):
+                            outside = (u, v)
+                            break
+                    if outside is not None:
+                        break
+                if outside is not None:
+                    problems.append(
+                        f"frame {frame_number} of {label} samples outside "
+                        f"its texture ({outside[0]:.2f}, {outside[1]:.2f})")
 
     return problems
+
+
+def _texture_uv_layer(mesh, name):
+    """Return the named UV layer of `mesh`, or None."""
+    if mesh is None or not name:
+        return None
+    for layer in mesh.uv_layers:
+        if layer.name == name:
+            return layer
+    return None
 
 
 def _prune_stale_links(objs, valid_names):

@@ -251,7 +251,8 @@ LIGHT_LOCAL_FLAG_RUNTIME = 0x00000010
 # ------------------------------------------------------------------ public API
 
 def build_rif_bytes(mesh, object_name: str = None,
-                    include_prelight: bool = True) -> bytes:
+                    include_prelight: bool = True,
+                    texture_animations=None) -> bytes:
     """Serialise a single Blender mesh to a REBINFF2 byte buffer.
 
     include_prelight : when True (default), emit an all-white SHPVTINT
@@ -267,6 +268,7 @@ def build_rif_bytes(mesh, object_name: str = None,
 
     shape = _build_shape_chunk(
         mesh, object_name, 1, slot_bitmaps, shape_flags=shape_flags,
+        texture_animations=texture_animations,
     )
 
     num_vertices = len(mesh.vertices)
@@ -318,6 +320,7 @@ def build_rif_multi(objects, hierarchy=None, visibility=None,
             obj.data, obj.name, file_id, slot_bitmaps,
             shape_flags=shape_flags, recentre=True,
             matrix=_rotation_scale_matrix(obj),
+            texture_animations=_texture_animations_for(obj),
         )
         shapes.append(shape)
 
@@ -719,6 +722,7 @@ def build_rif_level(objects, level_name, texture_paths=None, texture_sizes=None,
                          and not getattr(obj, "rif_module_door", False)),
             slot_sizes=_slot_sizes_for(slot_bitmaps, texture_paths,
                                        texture_sizes),
+            texture_animations=_texture_animations_for(obj),
         )
         if fragments is not None:
             shape.children.append(fragments)
@@ -860,6 +864,8 @@ def build_rif_level(objects, level_name, texture_paths=None, texture_sizes=None,
                     if entry.get("object") is not None else None),
             slot_sizes=_slot_sizes_for(bitmap_slots, texture_paths,
                                        texture_sizes),
+            texture_animations=(_texture_animations_for(entry["object"])
+                                if entry.get("object") is not None else None),
         )
         if fragments is not None:
             shape.children.append(fragments)
@@ -1175,7 +1181,8 @@ def _slot_sizes_for(slot_bitmaps, texture_paths, texture_sizes):
 
 def _build_shape_chunk(mesh, object_name, file_id_num, slot_bitmaps,
                        shape_flags=None, recentre=False, matrix=None,
-                       slot_flags=None, slot_sizes=None, flip_floors=False):
+                       slot_flags=None, slot_sizes=None, flip_floors=False,
+                       texture_animations=None):
     """Return a fully assembled REBSHAPE chunk for one mesh.
 
     shape_flags : SHPHEAD1.flags value; defaults to SHAPE_FLAGS_DEFAULT.
@@ -1199,7 +1206,8 @@ def _build_shape_chunk(mesh, object_name, file_id_num, slot_bitmaps,
         _extract_geometry(mesh, slot_bitmaps, matrix,
                           slot_flags if slot_flags is not None
                           else _slot_flags(mesh), slot_sizes,
-                          flip_floors=flip_floors)
+                          flip_floors=flip_floors,
+                          texture_animations=texture_animations)
     offset = (0, 0, 0)
     if recentre:
         offset = _compute_centre(_compute_bounds(verts_int))
@@ -1242,20 +1250,18 @@ def _build_shape_chunk(mesh, object_name, file_id_num, slot_bitmaps,
 def _build_texture_animation(animated):
     """Return the TEXTANIM chunk for one shape's animated triangles.
 
-    Frame zero is the resting pose. Every triangle keeps its own UVs for that frame, so
-    what the file stores per frame is the triangle's UVs plus how far the frame moved from
-    frame zero -- one animation then fits every triangle of the material instead of pulling
-    them all onto the same corner of the texture.
+    Every frame is stored as absolute UVs taken from its own UV layer. Frame zero
+    is the Base UV layer; the other layers are full copies the author edits in
+    the UV Editor. The original UV data therefore never has to be moved for an
+    animation frame.
     """
     polygons = []
     for item in animated:
         frames = item["frames"]
-        base = frames[0]
         uvs = []
         for frame in frames:
             for index in range(6):
-                uvs.append(int(round(item["uv"][index] + frame[index]
-                                     - base[index])))
+                uvs.append(int(round(frame[index])))
         polygons.append({
             "poly": item["poly"],
             "num_verts": 3,
@@ -2401,38 +2407,61 @@ ANIM_FLAG_SMOOTH = 0x00000008
 ANIM_FLAG_STOP = 0x00000004
 
 
-def _material_animation(material):
-    """Return the texture animation stored on `material`, or None.
+def _uv_layer_named(mesh, name):
+    """Return the mesh's UV layer called `name`, or None."""
+    if mesh is None or not name:
+        return None
+    for layer in mesh.uv_layers:
+        if layer.name == name:
+            return layer
+    return None
 
-    The frames are held in Blender's normalised UV space; `_frames_in_pixels` converts them
-    with the size of the slot's own material, the same size the polygon UVs use. Read with
-    `getattr` because the builder runs in tests without the add-on registered.
+
+def _texture_animations_for(obj):
+    """Return the object-level texture-animation tracks as plain dictionaries.
+
+    A track names its target material, its untouched Base UV layer and the UV
+    layer of each frame after that base. `getattr` keeps the builder usable by
+    tests that do not register the add-on's PropertyGroups.
     """
-    frames = getattr(material, "rif_anim_frames", None)
-    if not frames:
-        return None
-    uvs = [tuple(float(value) for value in frame.uv) for frame in frames]
-    if not uvs or len(uvs[0]) != 6:
-        return None
-    flags = 0
-    if getattr(material, "rif_anim_smooth", False):
-        flags |= ANIM_FLAG_SMOOTH
-    if getattr(material, "rif_anim_stop", False):
-        flags |= ANIM_FLAG_STOP
-    speed = int(round(float(getattr(material, "rif_anim_speed", 2.0))
-                       * ANIM_SPEED_SCALE))
-    return {"speed": speed, "flags": flags, "frames": uvs}
-
-
-def _frames_in_pixels(frames, width, height):
-    """Return each frame's six UV values in texture pixels."""
-    converted = []
-    for frame in frames:
-        converted.append(tuple(
-            value for index in (0, 2, 4)
-            for value in uv_to_rif_pixels(frame[index], frame[index + 1],
-                                          width, height)))
-    return converted
+    tracks = getattr(obj, "rif_texanims", None) if obj is not None else None
+    if not tracks:
+        return []
+    result = []
+    for track in tracks:
+        material = getattr(track, "material", None)
+        if material is None:
+            continue
+        frames = getattr(track, "frames", None)
+        if not frames:
+            continue
+        frame_layers = []
+        for frame in frames:
+            name = str(getattr(frame, "uv_layer", "") or "")
+            if not name:
+                frame_layers = []
+                break
+            frame_layers.append(name)
+        if not frame_layers:
+            continue
+        base_uv = str(getattr(track, "base_uv", "") or "")
+        if not base_uv:
+            continue
+        flags = 0
+        if getattr(track, "uv_interpolation", False):
+            flags |= ANIM_FLAG_SMOOTH
+        if not getattr(track, "loop", True):
+            flags |= ANIM_FLAG_STOP
+        speed = int(round(float(getattr(track, "speed_fps", 2.0))
+                          * ANIM_SPEED_SCALE))
+        result.append({
+            "material": material,
+            "base_uv": base_uv,
+            "speed": speed,
+            "flags": flags,
+            "frame_layers": frame_layers,
+        })
+    return result
 
 
 # A quad whose fourth corner is further than this from the plane of the first
@@ -2535,7 +2564,8 @@ def _split_quad(indices, uvs, verts):
 
 
 def _extract_geometry(mesh, slot_bitmaps, matrix=None, slot_flags=None,
-                     slot_sizes=None, split_animated=True, flip_floors=False):
+                     slot_sizes=None, split_animated=True, flip_floors=False,
+                     texture_animations=None):
     """Return (verts_int, vert_normals, polys, poly_normals, uv_lists, animated).
 
     `animated` lists the triangles whose material carries a texture animation, with the
@@ -2633,8 +2663,41 @@ def _extract_geometry(mesh, slot_bitmaps, matrix=None, slot_flags=None,
     poly_normals = []
     uv_lists = []
     animated = []
-    animations = ([_material_animation(material) for material in mesh.materials]
-                  if split_animated else [None] * len(mesh.materials))
+    animations = [None] * len(mesh.materials)
+    slot_uv_layers = [uv_layer] * len(mesh.materials)
+    if split_animated and texture_animations:
+        valid_animations = []
+        material_slots = list(mesh.materials)
+        for track in texture_animations:
+            material = track.get("material")
+            if not any(slot_material is not None
+                       and slot_material == material
+                       for slot_material in material_slots):
+                continue
+            base_layer = _uv_layer_named(mesh, track.get("base_uv", ""))
+            frame_layers = [_uv_layer_named(mesh, name)
+                            for name in track.get("frame_layers", ())]
+            layers = [base_layer] + frame_layers
+            if (base_layer is None or not frame_layers
+                    or any(layer is None or len(layer.data) < len(mesh.loops)
+                           for layer in layers)):
+                continue
+            valid_animations.append((track, base_layer, frame_layers))
+        if valid_animations:
+            fallback_layer = valid_animations[0][1]
+            slot_uv_layers = [fallback_layer] * len(slot_uv_layers)
+            for track, base_layer, frame_layers in valid_animations:
+                animation = {
+                    "speed": track.get("speed", 0),
+                    "flags": track.get("flags", 0),
+                    "base_layer": base_layer,
+                    "frame_layers": frame_layers,
+                }
+                for slot_index, slot_material in enumerate(mesh.materials):
+                    if (slot_material is not None
+                            and slot_material == track.get("material")):
+                        animations[slot_index] = animation
+                        slot_uv_layers[slot_index] = base_layer
 
     poly_index = 0
     for poly in mesh.polygons:
@@ -2652,12 +2715,16 @@ def _extract_geometry(mesh, slot_bitmaps, matrix=None, slot_flags=None,
         face_normal = blender_to_rif_axis(n.x, n.y, n.z)
 
         slot = poly.material_index
+        animation = animations[slot] if slot < len(animations) else None
+        poly_uv_layer = (slot_uv_layers[slot]
+                         if slot < len(slot_uv_layers) else uv_layer)
 
         # A UV layer can exist and still hold nothing: deleting every face of a
         # mesh leaves the layer behind with an empty collection, and indexing it
         # raises IndexError rather than returning zeros. The loop count is the
         # honest test -- the layer is only useful if it covers this mesh's loops.
-        if uv_layer is not None and len(uv_layer.data) >= len(mesh.loops):
+        if (poly_uv_layer is not None
+                and len(poly_uv_layer.data) >= len(mesh.loops)):
             # Converted here, not later: the size belongs to this polygon's own
             # material and `slot` is the only place that is known. One shape can
             # mix a 128x128 wall with a 512x512 floor, so a single size per
@@ -2666,7 +2733,7 @@ def _extract_geometry(mesh, slot_bitmaps, matrix=None, slot_flags=None,
                              if slot_sizes and slot < len(slot_sizes)
                              else (DEFAULT_UV_PIXELS, DEFAULT_UV_PIXELS))
             loop_uvs = [uv_to_rif_pixels(u, v, width, height)
-                        for (u, v) in (tuple(uv_layer.data[li].uv)
+                        for (u, v) in (tuple(poly_uv_layer.data[li].uv)
                                        for li in poly.loop_indices)]
         else:
             width, height = (slot_sizes[slot]
@@ -2676,11 +2743,22 @@ def _extract_geometry(mesh, slot_bitmaps, matrix=None, slot_flags=None,
                                         shape_bounds["min"], shape_bounds["max"],
                                         width, height)
 
+        frame_loop_uvs = [loop_uvs]
+        if animation is not None:
+            for frame_layer in animation["frame_layers"]:
+                frame_loop_uvs.append([
+                    uv_to_rif_pixels(u, v, width, height)
+                    for (u, v) in (tuple(frame_layer.data[li].uv)
+                                   for li in poly.loop_indices)
+                ])
+
         if reverse_winding:
             # After the UVs are read, so both lists turn together: the winding
             # decides which side is the front, and the UVs belong to vertices.
             indices = list(reversed(indices))
-            loop_uvs = list(reversed(loop_uvs))
+            frame_loop_uvs = [list(reversed(frame_uvs))
+                              for frame_uvs in frame_loop_uvs]
+            loop_uvs = frame_loop_uvs[0]
 
         if flip_floors:
             heights = [verts_int[index][1] for index in indices]
@@ -2695,12 +2773,12 @@ def _extract_geometry(mesh, slot_bitmaps, matrix=None, slot_flags=None,
                     (down and max(heights) <= floor_level + FLOOR_TOLERANCE_MM)
                     or (up and min(heights) >= ceiling_level - FLOOR_TOLERANCE_MM)):
                 indices = list(reversed(indices))
-                loop_uvs = list(reversed(loop_uvs))
+                frame_loop_uvs = [list(reversed(frame_uvs))
+                                  for frame_uvs in frame_loop_uvs]
+                loop_uvs = frame_loop_uvs[0]
                 face_normal = tuple(-value for value in face_normal)
 
         bitmap_idx = slot_bitmaps[slot] if slot < len(slot_bitmaps) else 0
-
-        animation = animations[slot] if slot < len(animations) else None
 
         # Three reasons a polygon is written as two or more triangles: it is an
         # n-gon, its material animates (the engine's animation setup writes three
@@ -2716,13 +2794,24 @@ def _extract_geometry(mesh, slot_bitmaps, matrix=None, slot_flags=None,
                                 and len(indices) == 4):
             triangles = [[indices[0], indices[i], indices[i + 1]]
                          for i in range(1, len(indices) - 1)]
-            triangle_uvs = [[loop_uvs[0], loop_uvs[i], loop_uvs[i + 1]]
-                            for i in range(1, len(indices) - 1)]
+            triangle_uv_frames = [
+                [[frame_uvs[0], frame_uvs[i], frame_uvs[i + 1]]
+                 for i in range(1, len(indices) - 1)]
+                for frame_uvs in frame_loop_uvs
+            ]
         elif skewed_quad:
-            triangles, triangle_uvs = _split_quad(indices, loop_uvs, verts_int)
+            triangles, _triangle_uvs = _split_quad(
+                indices, loop_uvs, verts_int)
+            triangle_uv_frames = []
+            for frame_uvs in frame_loop_uvs:
+                _, split_uvs = _split_quad(indices, frame_uvs, verts_int)
+                triangle_uv_frames.append(split_uvs)
         else:
-            triangles, triangle_uvs = [indices], [loop_uvs]
-        for tri, tri_uvs in zip(triangles, triangle_uvs):
+            triangles = [indices]
+            triangle_uv_frames = [[frame_uvs]
+                                  for frame_uvs in frame_loop_uvs]
+        for triangle_number, tri in enumerate(triangles):
+            tri_uvs = triangle_uv_frames[0][triangle_number]
             polys.append(_make_poly_record(
                 tri, poly_index, bitmap_idx,
                 slot_flags[slot] if slot_flags and slot < len(slot_flags)
@@ -2736,11 +2825,18 @@ def _extract_geometry(mesh, slot_bitmaps, matrix=None, slot_flags=None,
                 animated.append({
                     "poly": poly_index,
                     "bitmap": bitmap_idx,
-                    "uv": [value for pair in tri_uvs for value in pair],
                     "speed": animation["speed"],
                     "flags": animation["flags"],
-                    "frames": _frames_in_pixels(animation["frames"],
-                                                width, height),
+                    "frames": [
+                        # The engine stores the static UV floats and the loader
+                        # casts them to int (ProcessUVCoord: `(int)u`). TEXTANIM
+                        # is int-only, so it must truncate the same way or exact
+                        # half-texel values (e.g. 44.5) round up on some frames
+                        # and down on others, changing a frame's width by a pixel.
+                        [int(value) for pair in frame_uvs[triangle_number]
+                         for value in pair]
+                        for frame_uvs in triangle_uv_frames
+                    ],
                 })
             poly_index += 1
 
