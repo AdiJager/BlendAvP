@@ -3056,6 +3056,24 @@ def _uv_problems(context, objs):
     return problems
 
 
+def _is_door_morph_target(obj):
+    """Return True when `obj` is the mesh child a door module morphs to.
+
+    `build_rif_level` takes the first mesh child of each `rif_module_door`
+    module as the door leaf and writes it as SHPMORPH > SUBSHAPE. That leaf
+    deliberately has its own pivot -- the engine blends it to the module, so
+    its origin is not the world origin and the module-pivot warning does not
+    apply to it.
+    """
+    parent = getattr(obj, "parent", None)
+    if parent is None or not getattr(parent, "rif_module_door", False):
+        return False
+    for child in getattr(parent, "children", ()):
+        if getattr(child, "type", None) == "MESH":
+            return child == obj
+    return False
+
+
 def _origin_problems(context, objs):
     """Return one problem per module whose origin is not the world origin.
 
@@ -3072,6 +3090,8 @@ def _origin_problems(context, objs):
     problems = []
     for obj in _module_meshes(objs):
         if getattr(obj, "rif_module_door", False):
+            continue
+        if _is_door_morph_target(obj):
             continue
         origin = obj.matrix_world.translation
         if max(abs(origin.x), abs(origin.y), abs(origin.z)) <= 1e-6:

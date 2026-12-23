@@ -563,6 +563,26 @@ def test_a_module_whose_origin_is_not_at_zero_is_reported():
 
 
 @test
+def test_a_door_morph_target_is_not_warned_about_its_pivot():
+    """The mesh child the builder uses as SHPMORPH keeps its own pivot."""
+    _ensure_alt_properties()
+    operators = load_operators()
+    if not hasattr(bpy.types.Object, "rif_module_door"):
+        bpy.types.Object.rif_module_door = bpy.props.BoolProperty(default=False)
+
+    _zero, _away, door, leaf = _cubes_at(
+        [(0.0, 0.0, 0.0), (4.0, 0.0, 0.0), (8.0, 0.0, 0.0), (12.0, 0.0, 0.0)])
+    door.rif_module_door = True
+    leaf.parent = door
+    bpy.context.view_layer.update()
+    assert leaf.matrix_world.translation.length > 1e-6
+
+    problems = operators._origin_problems(bpy.context, [door, leaf])
+    text = " ".join(problems)
+    assert leaf.name not in text, problems
+
+
+@test
 def test_the_lift_does_not_offer_the_track_behavior_options():
     """A platform lift ignores the track controller's options, so hide them.
 
