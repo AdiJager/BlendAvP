@@ -150,8 +150,8 @@ Full documentation can be read at: [BlendAvP Wiki](https://github.com/AdiJager/B
 ---
 ## Credits
 
-Project Moderator - AdiJager
-Code Generator: Deep Seek Flash 4.1
+* P**roject Moderator:** - AdiJager
+* **Code Generator:** Deep Seek Flash 4.1
 
 Special thanks to the original developers of the game, for creating the most badass FPS of all time still worth modding, despite the passage of over twenty years. Double thanks for open-sourcing the game's code, as without it the exporter project would not have been possible.
 
