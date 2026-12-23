@@ -3282,18 +3282,13 @@ def _virtual_switch_problems(context, objs=None):
 
 
 def _mission_objective_problems(context):
-    """Return warnings for a goal that starts impossible, or has text nobody sees.
+    """Return warnings for a goal that starts impossible.
 
     Clearing `Possible` clears `MissionFlag_CurrentlyPossible`, and the engine then
     ignores every request to the goal: `bAchievable()` is false until a switch sends
     the MakePossible bit of the code (`on, code 6` = 13, or `on, code 2` = 5). A level
     whose goal waits for that and no switch in the scene sends it can never finish.
     A lever sends the code through its Extra Info field (bit 2).
-
-    `Complete Text` with the level-ending effect is never seen: `OnTriggering()` sets
-    `AvP.LevelCompleted` and `winmain.c:632-636` draws the statistics screen that same
-    frame, so the HUD text report queued a moment earlier never reaches the screen.
-    The text belongs in a Text Message, with the goal sent after a Time Delay switch.
     """
     from .placeables import (KIND_AREA_SWITCH, KIND_LINK_SWITCH,
                              KIND_MISSION_OBJECTIVE, KIND_MULTI_SWITCH,
@@ -3315,13 +3310,6 @@ def _mission_objective_problems(context):
         settings = getattr(obj, "rif_placeable", None)
         if settings is None:
             continue
-        if getattr(settings, "objective_complete", 0):
-            problems.append(
-                f"Mission Objective {obj.name!r} has Complete Text set, but a "
-                f"goal that ends the level goes to the statistics screen in the "
-                f"same frame, so the text is never seen. Clear it and show a "
-                f"Text Message, then send the goal 'on' through a Time Delay "
-                f"switch")
         if bool(settings.objective_possible):
             continue
         enabled = False

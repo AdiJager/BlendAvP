@@ -6555,14 +6555,8 @@ def test_mission_objective_possible_off_needs_a_makepossible_switch():
 
 
 @test
-def test_mission_objective_complete_text_on_ending_goal_is_reported():
-    """Complete Text never reaches the screen when the goal ends the level.
-
-    OnTriggering sets AvP.LevelCompleted and winmain.c:632-636 draws the statistics
-    screen in that same frame, so the HUD text report queued a moment earlier is
-    never shown. Validate Level tells the author to put the line in a Text Message
-    and send the goal after a Time Delay switch instead.
-    """
+def test_mission_objective_complete_text_is_not_reported():
+    """Complete Text is valid now; the old statistics-screen warning is gone."""
     placeables = load_package_module("placeables")
     group = placeables.RIF_PlaceableSettings
     for cls in (placeables.RIF_SwitchTarget, group):
@@ -6575,16 +6569,10 @@ def test_mission_objective_complete_text_on_ending_goal_is_reported():
         bpy.context.collection.objects.link(goal)
         goal[placeables.PLACEABLE_PROP] = placeables.KIND_MISSION_OBJECTIVE
         goal.rif_placeable.kind = placeables.KIND_MISSION_OBJECTIVE
-        operators = load_operators()
-        assert not operators._mission_objective_problems(bpy.context)
-
         goal.rif_placeable.objective_complete = 48
-        problems = operators._mission_objective_problems(bpy.context)
-        assert problems and "Complete Text" in problems[0] and "Goal" in problems[0], \
-            problems
-        goal.rif_placeable.objective_complete = 0
-        assert not operators._mission_objective_problems(bpy.context)
-        print("    Complete Text na celu kończącym poziom: ostrzeżenie walidatora")
+        operators = load_operators()
+        assert not operators._mission_objective_problems(bpy.context), \
+            "Complete Text must no longer be reported"
     finally:
         del bpy.types.Object.rif_placeable
 
