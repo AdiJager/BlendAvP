@@ -34,7 +34,6 @@ If the installation went successfully, under the **"Add"** menu (in object mode)
 
 ![](img/export.png)
 
----
 ## Configuration
 
 After installation, the **Aliens vs Predator RIF Exporter** extension will appear in the extensions list. However, to use it fully, a few additional steps are still needed.
