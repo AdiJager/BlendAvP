@@ -1,6 +1,5 @@
 # BlendAvP - Blender RIF Exporter
 
----
 ## A Few Words of Introduction
 
 This project aims to offer modernized modding tools for the game Aliens vs Predator (1999/Classic). It is developed as a full-fledged extension for the Blender editor and is, as far as possible, independent - most operations that could previously be done on the game using the official modding tools should now be doable with the help of this extension.
@@ -11,8 +10,6 @@ In addition, the entire overall UI design of the plugin was developed by me, wit
 Nevertheless - some bugs will surely happen, and if you encounter any (or have suggestions for improvements), let me know on git issues and/or in the project "discussions" - I'll see what can be done :)
 
 Adi
-
----
 ## Download
 
 The RIF Exporter - is hosted by me on GitHub - and I recommend it as the most up-to-date source of ready-to-install releases. Additionally, I upload the extension on IndieDB/Moddb - however, these don't have every version and are generally a bit behind with releases.
@@ -22,7 +19,6 @@ I will also try to add the project to the official Blender extensions hosting - 
 * ModDB: https://www.moddb.com/mods/blendavp-blender-rif-exporter
 * Blender Extensions: *Coming Soon*
 
----
 ## Requirements
 
 The original version of the extension was developed on Blender 5.2, but it should work on any version of the editor starting from version 4.4.
@@ -30,7 +26,6 @@ Additionally (of course) the game itself is required, as the extension reaches i
 
 Optional: it's worth having a **shape_rifs** folder in the game installation folder from the official modding tools package, which will allow the extension to import models used in the game into the Blender scene. It is not required, but it makes work much easier. Otherwise, all level objects will have to be modeled manually. More about this in the "configuration" section.
 
----
 ## Installation
 
 Installation is trivially simple and doesn't differ at all from other Blender extensions. After saving the .zip archive to disk (in any folder), just open Blender and go to its settings via: **Edit => Preferences...**
@@ -86,7 +81,6 @@ If the folder is already available, pressing **Load Shapes** will create a new s
 
 The **Fox Editing Tools** itself must be found and downloaded on your own from the Internet. The extension does not include it and will not include it for licensing reasons.
 
----
 ## Quick Start
 
 Below is a quick recipe for a basic custom level:
@@ -142,12 +136,10 @@ Both the ambient (world tab) and point light are typical Blender objects and don
 	* Modules are used in the game to generate collision, navigation, and culling calculations, so they are not optional!
 	* If the level has more than one module, they must be linked for proper operation (this can be done automatically on export by constructing a hierarchy in the Outliner or by adding entries to the list in the Object tab)
 
----
 ## Manual
 
 Full documentation can be read at: [BlendAvP Wiki](https://github.com/AdiJager/BlendAvP/wiki)
 
----
 ## Credits
 
 * P**roject Moderator:** AdiJager
@@ -155,7 +147,6 @@ Full documentation can be read at: [BlendAvP Wiki](https://github.com/AdiJager/B
 
 Special thanks to the original developers of the game, for creating the most badass FPS of all time still worth modding, despite the passage of over twenty years. Double thanks for open-sourcing the game's code, as without it the exporter project would not have been possible.
 
----
 ## License
 
 The exporter uses no game assets, and the Blender extension's Python code itself is a reinterpretation of the original game's RIF format sources. The extension source is published under the terms of the **GPL-3.0-or-later** license.
