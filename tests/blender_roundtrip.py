@@ -769,7 +769,7 @@ def test_uv_flips_v_for_the_engine():
 
 @test
 def test_bitmap_idx_defaults_to_slot_index():
-    """Two material slots → bitmap_idx 0 and 1 in poly records."""
+    """Two material slots → bitmap_idx 1 and 2 in poly records (from 1, as retail)."""
     obj = _make_cube()
     mat0 = bpy.data.materials.new(name="Mat0")
     mat1 = bpy.data.materials.new(name="Mat1")
@@ -783,7 +783,7 @@ def test_bitmap_idx_defaults_to_slot_index():
     seen = set()
     for i, (_eng, _n, _f, colour, _vi) in enumerate(_iter_poly_records(payload)):
         seen.add(colour & POLY_BITMAP_MASK)
-    assert seen == {0, 1}, f"expected bitmap_idx in {{0,1}}, got {seen}"
+    assert seen == {1, 2}, f"expected bitmap_idx in {{1,2}}, got {seen}"
 
 
 @test
@@ -816,7 +816,7 @@ def test_bitmap_idx_matches_bmpnames_index():
     # Start from an empty scene. Objects left behind by an earlier test carry
     # their own `rif_bitmap_idx` (test_bitmap_idx_custom_property_override sets
     # 7), and the builder reads that property in preference to the slot index,
-    # so a leak here shows up as "bitmap_idx 7 is not in BMPNAMES {0,1,2}".
+    # so a leak here shows up as "bitmap_idx 7 is not in BMPNAMES {1,2,3}".
     _clear_scene()
 
     # Build both objects BEFORE touching `_make_cube`, because that helper
@@ -835,7 +835,7 @@ def test_bitmap_idx_matches_bmpnames_index():
     mat_c = bpy.data.materials.new(name="gamma.RIM")
 
     # Object one: alpha, beta. Object two: gamma only. Under the old slot-index
-    # default, gamma would have been written as index 0 == alpha.
+    # default, gamma would have been written as alpha's index.
     first.data.materials.append(mat_a)
     first.data.materials.append(mat_b)
     second.data.materials.append(mat_c)
@@ -863,7 +863,8 @@ def test_bitmap_idx_matches_bmpnames_index():
     print(f"        [diag] indeksy z buildera: "
           f"{[_builder._resolve_bitmap_indices(o.data, paths) for o in (first, second)]}")
 
-    # BMPNAMES must declare exactly those paths, indexed 0..2.
+    # BMPNAMES must declare exactly those paths, indexed 1..3: retail files
+    # number from 1, and the original editor crashes on a polygon naming 0.
     idx, size = _find_chunk(data, "BMPNAMES")
     assert idx > 0, "no BMPNAMES chunk in the exported level"
     header, = struct.unpack_from("<I", data, idx + 12)
@@ -877,7 +878,7 @@ def test_bitmap_idx_matches_bmpnames_index():
         declared.add(index)
         nul = data.index(b"\x00", pos + 20)
         pos = (nul + 1 + 3) & ~3
-    assert declared == {0, 1, 2}, f"BMPNAMES indices {declared}"
+    assert declared == {1, 2, 3}, f"BMPNAMES indices {declared}"
 
     # Every polygon index in every shape must be one of those.
     payloads = _all_chunk_payloads(data, "SHPPOLYS")
@@ -914,8 +915,8 @@ def test_bitmap_idx_matches_bmpnames_index():
 def test_gamma_object_gets_its_own_index():
     """The second object must point at its own texture, not the first's.
 
-    The concrete failure before the fix: gamma landed on index 0, which is
-    alpha's texture, so object two rendered with object one's art.
+    The concrete failure before the fix: gamma landed on alpha's index, so
+    object two rendered with object one's art.
     """
     # Scene must be empty: a stray `rif_bitmap_idx` on a leftover material
     # would override the index this test is checking, exactly as it did before.
@@ -948,9 +949,9 @@ def test_gamma_object_gets_its_own_index():
     # The operator's mapping is what feeds this; replicate its result here and
     # assert the builder honours it.
     paths = ["alpha.RIM", "beta.RIM", "gamma.RIM"]
-    mat_a[BITMAP_IDX_PROP] = 0
-    mat_b[BITMAP_IDX_PROP] = 1
-    mat_c[BITMAP_IDX_PROP] = 2
+    mat_a[BITMAP_IDX_PROP] = 1
+    mat_b[BITMAP_IDX_PROP] = 2
+    mat_c[BITMAP_IDX_PROP] = 3
 
     data = build_rif_level([obj_one, obj_two], "Mapped", texture_paths=paths)
     payloads = _all_chunk_payloads(data, "SHPPOLYS")
@@ -958,11 +959,11 @@ def test_gamma_object_gets_its_own_index():
 
     second_indices = {colour & POLY_BITMAP_MASK
                       for _e, _n, _f, colour, _v in _iter_poly_records(payloads[1])}
-    assert second_indices == {2}, (
-        f"second object uses {second_indices}, expected {{2}} (gamma)")
+    assert second_indices == {3}, (
+        f"second object uses {second_indices}, expected {{3}} (gamma)")
     first_indices = {colour & POLY_BITMAP_MASK
                      for _e, _n, _f, colour, _v in _iter_poly_records(payloads[0])}
-    assert first_indices == {0, 1}, first_indices
+    assert first_indices == {1, 2}, first_indices
 
 
 @test
@@ -5362,15 +5363,54 @@ def test_a_fragment_piece_keeps_its_own_texture():
     piece.parent = parent
     bpy.context.view_layer.update()
 
-    paths = ["common\\glass.RIM", "envrnmts\\genshd1\\hex upper.RIM"]
+    paths = ["envrnmts\\genshd1\\hex upper.RIM", "common\\glass.RIM"]
     fragments = builder._fragments_for(parent, paths)
     assert fragments is not None, "the piece did not reach SHPFRAGS"
 
     # The piece names its own material; with the list given its index is the
-    # list's, which is what the chunk's polygons store.
+    # list's, which is what the chunk's polygons store. Glass is SECOND in the
+    # list, so 2 (position 1, plus 1) tells a name found in the list from the
+    # slot fallback (slot 0, plus 1, = 1).
     indices = builder._resolve_bitmap_indices(piece.data, paths)
-    assert indices == [0], indices
+    assert indices == [2], indices
     print("    kawalek uzywa wlasnej tekstury z listy poziomu")
+
+
+@test
+def test_slot_sizes_follow_texture_numbers_from_1():
+    """A slot's size is read at its texture number minus 1 in the level's list.
+
+    `_slot_sizes_for` is the one place a texture number (from 1) is turned back
+    into a list position. Two textures of different sizes tell a right
+    subtraction from a missing one, and a number outside 1..len names no
+    texture and gets the default size.
+    """
+    builder = load_package_module("rif.builder")
+    paths = ["a.RIM", "b.RIM"]
+    sizes = {"a.RIM": (64, 32), "b.RIM": (256, 128)}
+    got = builder._slot_sizes_for([1, 2], paths, sizes)
+    assert got == [(64, 32), (256, 128)], got
+    default = (builder.DEFAULT_UV_PIXELS, builder.DEFAULT_UV_PIXELS)
+    got = builder._slot_sizes_for([0, 3], paths, sizes)
+    assert got == [default, default], got
+    print("    texture 1 -> a.RIM's size, 2 -> b.RIM's; 0 and 3 -> the default")
+
+
+@test
+def test_more_textures_than_a_polygon_can_name_is_refused():
+    """4095 textures export; 4096 are refused rather than wrapped to texture 0.
+
+    A polygon keeps its texture number in 12 bits, so with numbers from 1 the
+    4096th texture would be stored as 0.
+    """
+    builder = load_package_module("rif.builder")
+    builder._build_bmpnames([f"t{i}.RIM" for i in range(4095)])
+    try:
+        builder._build_bmpnames([f"t{i}.RIM" for i in range(4096)])
+    except ValueError as error:
+        print(f"    4096 textures refused: {error}")
+    else:
+        raise AssertionError("4096 textures were not refused")
 
 
 @test
