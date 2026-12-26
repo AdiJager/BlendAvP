@@ -88,7 +88,7 @@ from bpy.props import (
 from bpy_extras.io_utils import ExportHelper, ImportHelper
 from mathutils import Vector
 from .rif.builder import (build_rif_bytes, build_rif_multi, build_rif_level,
-                          _texture_animations_for)
+                          _texture_animations_for, FIRST_BITMAP_INDEX)
 from .rif.chunks.environment import (
     ORIENTATION_UNITS_PER_TURN, generator_flags, GENERATE_ALIENS,
     GENERATE_MARINES,
@@ -616,7 +616,8 @@ def _build_bitmap_mapping(objs, extra_meshes=()):
     """Return ``(paths, mapping)`` linking materials to BMPNAMES indices.
 
     ``paths`` is the BMPNAMES name list in index order; ``mapping`` maps each
-    material (and ``None`` for an empty slot) to the index of its name.
+    material (and ``None`` for an empty slot) to the texture number of its name:
+    its position in ``paths`` plus FIRST_BITMAP_INDEX, as BMPNAMES writes it.
 
     This is the fix for a real bug: the polygon texture index used to default to
     the material's slot number *on its own object*, while BMPNAMES is numbered
@@ -626,7 +627,7 @@ def _build_bitmap_mapping(objs, extra_meshes=()):
     """
     # Placed objects are not in `objs`: `_gather_meshes` drops them so they stay
     # out of the collision system. Their materials still need an index, or their
-    # polygons keep index zero and draw the first module's texture.
+    # polygons keep the default number and draw the first module's texture.
     meshes = [obj.data for obj in objs] + list(extra_meshes)
 
     paths = []
@@ -635,7 +636,7 @@ def _build_bitmap_mapping(objs, extra_meshes=()):
         for mat in mesh.materials:
             path = _material_texture_path(mat)
             if path not in index_of:
-                index_of[path] = len(paths)
+                index_of[path] = len(paths) + FIRST_BITMAP_INDEX
                 paths.append(path)
 
     mapping = {}
@@ -687,7 +688,7 @@ def _apply_bitmap_indices(objs, mapping):
             if mat is None:
                 continue
             originals.append((mat, mat.get(BITMAP_IDX_PROP)))
-            mat[BITMAP_IDX_PROP] = mapping.get(mat, 0)
+            mat[BITMAP_IDX_PROP] = mapping.get(mat, FIRST_BITMAP_INDEX)
     return originals
 
 

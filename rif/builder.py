@@ -241,6 +241,14 @@ def _slot_flags(mesh):
 POLY_BITMAP_MASK = 0x00000FFF
 POLY_UV_HI_MASK  = 0x0000F000
 BITMAP_IDX_PROP = "rif_bitmap_idx"
+# Texture numbers in a RIF start at 1: every retail file numbers its BMPNAMES
+# entries 1, 2, 3... and no polygon names texture 0. The original level editor
+# (inteng) finds no texture behind number 0 and crashes on a polygon that names
+# it (seen in its Strategy Data > No Textures view), so the exporter writes a
+# texture's position in its list plus this, never the bare position. Every
+# texture number below (BMPNAMES, polygons, TEXTANIM frames) is in this form;
+# only a lookup into the Python list subtracts it again.
+FIRST_BITMAP_INDEX = 1
 
 DEFAULT_LIGHT_SET = "NORMALLT"
 
@@ -1164,14 +1172,16 @@ def _scale_matrix(obj):
 def _slot_sizes_for(slot_bitmaps, texture_paths, texture_sizes):
     """Return each material slot's (width, height), from the bitmap it names.
 
-    `slot_bitmaps[slot]` is an index into `texture_paths`, which is the same list
-    `BMPNAMES` is built from, so the size is looked up rather than passed in
-    parallel -- two lists that must agree are two lists that can drift.
+    `slot_bitmaps[slot]` is a texture number, the position in `texture_paths`
+    plus FIRST_BITMAP_INDEX; `texture_paths` is the same list `BMPNAMES` is built
+    from, so the size is looked up rather than passed in parallel -- two lists
+    that must agree are two lists that can drift.
     """
     if not texture_sizes:
         return None
     sizes = []
-    for index in slot_bitmaps or ():
+    for number in slot_bitmaps or ():
+        index = number - FIRST_BITMAP_INDEX
         name = (texture_paths[index]
                 if 0 <= index < len(texture_paths) else "")
         sizes.append(texture_sizes.get(str(name), (DEFAULT_UV_PIXELS,
@@ -2100,19 +2110,27 @@ def _build_module_data(spec):
 def _build_bmpnames(texture_paths, texture_sizes=None):
     """Wrap texture paths into a BMPNAMES chunk (never empty).
 
-    Entry ``index`` is the position in ``texture_paths``, and callers must pass
-    a list whose positions match the `rif_bitmap_idx` they wrote onto the
-    materials. Those two used to be derived independently -- BMPNAMES from a
-    global list, the polygon index from each object's own slot numbering -- so
-    with more than one object the second one pointed at the first one's texture.
+    Entry ``index`` is the position in ``texture_paths`` plus
+    FIRST_BITMAP_INDEX, the number the polygons name, and callers must pass the
+    list the polygons were numbered from. Those two used to be derived
+    independently -- BMPNAMES from a global list, the polygon index from each
+    object's own slot numbering -- so with more than one object the second one
+    pointed at the first one's texture.
     """
     if not texture_paths:
         # Never emit an empty BMPNAMES: the loader would then resolve no
         # texture at all and silently drop every polygon to iflag_nolight.
         texture_paths = ["dummy.RIM"]
+    if len(texture_paths) > POLY_BITMAP_MASK:
+        # A polygon keeps its texture number in 12 bits (POLY_BITMAP_MASK), so
+        # numbers run 1..4095. One more texture would be stored as 4096 & 0xFFF,
+        # which is 0: the number the original editor crashes on. Refuse instead.
+        raise ValueError(
+            f"{len(texture_paths)} different textures: a polygon can name at "
+            f"most {POLY_BITMAP_MASK}")
     entries = []
     for i, path in enumerate(texture_paths):
-        entry = {"index": i, "name": str(path)}
+        entry = {"index": i + FIRST_BITMAP_INDEX, "name": str(path)}
         # The `d3` word carries the size for an IFF bitmap, which every .RIM
         # is: width in the low half, height in the high half. The exporter used
         # to write a constant 128x128 here, which was true for every shipped
@@ -2343,28 +2361,31 @@ def _resolve_bitmap_indices(mesh, texture_paths=None):
     Two ways to decide a slot's texture index, and only one may win:
 
     * `texture_paths` given — it IS the BMPNAMES list, so a slot's index is the
-      position of its material's RIM name inside that list. Nothing else may
-      influence it. Reading a leftover `rif_bitmap_idx` here would let unrelated
-      scene state change the exported bytes: a material that once carried 7
-      made polygons reference index 7 while BMPNAMES declared 0..2, which the
-      engine cannot resolve and therefore stops drawing.
-    * `texture_paths` absent — fall back to the per-material property, then to
-      the slot number, which is what `build_rif_bytes`/`build_rif_multi`
+      position of its material's RIM name inside that list plus
+      FIRST_BITMAP_INDEX. Nothing else may influence it. Reading a leftover
+      `rif_bitmap_idx` here would let unrelated scene state change the exported
+      bytes: a material that once carried 7 made polygons reference index 7
+      while BMPNAMES declared 1..3, which the engine cannot resolve and
+      therefore stops drawing.
+    * `texture_paths` absent — fall back to the per-material property, which is
+      a texture number and is written as it is, then to the slot number plus
+      FIRST_BITMAP_INDEX, which is what `build_rif_bytes`/`build_rif_multi`
       callers rely on.
     """
     if texture_paths:
         index_of = {}
         for position, path in enumerate(texture_paths):
-            index_of.setdefault(str(path), position)
+            index_of.setdefault(str(path), position + FIRST_BITMAP_INDEX)
         result = []
         for slot_idx, mat in enumerate(mesh.materials):
             name = rim_name_for_material(mat)
-            result.append(index_of.get(name, slot_idx) & POLY_BITMAP_MASK)
+            number = index_of.get(name, slot_idx + FIRST_BITMAP_INDEX)
+            result.append(number & POLY_BITMAP_MASK)
         return result
 
     result = []
     for slot_idx, mat in enumerate(mesh.materials):
-        idx = slot_idx
+        idx = slot_idx + FIRST_BITMAP_INDEX
         if mat is not None and BITMAP_IDX_PROP in mat:
             try:
                 idx = int(mat[BITMAP_IDX_PROP])
@@ -2778,7 +2799,10 @@ def _extract_geometry(mesh, slot_bitmaps, matrix=None, slot_flags=None,
                 loop_uvs = frame_loop_uvs[0]
                 face_normal = tuple(-value for value in face_normal)
 
-        bitmap_idx = slot_bitmaps[slot] if slot < len(slot_bitmaps) else 0
+        # A polygon whose slot has no number (a mesh with no material at all)
+        # names the first texture in the list, never texture 0.
+        bitmap_idx = (slot_bitmaps[slot] if slot < len(slot_bitmaps)
+                      else FIRST_BITMAP_INDEX)
 
         # Three reasons a polygon is written as two or more triangles: it is an
         # n-gon, its material animates (the engine's animation setup writes three
@@ -2843,7 +2867,8 @@ def _extract_geometry(mesh, slot_bitmaps, matrix=None, slot_flags=None,
     return verts_int, vert_normals, polys, poly_normals, uv_lists, animated
 
 
-def _make_poly_record(vert_indices, poly_index, bitmap_idx=0, flags=None):
+def _make_poly_record(vert_indices, poly_index, bitmap_idx=FIRST_BITMAP_INDEX,
+                      flags=None):
     """Build a polygon record dict, padding vertex list with -1.
 
     `flags` is `POLY_FLAGS` plus whatever the surface asked for. A lamp's flare
