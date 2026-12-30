@@ -3022,7 +3022,7 @@ def _compute_radius(verts_int):
 
     From the origin and not from the middle, because the game measures from
     there: a shot that passes further away than this never reaches the faces
-    (`los.cpp:521`). A recentred shape has its middle there anyway.
+    (`los.c:492`). A recentred shape has its middle there anyway.
     """
     if not verts_int:
         return 0.0
