@@ -593,7 +593,8 @@ class RIF_OT_export_hierarchy(bpy.types.Operator, ExportHelper):
     loop_mode: EnumProperty(
         name="Loop",
         items=[
-            ("AUTO", "Auto", "Loop when the last pose is the first one"),
+            ("AUTO", "Auto", "Loop when the last pose is the first one. An "
+             "opened sequence keeps to its file"),
             ("ALWAYS", "Always", "Every sequence loops"),
             ("NEVER", "Never", "Every sequence holds its last pose"),
         ],

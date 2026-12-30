@@ -7434,48 +7434,130 @@ def test_a_carried_mark_stands_on_the_pose_of_its_moment():
     assert held[-1][2:] == (65530, 1) and len(held) == 2, held
 
 
+def _open_loop(objects, last):
+    """Key seq0_sub0 as BlendRIF opens a loop whose last key is at `last`.
+
+    The key stands at its own time, and the first pose again at the end.
+    """
+    for obj in objects:
+        tracks = obj.animation_data.nla_tracks
+        tracks.remove(tracks["seq0_sub0"])
+        _on_track(obj, "seq0_sub0", [
+            (1, (0, 0, 0)), (1 + 24 * last / 65536, (0.4, 0, 0)),
+            (25, (0, 0, 0))])
+        action = tracks["seq0_sub0"].strips[0].action
+        action["avp_sequence_time"] = 1000
+        action["avp_sequence_loops"] = True
+
+
 @test
-def test_an_opened_loop_keeps_its_last_key():
-    """A file leaves the end of a loop out; replaced, it still loops there."""
+def test_an_opened_loop_keeps_the_time_of_its_last_key():
+    """The way back is in the scene, so the last key stays where it is."""
     module = _hierarchy_export()
     collection, lower, data = _marked_sticks()
-    last = _hierarchy_keys(data)["lower"][0][3][-1]
-    assert last[2] < 65530, last
-    tracks = lower.animation_data.nla_tracks
-    tracks.remove(tracks["seq0_sub0"])
-    # As opened: it ends on a pose that is not the first one.
-    _on_track(lower, "seq0_sub0", [(1, (0, 0, 0)), (25, (0.4, 0, 0))])
+    _open_loop([lower], 50000)
     data, _notes, problems = module.replace_sequences(
         bpy.context, collection, data, {"seq0_sub0"})
     assert not problems, problems
     frames = _hierarchy_keys(data)["lower"][0][3]
-    most = max(entry[0][3][-1][2] for entry in _hierarchy_keys(data).values())
-    assert frames[-1][2] == most < 65530, frames
+    assert [frame[2] for frame in frames] == [0, 50000], frames
     assert _close(frames[-1][0][:1], (0.1986693,)), frames
 
 
 @test
-def test_a_loop_whose_last_key_is_its_first_pose_is_not_stretched():
-    """Some loops do hold their end, as a last key a little before it."""
+def test_an_unchanged_part_keeps_its_own_keys():
+    """Blender and the game turn differently between two keys far apart."""
+    from math import cos, sin
     module = _hierarchy_export()
-    chunks = load_package_module("rif.chunks.hierarchy_anim")
-    collection, _lower, data = _marked_sticks()
-    # Both sticks: the first pose again at 60000, and then round.
-    for at, size in _find_all_chunks(data, "OBANALLS"):
-        sequences = next(found for found in _hierarchy_keys(data).values()
-                         if chunks.HierarchyKeysChunk(found).serialize()
-                         == data[at:at + size])
-        first = sequences[0][3][0]
-        frames = sequences[0][3]
-        frames[-1] = first[:2] + (60000, 0)
-        new = chunks.HierarchyKeysChunk(sequences).serialize()
-        data = data[:at] + new + data[at + size:]
-    before = _hierarchy_keys(data)
-    data, _notes, _problems = module.replace_sequences(
+    keys = load_package_module("rif.chunks.hierarchy_anim").HierarchyKeysChunk
+    collection, lower, data = _marked_sticks()
+    tracks = lower.animation_data.nla_tracks
+    tracks.remove(tracks["seq0_sub0"])
+    lower.rotation_mode = "QUATERNION"
+    _key_part(lower, "rotation_quaternion", [
+        (1, (1, 0, 0, 0)), (17, (cos(1.2), sin(1.2), 0, 0)),
+        (25, (1, 0, 0, 0))])
+    action = lower.animation_data.action
+    action["avp_sequence_loops"] = True
+    lower.animation_data.action = None
+    track = tracks.new()
+    track.name = "seq0_sub0"
+    track.strips.new("seq0_sub0", 1, action)
+    sequences = _hierarchy_keys(data)["lower"]
+    old = keys(sequences).serialize()
+    first, last = sequences[0][3]
+    sequences[0] = (0, 0, 1000, [
+        first, ((sin(1.2), 0, 0, cos(1.2)), last[1], 43691, 0x02000000)])
+    assert data.count(old) == 1
+    data = data.replace(old, keys(sequences).serialize())
+    same, notes, problems = module.replace_sequences(
         bpy.context, collection, data, {"seq0_sub0"})
-    assert {entry[0][3][-1][2] for entry in before.values()} == {60000}
-    assert {entry[0][3][-1][2] for entry
-            in _hierarchy_keys(data).values()} == {60000}
+    assert not problems, problems
+    assert same == data, _hierarchy_keys(same)["lower"][0]
+    assert notes == ["seq0_sub0: as it was in the file"], notes
+    # A part that was changed is written as the scene shows it, and only that.
+    curve = next(curve for curve in module._action_curves(action)
+                 if curve.array_index == 1)
+    curve.keyframe_points[1].co[1] = 0.5
+    changed, _notes, _problems = module.replace_sequences(
+        bpy.context, collection, data, {"seq0_sub0"})
+    before, after = _hierarchy_keys(data), _hierarchy_keys(changed)
+    assert after["upper"] == before["upper"], after["upper"]
+    assert after["lower"][0] != before["lower"][0], after["lower"]
+
+
+@test
+def test_an_empty_key_list_gets_the_new_keys():
+    """A file can say that a part has no key in a movement."""
+    module = _hierarchy_export()
+    collection, _lower, data = _marked_sticks()
+    lists = load_package_module("rif.chunks.hierarchy_anim").HierarchyKeysChunk
+    at, sequences = load_package_module(
+        "rif.model_file").ModelFile(data).keys["lower"]
+    old = lists(sequences).serialize()
+    empty = lists([(0, 0, 1000, []), *sequences[1:]]).serialize()
+    # The bytes left over stay behind as a chunk the add-on does not know.
+    rest = len(old) - len(empty)
+    filler = b"UNKNOWN\0" + struct.pack("<I", rest) + bytes(rest - 12)
+    data = data[:at - 12] + empty + filler + data[at - 12 + len(old):]
+    assert _hierarchy_keys(data)["lower"][0][3] == []
+    data, _notes, problems = module.replace_sequences(
+        bpy.context, collection, data, {"seq0_sub0"})
+    assert not problems, problems
+    assert len(_hierarchy_keys(data)["lower"][0][3]) > 1
+
+
+@test
+def test_a_loop_is_told_by_its_property():
+    """A first pose at the end does not make a held movement go round."""
+    module = _hierarchy_export()
+    collection, upper, lower = _two_sticks()
+    for obj in (upper, lower):
+        _on_track(obj, "seq0_sub0", [(1, (0, 0, 0)), (7, (0.5, 0, 0)),
+                                     (25, (0, 0, 0))])
+    for loops in (True, False):
+        for obj in (upper, lower):
+            obj.animation_data.nla_tracks[0].strips[0].action[
+                "avp_sequence_loops"] = loops
+        sequences = module.bake_hierarchy(bpy.context, collection)[1]
+        assert sequences[0]["goes_round"] is loops, sequences[0]
+
+
+@test
+def test_replacing_refuses_a_model_from_an_older_blendrif():
+    """It spread the keys evenly, so their times are not in the scene."""
+    module = _hierarchy_export()
+    collection, lower, data = _marked_sticks()
+    for obj in collection.all_objects:
+        obj["avp_tag"] = obj.name
+    try:
+        module.replace_sequences(bpy.context, collection, data, {"seq0_sub0"})
+    except ValueError as exc:
+        assert "Open the file again with BlendRIF 1.8.14" in str(exc), exc
+    else:
+        raise AssertionError("it was accepted")
+    _open_loop([lower], 50000)
+    module.replace_sequences(bpy.context, collection, data, {"seq0_sub0"})
 
 
 @test

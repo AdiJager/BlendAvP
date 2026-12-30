@@ -15,7 +15,7 @@ import struct
 
 from .chunks.hierarchy_anim import (HOLD_START, SEQUENCE_UNITS,
                                     HierarchyKeysChunk)
-from .keyframes import blend_turn, returns_to_start
+from .keyframes import blend_turn, drawn_from
 from .shape_reader import children
 
 # What the bits of a key's flags mean (`animobs.hpp`). The rest are marks the
@@ -102,27 +102,25 @@ class ModelFile:
         for span in below:
             self._read_part(*span, name)
 
-    def endings(self):
-        """Return `{(number, sub_number): (last start, closed)}`.
+    def loops(self):
+        """Return `{(number, sub_number): True, False or None}`.
 
-        The first is where the last key of any part starts: from HOLD_START on
-        the movement holds that pose, before it the movement goes round, and at 0
-        nothing moves. `closed` is True when that key is the first pose again.
+        True goes round, False holds its last pose, None is a pose that stands
+        still. From HOLD_START on the game holds a movement's last key.
         """
-        result = {}
+        last = {}
         for _at, sequences in self.keys.values():
             for number, sub_number, _time, frames in sequences:
-                last, closed = result.get((number, sub_number), (0, True))
-                if frames:
-                    ends = [(when, frame[1], frame[0]) for when, frame
-                            in ((0.0, frames[0]), (1.0, frames[-1]))]
-                    last = max(last, frames[-1][2])
-                    closed = closed and returns_to_start(ends)
-                result[number, sub_number] = (last, closed)
-        return result
+                last[number, sub_number] = max(
+                    [last.get((number, sub_number), 0)]
+                    + [frame[2] for frame in frames[-1:]])
+        return {key: start < HOLD_START if start else None
+                for key, start in last.items()}
 
     def replace(self, sequences, parents, slack_ms=0.0):
         """Return `(bytes, notes, problems)` with these movements replaced.
+
+        A part that still moves as its keys say keeps those keys as they are.
 
         sequences : what `hierarchy_export.bake_hierarchy` returns.
         parents   : {part: the part it hangs on in the scene}.
@@ -139,7 +137,11 @@ class ModelFile:
         problems = [f"{name!r} is not in the scene and keeps its old keys"
                     for name in sorted(set(self.keys) - set(parents))]
         changed = {}
+        loops = self.loops()
         for entry in sequences:
+            same_end = loops[entry["number"], entry["sub_number"]] in {
+                None, entry["goes_round"]}
+            as_it_was = True
             kept = []
             times = set()
             still = all(len(frames) == 1 for frames in entry["frames"].values())
@@ -158,14 +160,19 @@ class ModelFile:
                         new_ms = time_ms
                     times.add((time_ms, new_ms))
                     frames = old
-                    if name in parents:
+                    if name in parents and not (same_end and drawn_from(
+                            entry["samples"][name], old)):
+                        as_it_was = False
                         frames = carry_marks(old, entry["frames"][name],
                                              entry["goes_round"])
-                        kept += [(name, start, flags)
-                                 for _turn, _place, start, flags in frames
-                                 if flags & ~FLAG_BASE_POSE]
+                    kept += [(name, start, flags)
+                             for _turn, _place, start, flags in frames
+                             if flags & ~FLAG_BASE_POSE]
                     after[index] = (number, sub_number, new_ms, frames)
-            notes.append(_replaced_note(entry["name"], times, kept))
+            if as_it_was and all(old == new for old, new in times):
+                notes.append(f"{entry['name']}: as it was in the file")
+            else:
+                notes.append(_replaced_note(entry["name"], times, kept))
         edits = {at - 12: HierarchyKeysChunk(new).serialize()
                  for at, new in changed.items()}
         body = _copy_with(self.data, 12, len(self.data), edits)

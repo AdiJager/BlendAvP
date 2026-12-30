@@ -18,7 +18,7 @@ import bpy
 from mathutils import Matrix, Quaternion
 
 from .rif import keyframes
-from .rif.chunks.hierarchy_anim import HOLD_START, MAX_SEQUENCE_MS
+from .rif.chunks.hierarchy_anim import MAX_SEQUENCE_MS
 from .rif.model_file import ModelFile
 from .rif.types import blender_to_rif_axis
 from .tools.rif_dump import decompress_rebcrif1, is_rebcrif1
@@ -26,6 +26,11 @@ from .tools.rif_dump import decompress_rebcrif1, is_rebcrif1
 # The name a part has in the game's files, when an importer kept one. A Blender
 # name cannot repeat inside a file, and two weapons share their parts' names.
 PART_NAME_PROP = "avp_tag"
+
+# What BlendRIF writes on the action of a movement from 1.8.14 on: whether the game
+# plays it round and round. Such an action has every key at its own time, and its
+# end is the end of the movement.
+LOOPS_PROP = "avp_sequence_loops"
 
 # How the community importer names the track of a movement.
 SEQUENCE_NAME = re.compile(r"seq(\d+)_sub(\d+)$")
@@ -271,7 +276,8 @@ def collect_movements(context, parts, mode):
     """Return the movements to export, in the order they are written.
 
     Each is a dict: `track` (None when the scene is played as it is), `name`,
-    `number`, `sub_number`, `start`, `end` in frames and `key_times`.
+    `number`, `sub_number`, `start`, `end` in frames, `key_times`, and `loops`:
+    what LOOPS_PROP says, or None.
     """
     scene = context.scene
     owners = _animated_owners(parts)
@@ -292,7 +298,7 @@ def collect_movements(context, parts, mode):
             start, end = scene.frame_start, scene.frame_end
         return [{"track": None, "name": "seq0_sub0", "number": 0,
                  "sub_number": 0, "start": start, "end": end,
-                 "key_times": times}]
+                 "key_times": times, "loops": None}]
 
     taken = {(int(match[1]), int(match[2]))
              for match in map(SEQUENCE_NAME.match, tracks) if match}
@@ -318,7 +324,10 @@ def collect_movements(context, parts, mode):
             "number": number, "sub_number": sub_number,
             "start": min(strip.frame_start for strip in strips),
             "end": max(strip.frame_end for strip in strips),
-            "key_times": set().union(*map(_strip_key_times, strips))})
+            "key_times": set().union(*map(_strip_key_times, strips)),
+            "loops": next((bool(strip.action[LOOPS_PROP]) for strip in strips
+                           if strip.action and LOOPS_PROP in strip.action),
+                          None)})
     movements.sort(key=lambda entry: (entry["number"], entry["sub_number"]))
     return movements
 
@@ -495,21 +504,26 @@ def replace_sequences(context, collection, data, chosen, mode="NLA_TRACKS",
         data = decompress_rebcrif1(data)
     model = ModelFile(data, collection.name)
     pairs = hierarchy_parts(collection, model.parents)
-    movements = [movement for movement
-                 in collect_movements(context, pairs, mode)
-                 if movement["name"] in chosen]
+    opened = collect_movements(context, pairs, mode)
+    if (any(PART_NAME_PROP in obj for obj, _parent in pairs)
+            and all(movement["loops"] is None for movement in opened)):
+        raise ValueError(
+            "This model was opened with an older BlendRIF, which did not keep "
+            "the times of the keys. Open the file again with BlendRIF 1.8.14 "
+            "or newer")
+    movements = [movement for movement in opened if movement["name"] in chosen]
     if not movements:
         raise ValueError("Tick the sequences to replace")
-    endings = model.endings()
+    loops = model.loops()
     for movement in movements:
-        if (movement["number"], movement["sub_number"]) not in endings:
+        if (movement["number"], movement["sub_number"]) not in loops:
             raise ValueError(
                 f"The file has no sequence {movement['number']}, "
                 f"{movement['sub_number']}, so {movement['name']!r} has nothing "
                 f"to replace")
     _parts, sequences, _notes, problems = bake_hierarchy(
         context, collection, mode, loop, optimize, model.parents, movements,
-        endings)
+        loops)
     problems += [
         f"{obj.name!r} hangs on a part but is not in the file, so it is left out"
         for obj in collection.all_objects
@@ -527,7 +541,7 @@ def replace_sequences(context, collection, data, chosen, mode="NLA_TRACKS",
 
 
 def bake_hierarchy(context, collection, mode="NLA_TRACKS", loop="AUTO",
-                   optimize=True, names=None, movements=None, endings=None):
+                   optimize=True, names=None, movements=None, loops=None):
     """Return `(parts, sequences, notes, problems)` for the chunk builder.
 
     `notes` says in one line per movement what was written. `problems` is what
@@ -535,8 +549,8 @@ def bake_hierarchy(context, collection, mode="NLA_TRACKS", loop="AUTO",
     collection cannot become a hierarchy at all.
 
     The last three are for `replace_sequences`: the only names that count as
-    parts, the only movements to play, and how each ends in the file it goes
-    into.
+    parts, the only movements to play, and which of them go round in the file
+    they go into.
     """
     context.view_layer.update()
     pairs = hierarchy_parts(collection, names)
@@ -569,26 +583,25 @@ def bake_hierarchy(context, collection, mode="NLA_TRACKS", loop="AUTO",
             samples = _sample_movement(context, pairs, movement, standing,
                                        problems)
             circle = all(map(keyframes.returns_to_start, samples.values()))
-            last, closed = (endings or {}).get(
-                (movement["number"], movement["sub_number"]), (0, False))
-            goes_round = loop == "ALWAYS" or (loop == "AUTO" and (
-                last < HOLD_START if last else circle))
-            if not goes_round or loop != "AUTO" or (circle and not closed):
-                # The whole length is in the scene. In any other opened loop the
-                # scene ends on the file's last key, and the way back is missing.
-                last = 0
-            if goes_round and not circle and not last:
+            told = movement["loops"]
+            if told is None:
+                told = (loops or {}).get(
+                    (movement["number"], movement["sub_number"]))
+            goes_round = loop == "ALWAYS" or (
+                loop == "AUTO" and (circle if told is None else told))
+            if goes_round and not circle:
                 problems.append(
                     f"{name!r} goes round but does not end as it begins, so "
                     f"the game slides from its last key to its first")
             frames = {
                 part: keyframes.frames_from_samples(entries, goes_round,
-                                                    optimize, last)
+                                                    optimize)
                 for part, entries in samples.items()}
             sequences.append({
                 "name": name, "number": movement["number"],
                 "sub_number": movement["sub_number"], "time_ms": time_ms,
-                "goes_round": goes_round, "frames": frames})
+                "goes_round": goes_round, "frames": frames,
+                "samples": samples})
     finally:
         state.restore()
 
