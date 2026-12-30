@@ -6618,6 +6618,42 @@ def test_mission_objective_complete_text_is_not_reported():
 
 
 
+@test
+def test_the_player_start_keeps_its_heading_and_no_tilt():
+    """AVPSTART's matrix turns with the marker, about the vertical only.
+
+    The third row is where the player looks, in the file's axes (x right, y
+    down, z forward). A quarter turn to the left looks along Blender's -X.
+    """
+    operators = load_operators()
+    _clear_scene()
+    room = _make_cube()
+    start = bpy.data.objects.new("Start", None)
+    start[operators.MARKER_PROP] = operators.PLAYER_START_MARKER
+    bpy.context.collection.objects.link(start)
+
+    def matrix(turn):
+        """Return AVPSTART's nine numbers with the marker turned like this."""
+        start.rotation_euler = turn
+        bpy.context.view_layer.update()
+        data = build_rif_level(
+            [room], "lvl", player_start=(0.0, 0.0, 0.0),
+            player_orientation=operators._resolve_player_orientation(
+                bpy.context))
+        at, _size = _find_chunk(data, "AVPSTART")
+        return [round(_read_i32(data, at + 24 + 4 * i) / 65536.0, 3) + 0.0
+                for i in range(9)]
+
+    identity = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+    quarter = 1.5707963
+    assert matrix((0.0, 0.0, 0.0)) == identity
+    assert matrix((quarter, 0.0, 0.0)) == identity, "a tipped arrow tilts"
+    turned = matrix((0.0, 0.0, quarter))
+    print(f"    a quarter turn: {turned}")
+    assert turned[6:] == [-1.0, 0.0, 0.0], turned
+    assert turned[3:6] == [0.0, 1.0, 0.0], turned
+
+
 # ------------------------------------------------ convert to AvP objects
 
 def _load_convert():
