@@ -28,6 +28,10 @@ PART_NAME_PROP = "avp_tag"
 # How the community importer names the track of a movement.
 SEQUENCE_NAME = re.compile(r"seq(\d+)_sub(\d+)$")
 
+# A custom property at the end of an animation path. A quote inside its name has a
+# backslash before it.
+CUSTOM_PROPERTY = re.compile(r'\[("(?:[^"\\]|\\.)*")\]$')
+
 # Blender (x, y, z) becomes RIF (x, -z, y), which is a quarter turn about X.
 AXIS_TURN = (sqrt(0.5), 0.0, 0.0, sqrt(0.5))
 
@@ -420,12 +424,11 @@ def _write_pose(obj, pose):
 
 def _set_by_path(owner, path, value):
     """Set the property an animation path names, a custom one included."""
-    if path.endswith("]"):
-        # A quote inside the name has a backslash before it, so the last bare
-        # one after a bracket is where the name begins.
-        head, _bracket, key = path.rpartition('["')
+    custom = CUSTOM_PROPERTY.search(path)
+    if custom:
+        head = path[:custom.start()]
         holder = owner.path_resolve(head) if head else owner
-        holder[literal_eval('"' + key[:-1])] = value
+        holder[literal_eval(custom[1])] = value
         return
     head, _dot, name = path.rpartition(".")
     setattr(owner.path_resolve(head) if head else owner, name, value)
