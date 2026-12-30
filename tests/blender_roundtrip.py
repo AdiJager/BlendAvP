@@ -6983,7 +6983,10 @@ def test_hierarchy_refuses_what_the_game_cannot_load():
     assert "both the part" in refusal(collection)
     collection, _upper, lower = _two_sticks()
     lower.hide_viewport = True
-    assert "'lower' is hidden" in refusal(collection)
+    assert "'lower' is disabled" in refusal(collection)
+    collection, _upper, lower = _two_sticks()
+    collection.hide_viewport = True
+    assert "'lower' is disabled" in refusal(collection)
     collection, _upper, lower = _two_sticks()
     lower.modifiers.new("bend", "ARMATURE")
     assert "bent by an armature" in refusal(collection)
@@ -6991,6 +6994,91 @@ def test_hierarchy_refuses_what_the_game_cannot_load():
     assert "cannot hold" in refusal(collection)
     empty = bpy.data.collections.new("nothing")
     assert "nothing to export" in refusal(empty)
+
+
+@test
+def test_hierarchy_says_what_is_left_out():
+    """Shape keys, a modifier and a keyed hide are each named; the eye is not."""
+    collection, upper, lower = _two_sticks()
+    upper.shape_key_add(name="Basis")
+    lower.modifiers.new("smooth", "SUBSURF")
+    lower.keyframe_insert("hide_render", frame=5)
+    upper.hide_set(True)
+    _data, _notes, problems = _bake_file(collection)
+    assert len(problems) == 3, problems
+    assert "(smooth)" in problems[0], problems
+    assert "'lower' is hidden or coloured" in problems[1], problems
+    assert "'upper' has shape keys" in problems[2], problems
+
+
+@test
+def test_hierarchy_parts_on_bones():
+    """Pieces that follow the bones of a rig outside the collection come out."""
+    from math import cos, sin
+    collection, upper, lower = _two_sticks()
+    armature = bpy.data.armatures.new("rig")
+    rig = bpy.data.objects.new("rig", armature)
+    bpy.context.scene.collection.objects.link(rig)
+    bpy.context.view_layer.objects.active = rig
+    bpy.ops.object.mode_set(mode="EDIT")
+    first = armature.edit_bones.new("a")
+    first.head, first.tail = (0, 0, 0), (0, 0, 1)
+    second = armature.edit_bones.new("b")
+    second.head, second.tail, second.parent = (0, 0, 1), (0, 0, 2), first
+    bpy.ops.object.mode_set(mode="OBJECT")
+    for part, bone in ((upper, "a"), (lower, "b")):
+        follow = part.constraints.new("COPY_TRANSFORMS")
+        follow.target, follow.subtarget = rig, bone
+    pose = rig.pose.bones["b"]
+    pose.rotation_mode = "XYZ"
+    for name, angle in (("seq0_sub0", 0.5), ("seq1_sub0", 1.0)):
+        for frame, value in ((1, 0.0), (11, angle)):
+            pose.rotation_euler = (value, 0, 0)
+            pose.keyframe_insert("rotation_euler", frame=frame)
+        action = rig.animation_data.action
+        rig.animation_data.action = None
+        track = rig.animation_data.nla_tracks.new()
+        track.name = name
+        track.strips.new(name, 1, action)
+    data, _notes, problems = _bake_file(collection)
+    assert not problems, problems
+    # A bone points along its own Y, so the second starts 1 m along that, and
+    # turns about its own X by the angle that was keyed.
+    for entry, angle in zip(_hierarchy_keys(data)["lower"], (0.5, 1.0)):
+        for frame, turn in ((entry[3][0], 0.0), (entry[3][-1], angle)):
+            assert frame[1] == (0, 1000, 0), frame
+            assert _close(frame[0], (sin(turn / 2), 0, 0, cos(turn / 2))), frame
+
+
+@test
+def test_hierarchy_baked_physics():
+    """A stick that falls in a baked simulation falls as far in the file."""
+    collection, upper, lower = _two_sticks()
+    scene = bpy.context.scene
+    scene.frame_start, scene.frame_end, saved = 1, 13, scene.frame_end
+    try:
+        bpy.context.view_layer.objects.active = lower
+        bpy.ops.rigidbody.world_add()
+        bpy.ops.rigidbody.object_add()
+        lower.rigid_body.linear_damping = 0.0
+        scene.rigidbody_world.point_cache.frame_start = 1
+        scene.rigidbody_world.point_cache.frame_end = 13
+        bpy.ops.ptcache.bake_all(bake=True)
+        data, _notes, problems = _bake_file(collection, mode="SCENE",
+                                            loop="NEVER")
+        assert not problems, problems
+        frames = _hierarchy_keys(data)["lower"][0][3]
+        fallen = frames[0][1][2] - frames[-1][1][2]
+        # Half a second of free fall is 1226 mm. The solver takes 10 steps a
+        # frame and moves after it speeds up, which adds one part in 120.
+        assert abs(fallen - 1226) < 25, (fallen, frames)
+        assert frames[-1][2] == 65530, frames[-1]
+        print(f"    fell {fallen} mm in half a second, {len(frames)} keys")
+    finally:
+        if scene.rigidbody_world is not None:
+            bpy.ops.ptcache.free_bake_all()
+            bpy.ops.rigidbody.world_remove()
+        scene.frame_end = saved
 
 
 @test

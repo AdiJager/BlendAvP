@@ -90,12 +90,13 @@ def _hierarchy_part_problems(context, collection, parts):
         if not name.isascii():
             problems.append(f"{name!r} has a letter the file cannot hold. "
                             f"Use plain English letters and digits")
-    visible = set(context.view_layer.objects)
+    moving = _objects_blender_moves(context.view_layer.layer_collection)
     for obj, _parent in parts:
-        if obj not in visible or not obj.visible_get():
+        if obj not in moving:
             problems.append(
-                f"{obj.name!r} is hidden, and Blender does not animate hidden "
-                f"objects. Show it, or set its type to No Export")
+                f"{obj.name!r} is disabled in the viewport or its collection "
+                f"is excluded, and Blender does not move it then. Enable it, or "
+                f"set its type to No Export")
         if any(modifier.type == "ARMATURE" and modifier.show_viewport
                for modifier in getattr(obj, "modifiers", ())):
             problems.append(
@@ -110,6 +111,53 @@ def _hierarchy_part_problems(context, collection, parts):
             problems.append(f"{owner.name!r} is in tweak mode. Leave it in the "
                             f"NLA editor first")
     return problems
+
+
+def _objects_blender_moves(layer_collection):
+    """Return the objects Blender works out as the scene plays.
+
+    Hiding with the eye changes nothing here. Disable in Viewports does, on the
+    object or on a collection above it, and so does an excluded collection:
+    such an object keeps the place it had.
+    """
+    collection = layer_collection.collection
+    if layer_collection.exclude or collection.hide_viewport:
+        return set()
+    found = {obj for obj in collection.objects if not obj.hide_viewport}
+    for child in layer_collection.children:
+        found |= _objects_blender_moves(child)
+    return found
+
+
+def _lost_in_game_problems(parts):
+    """Return what the parts have that a hierarchy cannot hold."""
+    problems = []
+    for obj, _parent in parts:
+        if getattr(obj.data, "shape_keys", None) is not None:
+            problems.append(f"{obj.name!r} has shape keys. A part keeps one "
+                            f"shape in the game, so they are left out")
+        shown = [modifier.name for modifier in getattr(obj, "modifiers", ())
+                 if modifier.show_viewport]
+        if shown:
+            problems.append(f"{obj.name!r} has modifiers that are not applied "
+                            f"({', '.join(shown[:3])}), so they are left out")
+        if any(path.startswith(("hide_", "color"))
+               for path in _animated_paths(obj)):
+            problems.append(f"{obj.name!r} is hidden or coloured by a key. A "
+                            f"hierarchy only moves, so that is left out")
+    return problems
+
+
+def _animated_paths(obj):
+    """Return the property names an object's own animation changes."""
+    data = obj.animation_data
+    if data is None:
+        return set()
+    actions = [data.action] + [strip.action for track in data.nla_tracks
+                               for strip in track.strips]
+    curves = [curve for action in actions if action is not None
+              for curve in _action_curves(action)]
+    return {curve.data_path for curve in (*curves, *data.drivers)}
 
 
 def _animated_owners(parts):
@@ -142,17 +190,18 @@ def _animated_owners(parts):
     return sorted(found, key=lambda obj: obj.name)
 
 
-def _action_key_times(action):
-    """Return every key time of an action, whatever Blender made it."""
-    curves = []
+def _action_curves(action):
+    """Return the curves of an action, whatever Blender made it."""
     if hasattr(action, "fcurves"):
-        curves.extend(action.fcurves)
-    else:
-        for layer in action.layers:
-            for strip in layer.strips:
-                for bag in strip.channelbags:
-                    curves.extend(bag.fcurves)
-    return {point.co[0] for curve in curves for point in curve.keyframe_points}
+        return list(action.fcurves)
+    return [curve for layer in action.layers for strip in layer.strips
+            for bag in strip.channelbags for curve in bag.fcurves]
+
+
+def _action_key_times(action):
+    """Return every key time of an action."""
+    return {point.co[0] for curve in _action_curves(action)
+            for point in curve.keyframe_points}
 
 
 def _strip_key_times(strip):
@@ -372,7 +421,7 @@ def bake_hierarchy(context, collection, mode="NLA_TRACKS", loop="AUTO",
     movements = collect_movements(context, pairs, mode)
     rate = context.scene.render.fps / context.scene.render.fps_base
 
-    problems = []
+    problems = _lost_in_game_problems(pairs)
     sequences = []
     standing = _pose_now(context, pairs)
     state = _SceneState(context, _animated_owners(pairs))
