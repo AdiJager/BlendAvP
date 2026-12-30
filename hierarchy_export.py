@@ -21,7 +21,6 @@ from .rif import keyframes
 from .rif.chunks.hierarchy_anim import MAX_SEQUENCE_MS
 from .rif.model_file import ModelFile
 from .rif.types import blender_to_rif_axis
-from .tools.rif_dump import decompress_rebcrif1, is_rebcrif1
 
 # The name a part has in the game's files, when an importer kept one. A Blender
 # name cannot repeat inside a file, and two weapons share their parts' names.
@@ -513,6 +512,10 @@ def replace_sequences(context, collection, data, chosen, mode="NLA_TRACKS",
     `data` is the file as it is, and `chosen` the names of the movements to
     replace. Loop Auto keeps to what the file does with each of them.
     """
+    # Brought in here and not at the top: the tool sets up the console's
+    # output for itself when it is loaded, which is not for every start of the
+    # add-on.
+    from .tools.rif_dump import decompress_rebcrif1, is_rebcrif1
     if is_rebcrif1(data):
         data = decompress_rebcrif1(data)
     model = ModelFile(data, collection.name)
