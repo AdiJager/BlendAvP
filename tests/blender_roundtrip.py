@@ -3973,7 +3973,7 @@ def test_adjmdlep_links_modules_that_share_a_wall():
         other = 1 - index
         assert other in peers, f"module {index} did not link to {other}: {listed}"
     # The point is a place in the world and must land INSIDE the peer. The loader
-    # subtracts the peer's position from it (`Projload.cpp:2423`), so writing it
+    # subtracts the peer's position from it (`Projload.cpp:2604`), so writing it
     # already relative takes that away twice.
     # Two unit cubes centred 1 m apart abut at x = 500 mm, and a point exactly
     # on that plane is in the wall: an NPC sent there walks into masonry and
@@ -3993,7 +3993,7 @@ def test_adjmdlep_links_modules_that_share_a_wall():
 def test_a_creature_arrives_in_a_module_far_from_its_own_origin():
     """The arrival is right wherever the mesh stands from its object's origin.
 
-    Does what the loader does (`Projload.cpp:2423`: point minus the module's
+    Does what the loader does (`Projload.cpp:2604`: point minus the module's
     place) and what a creature does with the result (plus the place again), for
     a shaft modelled 137 m away from its origin beside an ordinary room.
     """
@@ -4021,7 +4021,7 @@ def test_a_creature_arrives_in_a_module_far_from_its_own_origin():
 def test_a_way_straight_up_is_for_aliens_only():
     """Modules above each other get flag 0x8, modules side by side do not.
 
-    The loader reads it as `alien_only` (`Projload.cpp:2281`). Without it a
+    The loader reads it as `alien_only` (`Projload.cpp:2452`). Without it a
     marine or predator is sent up the shaft.
     """
     low, beside, above = _cubes_at(

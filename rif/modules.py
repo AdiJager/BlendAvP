@@ -31,7 +31,7 @@ them.
 `Als-dm.RIF`, `Base.RIF` and `Battle.RIF` have none of either and work. A module
 with no AI chunks is simply its own AI module, which is the case this exporter
 writes. `entry_point` is a place in the world: the loader subtracts `m_world`
-from it (`Projload.cpp:2423`) and the engine adds it back (`Dynamics.c:6393`).
+from it (`Projload.cpp:2604`) and the engine adds it back (`Dynamics.c:6393`).
 
 See `context/NOTES_MODULES.md` for the full reconnaissance.
 """
@@ -260,11 +260,11 @@ def build_adjmdlep(neighbour_list):
     Each entry is `(object_index, flags, (x, y, z))`. The point is **a place in
     the world**, inside the listed peer: 31,821 of the 32,060 points in the
     shipped levels whose peer is away from the world origin are. The loader makes
-    them relative itself (`Projload.cpp:2423`), so a point written relative loses
+    them relative itself (`Projload.cpp:2604`), so a point written relative loses
     the peer's position twice and lands outside it.
 
     `neighbour_list` holds `(peer, arrival, flags)`. A way straight up or down
-    carries `AdjacentModuleFlag_Vertical` (0x8), which `Projload.cpp:2281` turns
+    carries `AdjacentModuleFlag_Vertical` (0x8), which `Projload.cpp:2452` turns
     into `alien_only`, so marines and predators will not use that link.
     """
     return [(peer, flags, tuple(arrival))
