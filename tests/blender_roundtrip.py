@@ -7103,6 +7103,34 @@ def test_hierarchy_marker_on_an_action_follows_its_strip():
 
 
 @test
+def test_hierarchy_says_when_no_strip_plays_a_marker():
+    """A marker on a frame of its action that the track does not play is named."""
+    collection, upper, _lower = _two_sticks()
+    _key_part(upper, "rotation_euler", [(1, (0, 0, 0)), (11, (0.5, 0, 0)),
+                                        (21, (0, 0, 0))])
+    action = upper.animation_data.action
+    action.pose_markers.new("mark 0").frame = 15
+    upper.animation_data.action = None
+    track = upper.animation_data.nla_tracks.new()
+    track.name = "seq0_sub0"
+    first = track.strips.new("first", 1, action)
+    first.action_frame_end = 11
+    upper.rotation_euler = (0, 0, 0)
+    data, _notes, problems = _bake_file(collection)
+    keys = _hierarchy_keys(data)["upper"][0][3]
+    assert not any(frame[3] for frame in keys), keys
+    assert len(problems) == 1 and "'mark 0'" in problems[0] \
+        and "'seq0_sub0' does not play" in problems[0], problems
+    # A second strip of the same track plays that frame: written, nothing said.
+    second = track.strips.new("second", int(first.frame_end) + 1, action)
+    second.action_frame_start = 11
+    data, notes, problems = _bake_file(collection)
+    keys = _hierarchy_keys(data)["upper"][0][3]
+    assert [frame[3] for frame in keys if frame[3]] == [1], keys
+    assert "1 mark(s)" in notes[0] and not problems, (notes, problems)
+
+
+@test
 def test_hierarchy_marks_survive_thinning_and_the_end_of_a_round():
     """A mark is never lost with a key that is left out."""
     keyframes = sys.modules[f"{PACKAGE_NAME}.rif.keyframes"]

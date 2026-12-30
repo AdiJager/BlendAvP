@@ -429,7 +429,7 @@ def collect_movements(context, parts, mode):
                            name)
         movements.append({
             "marks": marks,
-            "mark_problems": _action_markers_for_another_track({name: group}),
+            "mark_problems": _action_mark_problems(name, strips),
             "track": name, "name": name,
             "number": number, "sub_number": sub_number,
             "start": min(strip.frame_start for strip in strips),
@@ -734,20 +734,34 @@ def _markers_for_no_track(scene, movements):
     return problems
 
 
-def _action_markers_for_another_track(tracks):
-    """Return a message for every action marker that names another track."""
+def _action_mark_problems(name, strips):
+    """Return a message for every marker on a track's actions that is left out.
+
+    Said once for an action, however many strips of the track play it. A marker
+    that one of them plays is written, so nothing is said about it.
+    """
+    played_by = {}
+    for strip in strips:
+        if strip.action is not None:
+            played_by.setdefault(strip.action, []).append(strip)
     problems = []
-    for name, group in tracks.items():
-        for strip in (strip for track in group for strip in track.strips):
-            problems += _marks_out_of_range(
-                getattr(strip.action, "pose_markers", ()))
-            for marker in getattr(strip.action, "pose_markers", ()):
-                found = mark_flag(marker.name)
-                if found is not None and found[0] not in (None, name):
-                    problems.append(
-                        f"The marker {marker.name!r} is on an action of the "
-                        f"track {name!r}, so it is left out. Name it "
-                        f"'mark {found[1].bit_length() - 1}'")
+    for action, users in played_by.items():
+        problems += _marks_out_of_range(action.pose_markers)
+        for marker in action.pose_markers:
+            found = mark_flag(marker.name)
+            if found is None:
+                continue
+            if found[0] not in (None, name):
+                problems.append(
+                    f"The marker {marker.name!r} is on an action of the "
+                    f"track {name!r}, so it is left out. Name it "
+                    f"'mark {found[1].bit_length() - 1}'")
+            elif not any(_strip_mark_times(strip, marker.frame)
+                         for strip in users):
+                problems.append(
+                    f"The marker {marker.name!r} of the action "
+                    f"{action.name!r} is at frame {marker.frame}, which the "
+                    f"track {name!r} does not play, so it is left out")
     return problems
 
 
