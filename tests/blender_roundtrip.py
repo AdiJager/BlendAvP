@@ -7054,7 +7054,8 @@ def test_hierarchy_marker_in_the_timeline_marks_a_key():
     assert marked == [(round(8 / 24 * 65530), 5)], keys["upper"]
     assert not any(frame[3] for frame in keys["lower"][0][3]), keys["lower"]
     assert "2 mark(s)" in notes[0], notes
-    assert not problems, problems
+    # There is no mark 24, and that is said.
+    assert len(problems) == 1 and "0 to 23" in problems[0], problems
 
 
 @test
@@ -7070,6 +7071,9 @@ def test_hierarchy_marker_on_an_action_follows_its_strip():
             # On the child: the mark still goes to the part all others hang on.
             action.pose_markers.new("mark 1").frame = 6
             action.pose_markers.new("seq4_sub0 mark 5").frame = 6
+        if (obj, name) == (upper, "seq4_sub0"):
+            # On the action's first frame: once, not again where the strip ends.
+            action.pose_markers.new("mark 2").frame = 1
         obj.animation_data.action = None
         track = obj.animation_data.nla_tracks.new()
         track.name = name
@@ -7089,7 +7093,7 @@ def test_hierarchy_marker_on_an_action_follows_its_strip():
     assert [(frame[2], frame[3]) for frame in keys[(3, 1)] if frame[3]] == [
         (round(10 / 40 * 65536), 2)], keys[(3, 1)]
     assert [(frame[2], frame[3]) for frame in keys[(4, 0)] if frame[3]] == [
-        (round(20 / 40 * 65536), 1)], keys[(4, 0)]
+        (0, 4), (round(20 / 40 * 65536), 1)], keys[(4, 0)]
     # The fourth is the child without a track for the second movement.
     assert len(problems) == 5, problems
     assert "names a mark but not its track" in problems[0], problems

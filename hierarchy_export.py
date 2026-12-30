@@ -301,6 +301,39 @@ def _strip_times(strip, key):
             if strip.frame_start <= time <= strip.frame_end]
 
 
+def _strip_mark_times(strip, key):
+    """Return the scene frames at which a strip reaches a marker of its action.
+
+    As `_strip_times`, but for one thing. A pose at the very start of a turn is
+    also the pose at the end of the turn before, so a key there is right. A mark
+    is a moment: the turn that would begin where the strip ends never plays.
+    """
+    return [time for time in _strip_times(strip, key)
+            if not (time >= strip.frame_end - 0.001
+                    and time - strip.frame_start
+                    > (strip.frame_end - strip.frame_start) / 2.0
+                    and _begins_a_turn(strip, key))]
+
+
+def _begins_a_turn(strip, key):
+    """True when a frame of the action is where each turn of a strip begins."""
+    first = strip.action_frame_end if strip.use_reverse \
+        else strip.action_frame_start
+    return abs(key - first) < 0.001
+
+
+def _marks_out_of_range(markers):
+    """Return a message for every marker that asks for a mark there is none of."""
+    problems = []
+    for marker in markers:
+        match = MARK_NAME.match(marker.name.strip())
+        if match and int(match[2]) >= MOST_MARKS:
+            problems.append(
+                f"The marker {marker.name!r} is left out: the game has the "
+                f"marks 0 to {MOST_MARKS - 1}")
+    return problems
+
+
 def mark_flag(name):
     """Return `(track name or None, flag)` for a marker that names a mark.
 
@@ -361,7 +394,10 @@ def collect_movements(context, parts, mode):
                        "seq0_sub0")
         return [{"track": None, "name": "seq0_sub0", "number": 0,
                  "sub_number": 0, "start": start, "end": end,
-                 "key_times": times, "marks": marks}]
+                 "key_times": times, "marks": marks,
+                 "mark_problems": [
+                     problem for action in actions
+                     for problem in _marks_out_of_range(action.pose_markers)]}]
 
     taken = {(int(match[1]), int(match[2]))
              for match in map(SEQUENCE_NAME.match, tracks) if match}
@@ -388,7 +424,8 @@ def collect_movements(context, parts, mode):
         for strip in strips:
             if strip.action is not None:
                 _add_marks(marks, strip.action.pose_markers,
-                           lambda frame, strip=strip: _strip_times(strip, frame),
+                           lambda frame, strip=strip: _strip_mark_times(
+                               strip, frame),
                            name)
         movements.append({
             "marks": marks,
@@ -680,7 +717,7 @@ def _marks_by_sample(movement, problems):
 def _markers_for_no_track(scene, movements):
     """Return a message for every timeline marker whose mark goes nowhere."""
     names = {movement["name"] for movement in movements}
-    problems = []
+    problems = _marks_out_of_range(scene.timeline_markers)
     for marker in scene.timeline_markers:
         found = mark_flag(marker.name)
         if found is None or found[0] in names:
@@ -702,6 +739,8 @@ def _action_markers_for_another_track(tracks):
     problems = []
     for name, group in tracks.items():
         for strip in (strip for track in group for strip in track.strips):
+            problems += _marks_out_of_range(
+                getattr(strip.action, "pose_markers", ()))
             for marker in getattr(strip.action, "pose_markers", ()):
                 found = mark_flag(marker.name)
                 if found is not None and found[0] not in (None, name):
