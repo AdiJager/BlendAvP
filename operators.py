@@ -3557,6 +3557,8 @@ def _visibility_link_problems(context, objs, hierarchy):
             if not name:
                 continue
             if name in seen:
+                if getattr(obj, "rif_links_as_listed", False):
+                    continue
                 problems.append(
                     f"{obj.name!r} lists {name!r} twice. The file would carry a "
                     f"duplicate entry, which retail also does, so this is tidying "
@@ -3794,28 +3796,37 @@ def _visibility_links(objs, mode):
     module, which is what OBJCHIER needs, but a module can have any number of
     neighbours and VMDARRAY wants all of them. Reducing a Links list to its first
     entry is what made a corridor that named two rooms see only one.
+
+    A module set to As Listed says itself what is seen from it. Its list counts
+    in every mode, and only a module that is not As Listed can add to it, which
+    is how a room built later joins an opened level.
     """
     links = {obj.name: set() for obj in objs}
     names = {obj.name for obj in objs}
+    as_listed = {obj.name for obj in objs
+                 if getattr(obj, "rif_links_as_listed", False)}
 
-    if mode == "LIST":
-        for obj in objs:
-            for link in getattr(obj, "rif_module_links", ()):
-                target = (link.target_name or "").strip()
-                if target and target in names and target != obj.name:
-                    links[obj.name].add(target)
-    elif mode == "OUTLINER":
+    for obj in objs:
+        if mode != "LIST" and obj.name not in as_listed:
+            continue
+        for link in getattr(obj, "rif_module_links", ()):
+            target = (link.target_name or "").strip()
+            if target and target in names and target != obj.name:
+                links[obj.name].add(target)
+    if mode == "OUTLINER":
         for obj in objs:
             parent = getattr(obj, "parent", None)
-            if parent is not None and parent.name in names:
+            if (parent is not None and parent.name in names
+                    and not {obj.name, parent.name} <= as_listed):
                 links[obj.name].add(parent.name)
                 links[parent.name].add(obj.name)
 
     # Symmetric. If A can see B then B can see A, or standing in B you are blind
     # to a room that is watching you.
     for name, peers in list(links.items()):
-        for peer in peers:
-            links[peer].add(name)
+        for peer in list(peers):
+            if not {name, peer} <= as_listed:
+                links[peer].add(name)
     return links
 
 
@@ -3829,6 +3840,9 @@ def _build_hierarchy(objs, mode):
     if mode == "LIST":
         pairs = {}
         for obj in objs:
+            # What is seen from an opened room says nothing about a parent.
+            if getattr(obj, "rif_links_as_listed", False):
+                continue
             links = getattr(obj, "rif_module_links", ())
             for link in links:
                 name = (link.target_name or "").strip()
