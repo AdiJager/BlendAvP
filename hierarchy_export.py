@@ -27,8 +27,8 @@ from .rif.types import blender_to_rif_axis
 PART_NAME_PROP = "avp_tag"
 
 # What a BlendRIF that keeps the times of the keys writes on the action of a
-# movement: whether the game plays it round and round. Such an action has every key at its own time, and its
-# end is the end of the movement.
+# movement: whether the game plays it round and round. Such an action has
+# every key at its own time, and its end is the end of the movement.
 LOOPS_PROP = "avp_sequence_loops"
 
 # How the community importer names the track of a movement.
