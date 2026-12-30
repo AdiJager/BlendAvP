@@ -1224,7 +1224,7 @@ def _attach_door_morph(shape, module, leaf, texture_paths, slot_sizes=None):
     verts = [(x + shift[0], y + shift[1], z + shift[2]) for x, y, z in verts]
     bounds = _compute_bounds(verts)
     centre = _compute_centre(bounds)
-    radius = _compute_radius(verts, centre)
+    radius = _compute_radius(verts)
     # Already in pixels: converted per polygon in `_extract_geometry`,
     # where the material slot that owns the size is known.
     uv_pixels = uv_lists
@@ -1331,7 +1331,7 @@ def _build_shape_chunk(mesh, object_name, file_id_num, slot_bitmaps,
                      for v in verts_int]
     bounds = _compute_bounds(verts_int)
     centre = _compute_centre(bounds)
-    radius = _compute_radius(verts_int, centre)
+    radius = _compute_radius(verts_int)
     # Already in pixels: converted per polygon in `_extract_geometry`,
     # where the material slot that owns the size is known.
     uv_pixels = uv_lists
@@ -1795,7 +1795,7 @@ def _fragments_for(obj, texture_paths=None):
             continue
         bounds = _compute_bounds(verts)
         centre = _compute_centre(bounds)
-        radius = _compute_radius(verts, centre)
+        radius = _compute_radius(verts)
 
         # Where the piece sits relative to the parent, in RIF millimetres.
         delta = (child.matrix_world.translation
@@ -3017,15 +3017,16 @@ def _compute_centre(bounds):
     )
 
 
-def _compute_radius(verts_int, centre):
-    """Return float distance from centre to the farthest vertex."""
+def _compute_radius(verts_int):
+    """Return float distance from the shape's origin to the farthest vertex.
+
+    From the origin and not from the middle, because the game measures from
+    there: a shot that passes further away than this never reaches the faces
+    (`los.cpp:521`). A recentred shape has its middle there anyway.
+    """
     if not verts_int:
         return 0.0
-    cx, cy, cz = centre
-    return max(
-        sqrt((x - cx) ** 2 + (y - cy) ** 2 + (z - cz) ** 2)
-        for x, y, z in verts_int
-    )
+    return max(sqrt(x * x + y * y + z * z) for x, y, z in verts_int)
 
 
 def _uv_to_pixels(uv_lists):

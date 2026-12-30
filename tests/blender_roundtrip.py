@@ -6892,6 +6892,32 @@ def test_hierarchy_long_turn_keeps_its_way():
 
 
 @test
+def test_hierarchy_radius_reaches_from_the_hinge():
+    """The radius of a shape is measured from its origin, not its middle."""
+    collection, _upper, _lower = _two_sticks()
+    data, _notes, _problems = _bake_file(collection)
+    # The stick hangs 1 m down from its hinge and is 0.1 x 0.06 m wide.
+    reach = (50 ** 2 + 30 ** 2 + 1000 ** 2) ** 0.5
+    headers = _all_chunk_payloads(data, "SHPHEAD1")
+    assert len(headers) == 2, len(headers)
+    for header in headers:
+        assert abs(struct.unpack_from("<f", header, 32)[0] - reach) < 0.01
+    for centre in _all_chunk_payloads(data, "SHPCENTR"):
+        assert abs(struct.unpack_from("<f", centre, 12)[0] - reach) < 0.01
+
+
+@test
+def test_piece_radius_reaches_from_its_origin():
+    """A piece that hangs from its origin has the radius measured from there."""
+    collection, upper, lower = _two_sticks()
+    upper.rif_fragments = True
+    chunk = sys.modules[f"{PACKAGE_NAME}.rif.builder"]._fragments_for(upper)
+    reach = (50 ** 2 + 30 ** 2 + 1000 ** 2) ** 0.5
+    (header,) = _all_chunk_payloads(chunk.serialize(), "SUBSHPHD")
+    assert abs(struct.unpack_from("<f", header, 16)[0] - reach) < 0.01
+
+
+@test
 def test_hierarchy_key_between_frames_is_kept():
     """The tip of a movement keyed between two frames is not cut off."""
     collection, _upper, lower = _two_sticks()
