@@ -6940,6 +6940,87 @@ def test_piece_radius_reaches_from_its_origin():
 
 
 @test
+def test_hierarchy_finds_every_rig():
+    """What moves a part through a pole, a bone list or a path is found."""
+    module = _hierarchy_export()
+    collection, upper, lower = _two_sticks()
+    scene = bpy.context.scene
+
+    def helper(name, data=None):
+        obj = bpy.data.objects.new(name, data)
+        scene.collection.objects.link(obj)
+        obj.keyframe_insert("location", frame=1)
+        return obj
+
+    upper.constraints.new("IK").pole_target = helper("pole")
+    upper.constraints.new("ARMATURE").targets.new().target = helper(
+        "bones", bpy.data.armatures.new("bones"))
+    curve = bpy.data.curves.new("path", "CURVE")
+    curve.keyframe_insert("eval_time", frame=1)
+    lower.constraints.new("FOLLOW_PATH").target = helper("track", curve)
+    found = {owner.name for owner in module._animated_owners(
+        module.hierarchy_parts(collection))}
+    assert found == {"pole", "bones", "path", "track"}, found
+
+
+@test
+def test_hierarchy_path_plays_its_own_track():
+    """A part on a path moves only in the sequence whose track moves it."""
+    collection, upper, lower = _two_sticks()
+    curve = bpy.data.curves.new("path", "CURVE")
+    curve.dimensions, curve.use_path, curve.path_duration = "3D", True, 100
+    points = curve.splines.new("POLY").points
+    points.add(1)
+    points[1].co = (1.0, 0.0, 0.0, 1.0)
+    path = bpy.data.objects.new("path", curve)
+    bpy.context.scene.collection.objects.link(path)
+    upper.location = (0.0, 0.0, 0.0)
+    upper.constraints.new("FOLLOW_PATH").target = path
+    for name, end in (("seq0_sub0", 100.0), ("seq1_sub0", 50.0)):
+        for frame, value in ((1, 0.0), (11, end)):
+            curve.eval_time = value
+            curve.keyframe_insert("eval_time", frame=frame)
+        action = curve.animation_data.action
+        curve.animation_data.action = None
+        track = curve.animation_data.nla_tracks.new()
+        track.name = name
+        track.strips.new(name, 1, action)
+    data, _notes, _problems = _bake_file(collection)
+    keys = _hierarchy_keys(data)["upper"]
+    assert [entry[3][-1][1][0] for entry in keys] == [1000, 500], keys
+
+
+@test
+def test_hierarchy_names_an_action_left_off_the_tracks():
+    """With tracks present, an action that is on none of them is reported."""
+    collection, upper, lower = _two_sticks()
+    _key_part(upper, "rotation_euler", [(1, (0, 0, 0)), (11, (0.5, 0, 0))])
+    action = upper.animation_data.action
+    upper.animation_data.action = None
+    track = upper.animation_data.nla_tracks.new()
+    track.name = "seq0_sub0"
+    track.strips.new("seq0_sub0", 1, action)
+    _data, _notes, problems = _bake_file(collection)
+    assert not problems, problems
+    _key_part(lower, "rotation_euler", [(1, (0, 0, 0)), (11, (0.5, 0, 0))])
+    _data, _notes, problems = _bake_file(collection)
+    assert len(problems) == 1 and "'lower' has an action" in problems[0], problems
+
+
+@test
+def test_hierarchy_refuses_a_mirrored_part():
+    """A mirrored part would show its inside, so it is refused by name."""
+    collection, _upper, lower = _two_sticks()
+    lower.scale = (-1.0, 1.0, 1.0)
+    try:
+        _bake_file(collection)
+    except ValueError as exc:
+        assert "'lower' is mirrored" in str(exc), exc
+    else:
+        raise AssertionError("a mirrored part went through")
+
+
+@test
 def test_hierarchy_key_between_frames_is_kept():
     """The tip of a movement keyed between two frames is not cut off."""
     collection, _upper, lower = _two_sticks()
@@ -7038,6 +7119,10 @@ def test_hierarchy_refuses_what_the_game_cannot_load():
     collection, _upper, lower = _two_sticks()
     lower.modifiers.new("bend", "ARMATURE")
     assert "bent by an armature" in refusal(collection)
+    collection, _upper, lower = _two_sticks()
+    _key_part(lower, "hide_viewport", [(1, False), (11, True)])
+    lower.hide_viewport = False
+    assert "disabled in the viewport by a key" in refusal(collection)
     collection, _upper, lower = _two_sticks("st\u0142up")
     assert "cannot hold" in refusal(collection)
     empty = bpy.data.collections.new("nothing")

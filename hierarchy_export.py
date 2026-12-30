@@ -97,6 +97,14 @@ def _hierarchy_part_problems(context, collection, parts):
                 f"{obj.name!r} is disabled in the viewport or its collection "
                 f"is excluded, and Blender does not move it then. Enable it, or "
                 f"set its type to No Export")
+        if "hide_viewport" in _animated_paths(obj):
+            problems.append(
+                f"{obj.name!r} is disabled in the viewport by a key, and "
+                f"Blender stops moving it there. Delete that key")
+        if obj.matrix_world.determinant() < 0.0:
+            problems.append(
+                f"{obj.name!r} is mirrored, and the game would show it inside "
+                f"out. Apply its scale and its parents' scale")
         if any(modifier.type == "ARMATURE" and modifier.show_viewport
                for modifier in getattr(obj, "modifiers", ())):
             problems.append(
@@ -148,6 +156,26 @@ def _lost_in_game_problems(parts):
     return problems
 
 
+def _actions_off_the_tracks(owners, movements):
+    """Return a message for every action the tracks leave out.
+
+    An object can have an action in hand beside its tracks. Blender plays it on
+    top of them, and here only the tracks are played.
+    """
+    if movements[0]["track"] is None:
+        return []
+    problems = []
+    for owner in owners:
+        action = owner.animation_data.action
+        if action is None or any(strip.action == action
+                                 for track in owner.animation_data.nla_tracks
+                                 for strip in track.strips):
+            continue
+        problems.append(f"{owner.name!r} has an action that is on no track, so "
+                        f"it is left out. Push it down in the NLA editor")
+    return problems
+
+
 def _animated_paths(obj):
     """Return the property names an object's own animation changes."""
     data = obj.animation_data
@@ -161,11 +189,12 @@ def _animated_paths(obj):
 
 
 def _animated_owners(parts):
-    """Return every animated object that can move a part, the parts included.
+    """Return everything animated that can move a part, the parts included.
 
     A part may be driven by a rig outside the collection. The rig's tracks have
     to be switched with the parts' own, or the part would play one movement and
-    its rig another.
+    its rig another. A path is the one case where the animation is not on an
+    object: its curve holds how far along it things are.
     """
     found = []
     waiting = [obj for obj, _parent in parts]
@@ -177,16 +206,23 @@ def _animated_owners(parts):
         seen.add(obj)
         if obj.animation_data is not None:
             found.append(obj)
-        waiting.append(obj.parent)
-        constraints = list(obj.constraints)
-        for bone in (obj.pose.bones if obj.pose else ()):
-            constraints.extend(bone.constraints)
-        waiting.extend(getattr(constraint, "target", None)
-                       for constraint in constraints)
+        if isinstance(obj, bpy.types.Object):
+            waiting.append(obj.parent)
+            if obj.type == "CURVE":
+                waiting.append(obj.data)
+            constraints = list(obj.constraints)
+            for bone in (obj.pose.bones if obj.pose else ()):
+                constraints.extend(bone.constraints)
+            for constraint in constraints:
+                waiting.append(getattr(constraint, "target", None))
+                waiting.append(getattr(constraint, "pole_target", None))
+                waiting.extend(entry.target for entry
+                               in getattr(constraint, "targets", ()))
         for curve in getattr(obj.animation_data, "drivers", ()):
             waiting.extend(target.id for variable in curve.driver.variables
                            for target in variable.targets
-                           if isinstance(target.id, bpy.types.Object))
+                           if isinstance(target.id, (bpy.types.Object,
+                                                     bpy.types.Curve)))
     return sorted(found, key=lambda obj: obj.name)
 
 
@@ -344,6 +380,8 @@ class _SceneState:
 
 def _read_pose(obj):
     """Return the values that place an object, and its bones if it has any."""
+    if isinstance(obj, bpy.types.Curve):
+        return [("eval_time", obj.eval_time)], []
     return ([(name, tuple(getattr(obj, name)))
              for name in ("location", "rotation_euler", "rotation_quaternion",
                           "rotation_axis_angle", "scale")],
@@ -421,10 +459,12 @@ def bake_hierarchy(context, collection, mode="NLA_TRACKS", loop="AUTO",
     movements = collect_movements(context, pairs, mode)
     rate = context.scene.render.fps / context.scene.render.fps_base
 
-    problems = _lost_in_game_problems(pairs)
+    owners = _animated_owners(pairs)
+    problems = (_lost_in_game_problems(pairs)
+                + _actions_off_the_tracks(owners, movements))
     sequences = []
     standing = _pose_now(context, pairs)
-    state = _SceneState(context, _animated_owners(pairs))
+    state = _SceneState(context, owners)
     try:
         for movement in movements:
             name = movement["name"]
