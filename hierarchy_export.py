@@ -19,11 +19,17 @@ from mathutils import Matrix, Quaternion
 
 from .rif import keyframes
 from .rif.chunks.hierarchy_anim import MAX_SEQUENCE_MS
+from .rif.model_file import ModelFile
 from .rif.types import blender_to_rif_axis
 
 # The name a part has in the game's files, when an importer kept one. A Blender
 # name cannot repeat inside a file, and two weapons share their parts' names.
 PART_NAME_PROP = "avp_tag"
+
+# What BlendRIF writes on the action of a movement from 1.8.14 on: whether the game
+# plays it round and round. Such an action has every key at its own time, and its
+# end is the end of the movement.
+LOOPS_PROP = "avp_sequence_loops"
 
 # How the community importer names the track of a movement.
 SEQUENCE_NAME = re.compile(r"seq(\d+)_sub(\d+)$")
@@ -54,17 +60,20 @@ WIDEST_TURN_DEG = 170.0
 SIZE_TOLERANCE = 0.001
 
 
-def hierarchy_parts(collection):
+def hierarchy_parts(collection, names=None):
     """Return `[(object, parent object or None)]`, sorted by part name.
 
     A parent that is not a part, a rig for instance, is stepped over: the part
-    hangs on the nearest part above it.
+    hangs on the nearest part above it. With `names`, only objects that go by
+    one of them are parts: an opened model stands among its simpler versions
+    for the distance, which hang on nothing.
     """
     from .placeables import OBJECT_TYPE_NONE
 
     members = {obj for obj in collection.all_objects
                if obj.type in {"MESH", "EMPTY"}
-               and getattr(obj, "rif_object_type", None) != OBJECT_TYPE_NONE}
+               and getattr(obj, "rif_object_type", None) != OBJECT_TYPE_NONE
+               and (names is None or part_name(obj) in names)}
     pairs = []
     for obj in members:
         parent = obj.parent
@@ -154,7 +163,7 @@ def _objects_blender_moves(layer_collection):
     return found
 
 
-def _lost_in_game_problems(parts):
+def _lost_in_game_problems(parts, writes_meshes=True):
     """Return what the parts have that a hierarchy cannot hold."""
     problems = []
     for obj, _parent in parts:
@@ -163,7 +172,7 @@ def _lost_in_game_problems(parts):
                             f"shape in the game, so they are left out")
         shown = [modifier.name for modifier in getattr(obj, "modifiers", ())
                  if modifier.show_viewport]
-        if shown:
+        if shown and writes_meshes:
             problems.append(f"{obj.name!r} has modifiers that are not applied "
                             f"({', '.join(shown[:3])}), so they are left out")
         if any(path.startswith(("hide_", "color"))
@@ -367,7 +376,8 @@ def collect_movements(context, parts, mode):
     """Return the movements to export, in the order they are written.
 
     Each is a dict: `track` (None when the scene is played as it is), `name`,
-    `number`, `sub_number`, `start`, `end` in frames and `key_times`.
+    `number`, `sub_number`, `start`, `end` in frames, `key_times`, and `loops`:
+    what LOOPS_PROP says, or None.
     """
     scene = context.scene
     owners = _animated_owners(parts)
@@ -394,7 +404,8 @@ def collect_movements(context, parts, mode):
                        "seq0_sub0")
         return [{"track": None, "name": "seq0_sub0", "number": 0,
                  "sub_number": 0, "start": start, "end": end,
-                 "key_times": times, "marks": marks,
+                 "key_times": times, "loops": None, "marks": marks,
+                 "alone": True,
                  "mark_problems": [
                      problem for action in actions
                      for problem in _marks_out_of_range(action.pose_markers)]}]
@@ -429,12 +440,17 @@ def collect_movements(context, parts, mode):
                            name)
         movements.append({
             "marks": marks,
+            # The only track there is: a bare "mark 0" in the timeline is its.
+            "alone": len(tracks) == 1,
             "mark_problems": _action_mark_problems(name, strips),
             "track": name, "name": name,
             "number": number, "sub_number": sub_number,
             "start": min(strip.frame_start for strip in strips),
             "end": max(strip.frame_end for strip in strips),
-            "key_times": set().union(*map(_strip_key_times, strips))})
+            "key_times": set().union(*map(_strip_key_times, strips)),
+            "loops": next((bool(strip.action[LOOPS_PROP]) for strip in strips
+                           if strip.action and LOOPS_PROP in strip.action),
+                          None)})
     movements.sort(key=lambda entry: (entry["number"], entry["sub_number"]))
     return movements
 
@@ -444,17 +460,32 @@ def sample_times(movement):
 
     Keys between two frames are common, in the shipped files as much as after
     stretching a strip. Whole frames alone cut the tip off such a swing.
+
+    `file_moments` are the moments at which the file being replaced has a key,
+    as shares of the movement. Each is sampled exactly: a key deleted in the
+    scene has no time there any more, and between two frames nothing else would
+    show that it is gone.
     """
     start, end = movement["start"], movement["end"]
     times = {start, end}
     times.update(start + step for step in range(1, int(floor(end - start)) + 1))
     times.update(time for time in movement["key_times"] if start < time < end)
-    times.update(time for time in movement.get("marks", ()) if start < time < end)
+    exact = {start + moment * (end - start)
+             for moment in movement.get("file_moments", ())}
+    # A mark is a moment too, and its sample is never the one left out.
+    exact.update(time for time in movement.get("marks", ())
+                 if start <= time <= end)
     kept = []
-    for time in sorted(times):
-        # A key typed on a frame can sit a rounding error beside it.
+    for time in sorted(times | exact):
+        # A key typed on a frame can sit a rounding error beside it. Of two
+        # such times the file's own is the one kept.
         if not kept or time - kept[-1] > 0.001:
             kept.append(time)
+        elif time in exact:
+            if kept[-1] in exact or len(kept) == 1:
+                kept.append(time)
+            else:
+                kept[-1] = time
     kept[-1] = max(kept[-1], end) if len(kept) > 1 else kept[-1]
     return kept
 
@@ -610,25 +641,86 @@ def _root_in_file(location, rotation):
         (turn.x, turn.y, turn.z, turn.w)
 
 
+def replace_sequences(context, collection, data, chosen, mode="NLA_TRACKS",
+                      loop="AUTO", optimize=True):
+    """Return `(bytes, notes, problems)`: a model file with new movements.
+
+    `data` is the file as it is, and `chosen` the names of the movements to
+    replace. Loop Auto keeps to what the file does with each of them.
+    """
+    # Brought in here and not at the top: the tool sets up the console's
+    # output for itself when it is loaded, which is not for every start of the
+    # add-on.
+    from .tools.rif_dump import decompress_rebcrif1, is_rebcrif1
+    if is_rebcrif1(data):
+        data = decompress_rebcrif1(data)
+    model = ModelFile(data, collection.name)
+    pairs = hierarchy_parts(collection, model.parents)
+    loops = model.loops()
+    if not loops:
+        raise ValueError(
+            f"{collection.name!r} has no sequences in the file, so there is "
+            f"nothing to replace")
+    opened = collect_movements(context, pairs, mode)
+    if (any(PART_NAME_PROP in obj for obj, _parent in pairs)
+            and all(movement["loops"] is None for movement in opened)):
+        raise ValueError(
+            "This model was opened with an older BlendRIF, which did not keep "
+            "the times of the keys. Open the file again with BlendRIF 1.8.14 "
+            "or newer")
+    movements = [movement for movement in opened if movement["name"] in chosen]
+    if not movements:
+        raise ValueError("Tick the sequences to replace")
+    for movement in movements:
+        if (movement["number"], movement["sub_number"]) not in loops:
+            raise ValueError(
+                f"The file has no sequence {movement['number']}, "
+                f"{movement['sub_number']}, so {movement['name']!r} has nothing "
+                f"to replace")
+        movement["file_moments"] = model.moments(movement["number"],
+                                                 movement["sub_number"])
+    _parts, sequences, _notes, problems = bake_hierarchy(
+        context, collection, mode, loop, optimize, model.parents, movements,
+        loops)
+    problems += [
+        f"{obj.name!r} hangs on a part but is not in the file, so it is left out"
+        for obj in collection.all_objects
+        if obj.type in {"MESH", "EMPTY"} and obj.parent is not None
+        and part_name(obj) not in model.parents
+        and part_name(obj.parent) in model.parents]
+    frame_ms = 1000.0 * context.scene.render.fps_base / context.scene.render.fps
+    data, notes, more = model.replace(
+        sequences,
+        {part_name(obj): part_name(parent) if parent is not None else None
+         for obj, parent in pairs},
+        # Half a frame, and the millisecond the file rounds to.
+        slack_ms=frame_ms / 2.0 + 1.0)
+    return data, notes, problems + more
+
+
 def bake_hierarchy(context, collection, mode="NLA_TRACKS", loop="AUTO",
-                   optimize=True):
+                   optimize=True, names=None, movements=None, loops=None):
     """Return `(parts, sequences, notes, problems)` for the chunk builder.
 
     `notes` says in one line per movement what was written. `problems` is what
     the file will not show as the scene does. Raises ValueError when the
     collection cannot become a hierarchy at all.
+
+    The last three are for `replace_sequences`: the only names that count as
+    parts, the only movements to play, and which of them go round in the file
+    they go into.
     """
     context.view_layer.update()
-    pairs = hierarchy_parts(collection)
+    pairs = hierarchy_parts(collection, names)
     refused = _hierarchy_part_problems(context, collection, pairs)
     if refused:
         raise ValueError(". ".join(refused))
-    movements = collect_movements(context, pairs, mode)
+    movements = movements or collect_movements(context, pairs, mode)
     rate = context.scene.render.fps / context.scene.render.fps_base
 
     owners = _animated_owners(pairs)
-    problems = (_lost_in_game_problems(pairs)
-                + _without_material_problems(pairs)
+    problems = (_lost_in_game_problems(pairs, writes_meshes=names is None)
+                + (_without_material_problems(pairs) if names is None else [])
                 + _actions_off_the_tracks(owners, movements)
                 + _markers_for_no_track(context.scene, movements)
                 + [problem for movement in movements
@@ -654,7 +746,12 @@ def bake_hierarchy(context, collection, mode="NLA_TRACKS", loop="AUTO",
             samples = _sample_movement(context, pairs, movement, standing,
                                        problems)
             circle = all(map(keyframes.returns_to_start, samples.values()))
-            goes_round = loop == "ALWAYS" or (loop == "AUTO" and circle)
+            told = movement["loops"]
+            if told is None:
+                told = (loops or {}).get(
+                    (movement["number"], movement["sub_number"]))
+            goes_round = loop == "ALWAYS" or (
+                loop == "AUTO" and (circle if told is None else told))
             if goes_round and not circle:
                 problems.append(
                     f"{name!r} goes round but does not end as it begins, so "
@@ -673,7 +770,8 @@ def bake_hierarchy(context, collection, mode="NLA_TRACKS", loop="AUTO",
                 "sub_number": movement["sub_number"], "time_ms": time_ms,
                 "goes_round": goes_round, "frames": frames,
                 "marks": sum(bin(flags).count("1")
-                             for flags in marks.values())})
+                             for flags in marks.values()),
+                "samples": samples})
     finally:
         state.restore()
 
@@ -726,7 +824,7 @@ def _markers_for_no_track(scene, movements):
             problems.append(
                 f"The marker {marker.name!r} is for a track that is not "
                 f"exported, so it is left out")
-        elif len(movements) > 1:
+        elif not all(movement.get("alone", True) for movement in movements):
             problems.append(
                 f"The marker {marker.name!r} names a mark but not its track, "
                 f"so it is left out. Write the track's name before it, as in "

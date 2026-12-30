@@ -7500,6 +7500,521 @@ def test_hierarchy_empty_carries_its_children():
     assert len(_all_chunk_payloads(data, "RBOBJECT")) == 2
 
 
+# ------------------------------------------- replace in an existing file
+
+def _on_track(obj, name, keys):
+    """Key an object's turn and push it down as one track."""
+    _key_part(obj, "rotation_euler", keys)
+    action = obj.animation_data.action
+    obj.animation_data.action = None
+    track = obj.animation_data.nla_tracks.new()
+    track.name = name
+    track.strips.new(name, 1, action)
+    obj.rotation_euler = (0.0, 0.0, 0.0)
+
+
+def _marked_sticks():
+    """Return (collection, lower, file): two sequences, the second with marks.
+
+    The marks are put in by hand, as the export does not write any: a sound on
+    the first key of the lower stick, a hit on a middle one, and one chunk the
+    add-on does not know at the end of the hierarchy.
+    """
+    keys = load_package_module("rif.chunks.hierarchy_anim")
+    collection, upper, lower = _two_sticks()
+    for obj in (upper, lower):
+        _on_track(obj, "seq0_sub0", [(1, (0, 0, 0)), (7, (0.5, 0, 0)),
+                                     (25, (0, 0, 0))])
+        _on_track(obj, "seq1_sub0", [(1, (0, 0, 0)), (13, (0.9, 0, 0)),
+                                     (25, (0.2, 0, 0))])
+    data, _notes, problems = _bake_file(collection)
+    assert not problems, problems
+    first, second = _hierarchy_keys(data)["lower"]
+    turn, place, start, _flags = second[3][1]
+    second[3][0] = second[3][0][:3] + (0x02000000,)
+    second[3][1] = (turn, place, start, 0x00000001)
+    old = [(at, size) for at, size in _find_all_chunks(data, "OBANALLS")]
+    lists = [data[at:at + size] for at, size in old]
+    marked = keys.HierarchyKeysChunk([first, second]).serialize()
+    plain = keys.HierarchyKeysChunk(_hierarchy_keys(data)["lower"]).serialize()
+    at, size = old[lists.index(plain)]
+    assert len(marked) == size
+    data = data[:at] + marked + data[at + size:]
+    outer = next(start - 12 for ident, start, _end in _walk_chunks(data)
+                 if ident == "OBJCHIER")
+    extra = b"OBHALTSH" + struct.pack("<I", 16) + b"kept"
+    span = struct.unpack_from("<I", data, outer + 8)[0]
+    data = (data[:8] + struct.pack("<I", len(data) + 16) + data[12:outer + 8]
+            + struct.pack("<I", span + 16) + data[outer + 12:] + extra)
+    return collection, lower, data
+
+
+@test
+def test_replacing_changes_the_ticked_sequence_and_no_other_byte():
+    """Only the keys of the ticked sequence differ, and its marks stay."""
+    module = _hierarchy_export()
+    collection, lower, before = _marked_sticks()
+    lower.animation_data.nla_tracks.remove(
+        lower.animation_data.nla_tracks["seq1_sub0"])
+    _on_track(lower, "seq1_sub0", [(1, (0, 0, 0)), (19, (0, 1.5, 0)),
+                                   (25, (0, 0, 0.3))])
+    after, notes, problems = module.replace_sequences(
+        bpy.context, collection, before, {"seq1_sub0"})
+    assert not problems, problems
+    assert struct.unpack_from("<I", after, 8)[0] == len(after)
+
+    def rest(data):
+        return [(ident, data[start:end]) for ident, start, end
+                in _walk_chunks(data)
+                if ident not in ("REBINFF2", "OBJCHIER", "OBANALLS")]
+    assert rest(after) == rest(before), "a chunk without keys has changed"
+    assert _all_chunk_payloads(after, "OBHALTSH") == [b"kept"]
+    old, new = _hierarchy_keys(before), _hierarchy_keys(after)
+    assert new["lower"][0] == old["lower"][0], "the unticked sequence changed"
+    assert new["upper"][0] == old["upper"][0], "the unticked sequence changed"
+    assert new["lower"][1] != old["lower"][1], "the ticked one did not"
+    marks = [(frame[2], frame[3]) for frame in new["lower"][1][3] if frame[3]]
+    assert marks == [(0, 0x02000000), (32765, 1)], marks
+    assert "sound 2 on lower at 0%" in notes[0], notes
+    assert "mark 0 on lower at 49%" in notes[0], notes
+
+
+@test
+def test_replacing_marks_a_part_that_keeps_its_keys():
+    """A marker in the scene marks a part nobody moved; the file's marks stay."""
+    module = _hierarchy_export()
+    collection, _lower, before = _marked_sticks()
+    scene = bpy.context.scene
+    scene.timeline_markers.new("seq1_sub0 mark 3", frame=7)
+    try:
+        after, notes, problems = module.replace_sequences(
+            bpy.context, collection, before, {"seq1_sub0"})
+    finally:
+        scene.timeline_markers.clear()
+    assert not problems, problems
+    old, new = _hierarchy_keys(before), _hierarchy_keys(after)
+    assert new["lower"][1] == old["lower"][1], "an unmoved part changed"
+    assert new["upper"][0] == old["upper"][0], "the unticked sequence changed"
+    # The part all others hang on carries the new mark, on a key of its own at
+    # frame 7 of 25, and every key it had is still there.
+    frames = new["upper"][1][3]
+    assert [(frame[2], frame[3]) for frame in frames if frame[3]] == [
+        (round(6 / 24 * 65530), 8)], frames
+    assert all(frame in frames for frame in old["upper"][1][3]), frames
+    assert len(frames) == len(old["upper"][1][3]) + 1, frames
+    assert "mark 3 on upper at 24%" in notes[0], notes
+    assert "mark 0 on lower at 49%" in notes[0], notes
+
+
+@test
+def test_a_mark_goes_on_kept_keys_too():
+    """A part that moves as its keys say keeps them, and still takes a mark."""
+    module = load_package_module("rif.model_file")
+    keyframes = load_package_module("rif.keyframes")
+    collection, _lower, before = _marked_sticks()
+    model = module.ModelFile(before, collection.name)
+    old = {name: sequences[1] for name, (_at, sequences) in model.keys.items()}
+    # Samples that are the file's own keys, as a scene nobody touched gives.
+    samples = {name: [(moment, place, turn) for moment, (turn, place, _s, _f)
+                      in zip(keyframes.key_moments(entry[3]), entry[3])]
+               for name, entry in old.items()}
+    turn, place, _start, _flags = old["upper"][3][0]
+    frames = {name: list(entry[3]) for name, entry in old.items()}
+    frames["upper"] = frames["upper"] + [(turn, place, 20000, 8)]
+    after, notes, problems = model.replace(
+        [{"name": "seq1_sub0", "number": 1, "sub_number": 0,
+          "time_ms": old["upper"][2], "goes_round": False,
+          "frames": frames, "samples": samples}], dict(model.parents))
+    assert not problems, problems
+    new = _hierarchy_keys(after)
+    assert new["lower"][1][3] == list(old["lower"][3]), "an unmoved part changed"
+    upper = new["upper"][1][3]
+    assert [(frame[2], frame[3]) for frame in upper if frame[3]] == [
+        (20000, 8)], upper
+    assert [frame for frame in upper if frame[2] != 20000] == list(
+        old["upper"][3]), "its own keys are not as they were"
+    assert "replaced" in notes[0] and "mark 3 on upper" in notes[0], notes
+    # With no mark set, such a file comes back as it was.
+    frames["upper"] = list(old["upper"][3])
+    same, notes, _problems = model.replace(
+        [{"name": "seq1_sub0", "number": 1, "sub_number": 0,
+          "time_ms": old["upper"][2], "goes_round": False,
+          "frames": frames, "samples": samples}], dict(model.parents))
+    assert same == before and "as it was" in notes[0], notes
+
+
+@test
+def test_a_carried_mark_stands_on_the_pose_of_its_moment():
+    """A mark between two new keys gets a key, and the movement stays."""
+    module = load_package_module("rif.model_file")
+    turn, half = (0.0, 0.0, 0.0, 1.0), (0.7071067811865476, 0.0, 0.0,
+                                         0.7071067811865476)
+    old = [(turn, (0, 0, 0), 0, 0x80000000), (turn, (0, 0, 0), 16384, 4),
+           (turn, (0, 0, 0), 49152, 2)]
+    new = [(turn, (0, 0, 0), 0, 0), (half, (100, 0, 0), 32768, 0)]
+    frames = module.carry_marks(old, new, True)
+    assert [frame[2:] for frame in frames] == [
+        (0, 0x80000000), (16384, 4), (32768, 0), (49152, 2)], frames
+    for frame in (frames[1], frames[3]):
+        assert frame[1] == (50, 0, 0), frame
+        assert _close(frame[0], (0.3826834, 0.0, 0.0, 0.9238795)), frame
+    held = module.carry_marks(
+        [(turn, (0, 0, 0), 65530, 1)],
+        [(turn, (0, 0, 0), 0, 0), (half, (0, 0, 0), 65530, 0)], False)
+    assert held[-1][2:] == (65530, 1) and len(held) == 2, held
+
+
+def _open_loop(objects, last):
+    """Key seq0_sub0 as BlendRIF opens a loop whose last key is at `last`.
+
+    The key stands at its own time, and the first pose again at the end.
+    """
+    for obj in objects:
+        tracks = obj.animation_data.nla_tracks
+        tracks.remove(tracks["seq0_sub0"])
+        _on_track(obj, "seq0_sub0", [
+            (1, (0, 0, 0)), (1 + 24 * last / 65536, (0.4, 0, 0)),
+            (25, (0, 0, 0))])
+        action = tracks["seq0_sub0"].strips[0].action
+        action["avp_sequence_time"] = 1000
+        action["avp_sequence_loops"] = True
+
+
+@test
+def test_an_opened_loop_keeps_the_time_of_its_last_key():
+    """The way back is in the scene, so the last key stays where it is."""
+    module = _hierarchy_export()
+    collection, lower, data = _marked_sticks()
+    _open_loop([lower], 50000)
+    data, _notes, problems = module.replace_sequences(
+        bpy.context, collection, data, {"seq0_sub0"})
+    assert not problems, problems
+    frames = _hierarchy_keys(data)["lower"][0][3]
+    assert [frame[2] for frame in frames] == [0, 50000], frames
+    assert _close(frames[-1][0][:1], (0.1986693,)), frames
+
+
+@test
+def test_an_unchanged_part_keeps_its_own_keys():
+    """Blender and the game turn differently between two keys far apart."""
+    from math import cos, sin
+    module = _hierarchy_export()
+    keys = load_package_module("rif.chunks.hierarchy_anim").HierarchyKeysChunk
+    collection, lower, data = _marked_sticks()
+    tracks = lower.animation_data.nla_tracks
+    tracks.remove(tracks["seq0_sub0"])
+    lower.rotation_mode = "QUATERNION"
+    _key_part(lower, "rotation_quaternion", [
+        (1, (1, 0, 0, 0)), (17, (cos(1.2), sin(1.2), 0, 0)),
+        (25, (1, 0, 0, 0))])
+    action = lower.animation_data.action
+    action["avp_sequence_loops"] = True
+    lower.animation_data.action = None
+    track = tracks.new()
+    track.name = "seq0_sub0"
+    track.strips.new("seq0_sub0", 1, action)
+    sequences = _hierarchy_keys(data)["lower"]
+    old = keys(sequences).serialize()
+    first, last = sequences[0][3]
+    sequences[0] = (0, 0, 1000, [
+        first, ((sin(1.2), 0, 0, cos(1.2)), last[1], 43691, 0x02000000)])
+    assert data.count(old) == 1
+    data = data.replace(old, keys(sequences).serialize())
+    same, notes, problems = module.replace_sequences(
+        bpy.context, collection, data, {"seq0_sub0"})
+    assert not problems, problems
+    assert same == data, _hierarchy_keys(same)["lower"][0]
+    assert notes == ["seq0_sub0: as it was in the file"], notes
+    # A part that was changed is written as the scene shows it, and only that.
+    curve = next(curve for curve in module._action_curves(action)
+                 if curve.array_index == 1)
+    curve.keyframe_points[1].co[1] = 0.5
+    changed, _notes, _problems = module.replace_sequences(
+        bpy.context, collection, data, {"seq0_sub0"})
+    before, after = _hierarchy_keys(data), _hierarchy_keys(changed)
+    assert after["upper"] == before["upper"], after["upper"]
+    assert after["lower"][0] != before["lower"][0], after["lower"]
+
+
+@test
+def test_a_deleted_key_is_not_taken_for_no_change():
+    """A key between two frames, deleted in Blender, is gone from the file."""
+    from math import cos, sin
+    module = _hierarchy_export()
+    keys = load_package_module("rif.chunks.hierarchy_anim").HierarchyKeysChunk
+    collection, lower, data = _marked_sticks()
+    tracks = lower.animation_data.nla_tracks
+    tracks.remove(tracks["seq0_sub0"])
+    # The file: the same pose at frame 4 and at frame 5, another one half way.
+    # The scene: that key in between is deleted, so the part stands still.
+    _on_track(lower, "seq0_sub0", [
+        (1, (0, 0, 0)), (4, (0, 0, 0)), (1 + 24 * 10923 / 65536, (0, 0, 0)),
+        (25, (0, 0, 0))])
+    action = tracks["seq0_sub0"].strips[0].action
+    action["avp_sequence_time"] = 1000
+    action["avp_sequence_loops"] = True
+    files = load_package_module("rif.model_file")
+    at, sequences = files.ModelFile(data).keys["lower"]
+    place = sequences[0][3][0][1]
+    still, turned = (0.0, 0.0, 0.0, 1.0), (sin(0.2), 0.0, 0.0, cos(0.2))
+    sequences[0] = (0, 0, 1000, [
+        (still, place, 0, 0), (still, place, 8192, 0),
+        (turned, place, 9557, 0), (still, place, 10923, 0)])
+    # Two keys more than before: every chunk around them grows with them.
+    body = files._copy_with(data, 12, len(data),
+                            {at - 12: keys(sequences).serialize()})
+    data = b"REBINFF2" + struct.pack("<I", 12 + len(body)) + body
+    assert len(_hierarchy_keys(data)["lower"][0][3]) == 4
+    changed, notes, _problems = module.replace_sequences(
+        bpy.context, collection, data, {"seq0_sub0"})
+    assert notes != ["seq0_sub0: as it was in the file"], notes
+    frames = _hierarchy_keys(changed)["lower"][0][3]
+    assert all(abs(frame[0][0]) < 0.001 for frame in frames), frames
+
+
+@test
+def test_a_model_without_sequences_says_so():
+    """Nothing can be replaced where the file has no sequence at all."""
+    module = _hierarchy_export()
+    collection, _lower, data = _marked_sticks()
+    for at, _size in _find_all_chunks(data, "OBANALLS"):
+        data = data[:at] + b"UNKNOWN\0" + data[at + 8:]
+    try:
+        module.replace_sequences(bpy.context, collection, data, {"seq0_sub0"})
+    except ValueError as exc:
+        assert "has no sequences in the file" in str(exc), exc
+    else:
+        raise AssertionError("it was accepted")
+
+
+@test
+def test_a_key_nobody_looked_at_is_not_taken_for_no_change():
+    """Without a sample at a key's own moment, nothing is known about it."""
+    module = load_package_module("rif.keyframes")
+    turn = (0.0, 0.0, 0.0, 1.0)
+    frames = [(turn, (0, 0, 0), 0, 0), (turn, (0, 0, 0), 3276, 0),
+              (turn, (100, 0, 0), 3822, 0), (turn, (0, 0, 0), 4369, 0),
+              (turn, (0, 0, 0), 65535, 0)]
+    whole = [(step / 60, (0, 0, 0), turn) for step in range(61)]
+    assert not module.drawn_from(whole, frames)
+    # Looked at, and still where the file has it: the keys stay.
+    there = sorted(whole + [(3822 / 65536, (100, 0, 0), turn),
+                            (3276 / 65536, (0, 0, 0), turn),
+                            (4369 / 65536, (0, 0, 0), turn)])
+    assert module.drawn_from(there, frames)
+
+
+@test
+def test_an_empty_key_list_gets_the_new_keys():
+    """A file can say that a part has no key in a movement."""
+    module = _hierarchy_export()
+    collection, _lower, data = _marked_sticks()
+    lists = load_package_module("rif.chunks.hierarchy_anim").HierarchyKeysChunk
+    at, sequences = load_package_module(
+        "rif.model_file").ModelFile(data).keys["lower"]
+    old = lists(sequences).serialize()
+    empty = lists([(0, 0, 1000, []), *sequences[1:]]).serialize()
+    # The bytes left over stay behind as a chunk the add-on does not know.
+    rest = len(old) - len(empty)
+    filler = b"UNKNOWN\0" + struct.pack("<I", rest) + bytes(rest - 12)
+    data = data[:at - 12] + empty + filler + data[at - 12 + len(old):]
+    assert _hierarchy_keys(data)["lower"][0][3] == []
+    data, _notes, problems = module.replace_sequences(
+        bpy.context, collection, data, {"seq0_sub0"})
+    assert not problems, problems
+    assert len(_hierarchy_keys(data)["lower"][0][3]) > 1
+
+
+@test
+def test_a_loop_is_told_by_its_property():
+    """A first pose at the end does not make a held movement go round."""
+    module = _hierarchy_export()
+    collection, upper, lower = _two_sticks()
+    for obj in (upper, lower):
+        _on_track(obj, "seq0_sub0", [(1, (0, 0, 0)), (7, (0.5, 0, 0)),
+                                     (25, (0, 0, 0))])
+    for loops in (True, False):
+        for obj in (upper, lower):
+            obj.animation_data.nla_tracks[0].strips[0].action[
+                "avp_sequence_loops"] = loops
+        sequences = module.bake_hierarchy(bpy.context, collection)[1]
+        assert sequences[0]["goes_round"] is loops, sequences[0]
+
+
+@test
+def test_replacing_refuses_a_model_from_an_older_blendrif():
+    """It spread the keys evenly, so their times are not in the scene."""
+    module = _hierarchy_export()
+    collection, lower, data = _marked_sticks()
+    for obj in collection.all_objects:
+        obj["avp_tag"] = obj.name
+    try:
+        module.replace_sequences(bpy.context, collection, data, {"seq0_sub0"})
+    except ValueError as exc:
+        assert "Open the file again with BlendRIF 1.8.14" in str(exc), exc
+    else:
+        raise AssertionError("it was accepted")
+    _open_loop([lower], 50000)
+    module.replace_sequences(bpy.context, collection, data, {"seq0_sub0"})
+
+
+@test
+def test_a_part_without_keys_in_the_file_is_named():
+    """Its movement has no place to go, and that is said."""
+    module = _hierarchy_export()
+    collection, _lower, data = _marked_sticks()
+    # The keys of the outer part come after those of the parts inside it.
+    at = [at for at, _size in _find_all_chunks(data, "OBANALLS")][-1]
+    data = data[:at] + b"UNKNOWN\0" + data[at + 8:]
+    _data, _notes, problems = module.replace_sequences(
+        bpy.context, collection, data, {"seq0_sub0"})
+    assert problems == ["'upper' has no keys in the file, so its movement in "
+                        "'seq0_sub0' is left out"], problems
+
+
+@test
+def test_a_replaced_pose_keeps_its_time():
+    """One key has no length in the scene, so the file's own length stays."""
+    module = _hierarchy_export()
+    collection, _lower, data = _marked_sticks()
+    for obj in collection.all_objects:
+        tracks = obj.animation_data.nla_tracks
+        tracks.remove(tracks["seq0_sub0"])
+        _on_track(obj, "seq0_sub0", [(1, (0.3, 0, 0))])
+    data, _notes, _problems = module.replace_sequences(
+        bpy.context, collection, data, {"seq0_sub0"})
+    for sequences in _hierarchy_keys(data).values():
+        assert sequences[0][2] == 1000 and len(sequences[0][3]) == 1, sequences
+
+
+@test
+def test_replacing_refuses_what_does_not_fit():
+    """Another tree, no tick, no such sequence, no model: nothing is written."""
+    module = _hierarchy_export()
+
+    def refusal(collection, data, *chosen):
+        try:
+            module.replace_sequences(bpy.context, collection, data, set(chosen))
+        except ValueError as exc:
+            return str(exc)
+        raise AssertionError("it was accepted")
+
+    collection, lower, data = _marked_sticks()
+    assert "Tick" in refusal(collection, data)
+    assert "not a RIF" in refusal(collection, b"nothing", "seq0_sub0")
+    assert "no hierarchy" in refusal(
+        collection, b"REBINFF2" + struct.pack("<I", 12), "seq0_sub0")
+    _on_track(lower, "seq7_sub0", [(1, (0, 0, 0)), (25, (0.2, 0, 0))])
+    assert "no sequence 7, 0" in refusal(collection, data, "seq7_sub0")
+    twice = data.replace(b"upper\0\0\0", b"lower\0\0\0")
+    assert "two parts named 'lower'" in refusal(collection, twice, "seq0_sub0")
+    model = load_package_module("rif.model_file").ModelFile(data)
+    parents = dict(model.parents, lower=None)
+    try:
+        model.replace([], parents)
+    except ValueError as exc:
+        assert "hangs on 'upper' in the file" in str(exc), exc
+    else:
+        raise AssertionError("another tree was accepted")
+
+
+def _replace_on_disk(collection, path, name):
+    """Run the operator on a file; return (its messages, the error or None)."""
+    import contextlib
+    import io
+    operators = load_operators()
+    classes = (operators.RIF_SequenceTick, operators.RIF_OT_export_hierarchy)
+    for cls in classes:
+        bpy.utils.register_class(cls)
+    layer = bpy.context.view_layer
+    layer.active_layer_collection = (
+        layer.layer_collection.children[collection.name])
+    said, error = io.StringIO(), None
+    try:
+        with contextlib.redirect_stdout(said):
+            bpy.ops.export_scene.rif_hierarchy(
+                filepath=str(path), replace=True,
+                sequences=[{"name": name, "use": True}])
+    except RuntimeError as exc:
+        error = str(exc)
+    finally:
+        for cls in reversed(classes):
+            bpy.utils.unregister_class(cls)
+    return said.getvalue(), error
+
+
+@test
+def test_replacing_keeps_the_first_original():
+    """The second replacing leaves the backup of the first one alone."""
+    import tempfile
+    collection, lower, data = _marked_sticks()
+    with tempfile.TemporaryDirectory() as folder:
+        path = Path(folder) / "sticks.rif"
+        backup = Path(folder) / "sticks.rif.before-blendavp"
+        path.write_bytes(data)
+        # Another program's backup is neither used nor changed.
+        other = Path(folder) / "sticks.rif.bak"
+        other.write_bytes(b"other")
+        for turn in (0.7, 1.1):
+            before = path.read_bytes()
+            tracks = lower.animation_data.nla_tracks
+            tracks.remove(tracks["seq1_sub0"])
+            _on_track(lower, "seq1_sub0", [(1, (0, 0, 0)), (25, (turn, 0, 0))])
+            said, error = _replace_on_disk(collection, path, "seq1_sub0")
+            assert error is None, error
+            assert path.read_bytes() != before, "the file did not change"
+            assert backup.is_file(), "there is no backup"
+            assert backup.read_bytes() == data, "the backup is not the original"
+            assert f"before the first change: {backup}" in said, said
+        assert other.read_bytes() == b"other"
+        assert sorted(os.listdir(folder)) == [
+            "sticks.rif", "sticks.rif.bak", "sticks.rif.before-blendavp"]
+
+
+@test
+def test_replacing_without_a_backup_changes_nothing():
+    """A folder has the backup's name, so no backup can be written."""
+    import tempfile
+    collection, _lower, data = _marked_sticks()
+    with tempfile.TemporaryDirectory() as folder:
+        path = Path(folder) / "sticks.rif"
+        path.write_bytes(data)
+        (Path(folder) / "sticks.rif.before-blendavp").mkdir()
+        _said, error = _replace_on_disk(collection, path, "seq1_sub0")
+        assert error and "nothing was changed" in error, error
+        assert path.read_bytes() == data
+        assert sorted(os.listdir(folder)) == [
+            "sticks.rif", "sticks.rif.before-blendavp"]
+
+
+@test
+def test_a_full_disk_leaves_the_old_file():
+    """The disk is full once the backup stands: the file is as it was."""
+    import errno
+    import tempfile
+    collection, _lower, data = _marked_sticks()
+    real, calls = os.fsync, []
+
+    def full(handle):
+        calls.append(handle)
+        if len(calls) == 2:
+            raise OSError(errno.ENOSPC, "No space left on device")
+        real(handle)
+    with tempfile.TemporaryDirectory() as folder:
+        path = Path(folder) / "sticks.rif"
+        path.write_bytes(data)
+        os.fsync = full
+        try:
+            _said, error = _replace_on_disk(collection, path, "seq1_sub0")
+        finally:
+            os.fsync = real
+        assert error and "the file is as it was" in error, error
+        assert path.read_bytes() == data
+        assert (Path(folder) / "sticks.rif.before-blendavp").read_bytes() == data
+        assert sorted(os.listdir(folder)) == [
+            "sticks.rif", "sticks.rif.before-blendavp"]
+
+
 if __name__ == "__main__":
     ok = run_all()
     # sys.exit() crashes Blender when called from the Text Editor (operator
