@@ -3990,6 +3990,23 @@ def test_adjmdlep_links_modules_that_share_a_wall():
 
 
 @test
+def test_a_way_straight_up_is_for_aliens_only():
+    """Modules above each other get flag 0x8, modules side by side do not.
+
+    The loader reads it as `alien_only` (`Projload.cpp:2281`). Without it a
+    marine or predator is sent up the shaft.
+    """
+    low, beside, above = _cubes_at(
+        [(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 0.0, 1.0)])
+    entries = _adjmdlep_entries(build_rif_level([low, beside, above], "lvl"))
+    flags = {(index, peer): value for index, listed in enumerate(entries)
+             for peer, value, _point in listed}
+    print(f"    {flags}")
+    assert flags[0, 1] == flags[1, 0] == 0, flags
+    assert flags[0, 2] == flags[2, 0] == 0x8, flags
+
+
+@test
 def test_entry_point_lands_inside_the_peer():
     """The algorithm puts the point a margin inside the module being entered.
 

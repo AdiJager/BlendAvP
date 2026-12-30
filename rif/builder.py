@@ -54,7 +54,7 @@ S6 F9 (ROOT CAUSE — "empty level with Include Prelight on"):
 from math import sqrt
 
 from . import modules
-from .entry_points import EntryModule, compute_entry_point
+from .entry_points import EntryModule, FLAG_VERTICAL, compute_entry_point
 from .chunks.environment_settings import AVPEnvironmentChunk
 from .chunks.trigger import DeathVolume
 from .chunks.path import PathChunk, PathPoint
@@ -634,10 +634,11 @@ def build_rif_level(objects, level_name, texture_paths=None, texture_sizes=None,
                                          entry_modules[peer], floor_below=0.0)
             if (not result.failed_to_place and not result.warned_no_touch
                     and result.axis >= 0):
-                kept.append((peer, result.point))
+                kept.append((peer, result.point,
+                             result.flags & FLAG_VERTICAL))
                 resolved += 1
             else:
-                kept.append((peer, arrival))
+                kept.append((peer, arrival, 0))
         refined[index] = kept
     module_neighbours = refined
 

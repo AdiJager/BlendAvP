@@ -254,7 +254,7 @@ def build_vmdarray(self_index, visible_peers, door_peers=None):
     return [tuple(entry) for entry in entries]
 
 
-def build_adjmdlep(neighbour_list, vertical=()):
+def build_adjmdlep(neighbour_list):
     """Return the ADJMDLEP entries for one module.
 
     Each entry is `(object_index, flags, (x, y, z))`. The point is **a place in
@@ -263,13 +263,9 @@ def build_adjmdlep(neighbour_list, vertical=()):
     them relative itself (`Projload.cpp:2423`), so a point written relative loses
     the peer's position twice and lands outside it.
 
-    `vertical` names the peers reached through a vent or shaft. They carry
-    `AdjacentModuleFlag_Vertical` (0x8), which `Projload.cpp:2452` turns into
-    `alien_only`, so marines and predators will not use that link.
+    `neighbour_list` holds `(peer, arrival, flags)`. A way straight up or down
+    carries `AdjacentModuleFlag_Vertical` (0x8), which `Projload.cpp:2281` turns
+    into `alien_only`, so marines and predators will not use that link.
     """
-    vertical = set(vertical)
-    entries = []
-    for peer, arrival in neighbour_list:
-        flags = 0x8 if peer in vertical else 0
-        entries.append((peer, flags, tuple(arrival)))
-    return entries
+    return [(peer, flags, tuple(arrival))
+            for peer, arrival, flags in neighbour_list]
