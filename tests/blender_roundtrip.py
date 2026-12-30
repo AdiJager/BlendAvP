@@ -6892,6 +6892,28 @@ def test_hierarchy_long_turn_keeps_its_way():
 
 
 @test
+def test_hierarchy_spin_never_leaves_half_a_turn():
+    """A steady full turn from a tilted start keeps its keys well under 180."""
+    keyframes = load_package_module("rif.keyframes")
+    from mathutils import Quaternion
+    tilt = Quaternion((1.0, 0.0, 0.0), 0.5)
+    for steps in (24, 25, 30, 60, -24, -60):
+        samples = []
+        way, steps = 1 if steps > 0 else -1, abs(steps)
+        for step in range(steps + 1):
+            turn = tilt @ Quaternion((0.0, 0.0, 1.0),
+                                     way * 6.283185307179586 * step / steps)
+            samples.append((step / steps, (0.0, 0.0, 0.0),
+                            (turn.x, turn.y, turn.z, turn.w)))
+        frames = keyframes.frames_from_samples(samples, True)
+        turns = [frame[0] for frame in frames] + [frames[0][0]]
+        gaps = [keyframes.turn_between(a, b) for a, b in zip(turns, turns[1:])]
+        assert max(gaps) < 121.0, (steps, gaps)
+        assert abs(sum(gaps) - 360.0) < 0.1, (steps, gaps)
+        assert len(frames) < 6, (steps, len(frames))
+
+
+@test
 def test_hierarchy_radius_reaches_from_the_hinge():
     """The radius of a shape is measured from its origin, not its middle."""
     collection, _upper, _lower = _two_sticks()

@@ -17,6 +17,10 @@ from .chunks.hierarchy_anim import HOLD_START, SEQUENCE_UNITS
 PLACE_TOLERANCE_MM = 0.5
 TURN_TOLERANCE_DEG = 0.1
 
+# Two keys half a turn apart give the game no way to know which way to go, and
+# rounding decides. The turn between two kept keys stays well below that.
+WIDEST_KEPT_TURN_DEG = 120.0
+
 
 def turn_between(first, second):
     """Return the angle in degrees between two orientations, the short way."""
@@ -65,13 +69,19 @@ def thin_samples(samples, keep=()):
 
     The first and the last always stay, and so does every index in `keep`. The
     rest is split at its worst point until no dropped sample is missed by more
-    than the tolerances, so a full turn keeps enough keys to go the right way.
+    than the tolerances, and again until no span turns further than
+    WIDEST_KEPT_TURN_DEG, so a spin keeps going the way it went.
     """
     if len(samples) < 3:
         return list(samples)
     fixed = sorted({0, len(samples) - 1, *keep})
     wanted = set(fixed)
     spans = list(zip(fixed, fixed[1:]))
+    # Added up from sample to sample: measured from end to end, 270 degrees
+    # one way looks like 90 the other way.
+    turned = [0.0]
+    for before, after in zip(samples, samples[1:]):
+        turned.append(turned[-1] + turn_between(before[2], after[2]))
     while spans:
         low, high = spans.pop()
         worst, worst_miss = None, 1.0
@@ -79,6 +89,11 @@ def thin_samples(samples, keep=()):
             miss = _miss(samples[index], samples[low], samples[high])
             if miss > worst_miss:
                 worst, worst_miss = index, miss
+        if (worst is None and high - low > 1
+                and turned[high] - turned[low] > WIDEST_KEPT_TURN_DEG):
+            middle = (turned[low] + turned[high]) / 2.0
+            worst = min(range(low + 1, high),
+                        key=lambda index: abs(turned[index] - middle))
         if worst is not None:
             wanted.add(worst)
             spans += [(low, worst), (worst, high)]
