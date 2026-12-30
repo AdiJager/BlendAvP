@@ -7180,16 +7180,17 @@ def test_hierarchy_puts_back_a_property_with_a_bracket_in_its_name():
     """The path of a custom property is cut where its name begins."""
     module = _hierarchy_export()
     _collection, upper, _lower = _two_sticks()
-    for name in ('a[b', 'a["b', "a]b"):
+    names = ('a[b', 'a["b', "a]b", "a[", 'a"]')
+    for name in names:
         upper[name] = 1.0
         upper.keyframe_insert(f'["{bpy.utils.escape_identifier(name)}"]',
                               frame=1)
         upper[name] = 0.5
     pose = module._read_pose(upper)
-    for name in ('a[b', 'a["b', "a]b"):
+    for name in names:
         upper[name] = 0.0
     module._write_pose(upper, pose)
-    assert [upper[name] for name in ('a[b', 'a["b', "a]b")] == [0.5] * 3
+    assert [upper[name] for name in names] == [0.5] * len(names)
 
 
 @test
