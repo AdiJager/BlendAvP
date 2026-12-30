@@ -8,6 +8,7 @@ from the parent.
 The game draws a straight line between two places and turns the short way between
 two orientations. Everything here follows from that.
 """
+from bisect import bisect_left
 from math import acos, asin, degrees, sin
 
 from .chunks.hierarchy_anim import HOLD_START, SEQUENCE_UNITS
@@ -20,6 +21,10 @@ TURN_TOLERANCE_DEG = 0.1
 # Two keys half a turn apart give the game no way to know which way to go, and
 # rounding decides. The turn between two kept keys stays well below that.
 WIDEST_KEPT_TURN_DEG = 120.0
+
+# A sample this near a key's moment has looked at that key. Half a step of the
+# file's clock: two keys of one part are never nearer than a whole one.
+MOMENT_TOLERANCE = 0.5 / SEQUENCE_UNITS
 
 
 def turn_between(first, second):
@@ -113,20 +118,38 @@ def returns_to_start(samples):
     return _miss(samples[-1], samples[0], samples[0]) <= 1.0
 
 
+def key_moments(frames):
+    """Return when each key of a part stands, as a share of its movement."""
+    moments = [frame[2] / SEQUENCE_UNITS for frame in frames]
+    if frames and frames[-1][2] >= HOLD_START:
+        moments[-1] = 1.0
+    return moments
+
+
 def drawn_from(samples, frames):
     """True when these samples are what Blender draws from a file's own frames.
 
     Blender blends the four numbers of two orientations in a straight line, and
     the game turns evenly. Between keys far apart the two differ by degrees, so
     a movement nobody changed must not be written from what Blender shows.
+
+    Every key needs a sample at its own moment. A key deleted in the scene is
+    seen nowhere else when its two neighbours stand within one frame of it.
+    Where nothing was looked at, nothing is known: the answer is then False,
+    and the part is written as the scene shows it.
     """
     if not frames:
         return False
-    keys = [(start / SEQUENCE_UNITS, place, turn)
-            for turn, place, start, _flags in frames]
-    if frames[-1][2] >= HOLD_START:
-        keys[-1] = (1.0,) + keys[-1][1:]
-    else:
+    moments = key_moments(frames)
+    looked_at = [sample[0] for sample in samples]
+    for moment in moments:
+        index = bisect_left(looked_at, moment - MOMENT_TOLERANCE)
+        if (index == len(looked_at)
+                or looked_at[index] > moment + MOMENT_TOLERANCE):
+            return False
+    keys = [(moment, place, turn) for moment, (turn, place, _start, _flags)
+            in zip(moments, frames)]
+    if frames[-1][2] < HOLD_START:
         keys.append((1.0,) + keys[0][1:])
     after = 1
     for sample in samples:

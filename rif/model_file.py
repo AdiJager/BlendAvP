@@ -15,7 +15,7 @@ import struct
 
 from .chunks.hierarchy_anim import (HOLD_START, SEQUENCE_UNITS,
                                     HierarchyKeysChunk)
-from .keyframes import blend_turn, drawn_from
+from .keyframes import blend_turn, drawn_from, key_moments
 from .shape_reader import children
 
 # What the bits of a key's flags mean (`animobs.hpp`). The rest are marks the
@@ -116,6 +116,17 @@ class ModelFile:
                     + [frame[2] for frame in frames[-1:]])
         return {key: start < HOLD_START if start else None
                 for key, start in last.items()}
+
+    def moments(self, number, sub_number):
+        """Return when the keys of one movement stand, as shares of its length.
+
+        Whoever plays the movement in the scene has to look at each of them, or
+        a key that was deleted there would not be missed.
+        """
+        return {moment for _at, sequences in self.keys.values()
+                for found, sub_found, _time, frames in sequences
+                if (found, sub_found) == (number, sub_number)
+                for moment in key_moments(frames)}
 
     def replace(self, sequences, parents, slack_ms=0.0):
         """Return `(bytes, notes, problems)` with these movements replaced.

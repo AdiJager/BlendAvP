@@ -7507,6 +7507,74 @@ def test_an_unchanged_part_keeps_its_own_keys():
 
 
 @test
+def test_a_deleted_key_is_not_taken_for_no_change():
+    """A key between two frames, deleted in Blender, is gone from the file."""
+    from math import cos, sin
+    module = _hierarchy_export()
+    keys = load_package_module("rif.chunks.hierarchy_anim").HierarchyKeysChunk
+    collection, lower, data = _marked_sticks()
+    tracks = lower.animation_data.nla_tracks
+    tracks.remove(tracks["seq0_sub0"])
+    # The file: the same pose at frame 4 and at frame 5, another one half way.
+    # The scene: that key in between is deleted, so the part stands still.
+    _on_track(lower, "seq0_sub0", [
+        (1, (0, 0, 0)), (4, (0, 0, 0)), (1 + 24 * 10923 / 65536, (0, 0, 0)),
+        (25, (0, 0, 0))])
+    action = tracks["seq0_sub0"].strips[0].action
+    action["avp_sequence_time"] = 1000
+    action["avp_sequence_loops"] = True
+    files = load_package_module("rif.model_file")
+    at, sequences = files.ModelFile(data).keys["lower"]
+    place = sequences[0][3][0][1]
+    still, turned = (0.0, 0.0, 0.0, 1.0), (sin(0.2), 0.0, 0.0, cos(0.2))
+    sequences[0] = (0, 0, 1000, [
+        (still, place, 0, 0), (still, place, 8192, 0),
+        (turned, place, 9557, 0), (still, place, 10923, 0)])
+    # Two keys more than before: every chunk around them grows with them.
+    body = files._copy_with(data, 12, len(data),
+                            {at - 12: keys(sequences).serialize()})
+    data = b"REBINFF2" + struct.pack("<I", 12 + len(body)) + body
+    assert len(_hierarchy_keys(data)["lower"][0][3]) == 4
+    changed, notes, _problems = module.replace_sequences(
+        bpy.context, collection, data, {"seq0_sub0"})
+    assert notes != ["seq0_sub0: as it was in the file"], notes
+    frames = _hierarchy_keys(changed)["lower"][0][3]
+    assert all(abs(frame[0][0]) < 0.001 for frame in frames), frames
+
+
+@test
+def test_a_model_without_sequences_says_so():
+    """Nothing can be replaced where the file has no sequence at all."""
+    module = _hierarchy_export()
+    collection, _lower, data = _marked_sticks()
+    for at, _size in _find_all_chunks(data, "OBANALLS"):
+        data = data[:at] + b"UNKNOWN\0" + data[at + 8:]
+    try:
+        module.replace_sequences(bpy.context, collection, data, {"seq0_sub0"})
+    except ValueError as exc:
+        assert "has no sequences in the file" in str(exc), exc
+    else:
+        raise AssertionError("it was accepted")
+
+
+@test
+def test_a_key_nobody_looked_at_is_not_taken_for_no_change():
+    """Without a sample at a key's own moment, nothing is known about it."""
+    module = load_package_module("rif.keyframes")
+    turn = (0.0, 0.0, 0.0, 1.0)
+    frames = [(turn, (0, 0, 0), 0, 0), (turn, (0, 0, 0), 3276, 0),
+              (turn, (100, 0, 0), 3822, 0), (turn, (0, 0, 0), 4369, 0),
+              (turn, (0, 0, 0), 65535, 0)]
+    whole = [(step / 60, (0, 0, 0), turn) for step in range(61)]
+    assert not module.drawn_from(whole, frames)
+    # Looked at, and still where the file has it: the keys stay.
+    there = sorted(whole + [(3822 / 65536, (100, 0, 0), turn),
+                            (3276 / 65536, (0, 0, 0), turn),
+                            (4369 / 65536, (0, 0, 0), turn)])
+    assert module.drawn_from(there, frames)
+
+
+@test
 def test_an_empty_key_list_gets_the_new_keys():
     """A file can say that a part has no key in a movement."""
     module = _hierarchy_export()

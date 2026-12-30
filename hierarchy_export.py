@@ -337,16 +337,29 @@ def sample_times(movement):
 
     Keys between two frames are common, in the shipped files as much as after
     stretching a strip. Whole frames alone cut the tip off such a swing.
+
+    `file_moments` are the moments at which the file being replaced has a key,
+    as shares of the movement. Each is sampled exactly: a key deleted in the
+    scene has no time there any more, and between two frames nothing else would
+    show that it is gone.
     """
     start, end = movement["start"], movement["end"]
     times = {start, end}
     times.update(start + step for step in range(1, int(floor(end - start)) + 1))
     times.update(time for time in movement["key_times"] if start < time < end)
+    exact = {start + moment * (end - start)
+             for moment in movement.get("file_moments", ())}
     kept = []
-    for time in sorted(times):
-        # A key typed on a frame can sit a rounding error beside it.
+    for time in sorted(times | exact):
+        # A key typed on a frame can sit a rounding error beside it. Of two
+        # such times the file's own is the one kept.
         if not kept or time - kept[-1] > 0.001:
             kept.append(time)
+        elif time in exact:
+            if kept[-1] in exact or len(kept) == 1:
+                kept.append(time)
+            else:
+                kept[-1] = time
     kept[-1] = max(kept[-1], end) if len(kept) > 1 else kept[-1]
     return kept
 
@@ -504,6 +517,11 @@ def replace_sequences(context, collection, data, chosen, mode="NLA_TRACKS",
         data = decompress_rebcrif1(data)
     model = ModelFile(data, collection.name)
     pairs = hierarchy_parts(collection, model.parents)
+    loops = model.loops()
+    if not loops:
+        raise ValueError(
+            f"{collection.name!r} has no sequences in the file, so there is "
+            f"nothing to replace")
     opened = collect_movements(context, pairs, mode)
     if (any(PART_NAME_PROP in obj for obj, _parent in pairs)
             and all(movement["loops"] is None for movement in opened)):
@@ -514,13 +532,14 @@ def replace_sequences(context, collection, data, chosen, mode="NLA_TRACKS",
     movements = [movement for movement in opened if movement["name"] in chosen]
     if not movements:
         raise ValueError("Tick the sequences to replace")
-    loops = model.loops()
     for movement in movements:
         if (movement["number"], movement["sub_number"]) not in loops:
             raise ValueError(
                 f"The file has no sequence {movement['number']}, "
                 f"{movement['sub_number']}, so {movement['name']!r} has nothing "
                 f"to replace")
+        movement["file_moments"] = model.moments(movement["number"],
+                                                 movement["sub_number"])
     _parts, sequences, _notes, problems = bake_hierarchy(
         context, collection, mode, loop, optimize, model.parents, movements,
         loops)
