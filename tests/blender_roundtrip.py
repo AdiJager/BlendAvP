@@ -7147,6 +7147,52 @@ def test_hierarchy_refuses_one_number_for_two_tracks():
 
 
 @test
+def test_hierarchy_refuses_a_name_longer_than_the_game_holds():
+    """49 letters fit the game's 50 bytes. One more writes past them."""
+    module = _hierarchy_export()
+    builder = sys.modules[f"{PACKAGE_NAME}.rif.builder"]
+    collection, _upper, lower = _two_sticks()
+
+    def build(part, model, file_name):
+        lower["avp_tag"] = part
+        parts, sequences, _notes, _problems = module.bake_hierarchy(
+            bpy.context, collection)
+        return builder.build_rif_hierarchy(model, parts, sequences, file_name)
+
+    fits, too_long = "x" * 49, "y" * 50
+    data = build(fits, fits, fits)
+    for ident, skip in (("OBJHEAD1", 60), ("OBHIERNM", 0), ("RIFFNAME", 0)):
+        names = [payload[skip:].split(b"\0")[0]
+                 for payload in _all_chunk_payloads(data, ident)]
+        assert fits.encode() in names, (ident, names)
+    for names in ((too_long, "a", "b"), ("a", too_long, "b"),
+                  ("a", "b", too_long)):
+        try:
+            build(*names)
+        except ValueError as exc:
+            assert "50 letters long" in str(exc), exc
+        else:
+            raise AssertionError(f"a name of 50 letters went through: {names}")
+
+
+@test
+def test_hierarchy_puts_back_a_property_with_a_bracket_in_its_name():
+    """The path of a custom property is cut where its name begins."""
+    module = _hierarchy_export()
+    _collection, upper, _lower = _two_sticks()
+    for name in ('a[b', 'a["b', "a]b"):
+        upper[name] = 1.0
+        upper.keyframe_insert(f'["{bpy.utils.escape_identifier(name)}"]',
+                              frame=1)
+        upper[name] = 0.5
+    pose = module._read_pose(upper)
+    for name in ('a[b', 'a["b', "a]b"):
+        upper[name] = 0.0
+    module._write_pose(upper, pose)
+    assert [upper[name] for name in ('a[b', 'a["b', "a]b")] == [0.5] * 3
+
+
+@test
 def test_hierarchy_refuses_what_the_game_cannot_load():
     """Two roots, a repeated name, a hidden part: each is refused by name."""
     module = _hierarchy_export()
