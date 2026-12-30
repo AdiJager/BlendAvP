@@ -6617,6 +6617,50 @@ def test_mission_objective_complete_text_is_not_reported():
         del bpy.types.Object.rif_placeable
 
 
+# ------------------------------------------------------- animated hierarchies
+
+@test
+def test_hierarchy_keys_bytes():
+    """OBANALLS and OBASEQHD match bytes written out by hand."""
+    chunks = load_package_module("rif.chunks.hierarchy_anim")
+    keys = chunks.HierarchyKeysChunk([
+        (7, 1, 1500, [((0.0, 0.0, 0.0, 1.0), (300, -700, 1100), 0, 0),
+                      ((0.5, -0.5, 0.5, 0.5), (-1, 0, 2), 65530, 0x80000001)])])
+    assert keys.serialize() == bytes.fromhex(
+        "4f42414e414c4c53" "68000000"             # OBANALLS, 104 bytes
+        "01000000" "02000000" "07000000" "01000000" "dc050000"
+        "00000000" "00000000" "00000000" "0000803f"
+        "2c010000" "44fdffff" "4c040000" "00000000" "00000000"
+        "0000003f" "000000bf" "0000003f" "0000003f"
+        "ffffffff" "00000000" "02000000" "faff0000" "01000080")
+    header = chunks.HierarchySequenceHeaderChunk(22, 0, "land")
+    assert header.serialize() == bytes.fromhex(
+        "4f42415345514844" "24000000"             # OBASEQHD, 36 bytes
+        "00000100" "16000000" "00000000" "00000000" "6c616e6400000000")
+
+
+@test
+def test_hierarchy_thinning_stays_within_its_limits():
+    """Dropped samples are still where the keys around them draw the part."""
+    from math import cos, sin
+    keyframes = load_package_module("rif.keyframes")
+    samples = []
+    for step in range(121):
+        when = step / 120.0
+        angle = 2.0 * sin(when * 6.0)
+        samples.append((when, (900.0 * sin(when * 4.0), 40.0 * when, 0.0),
+                        (sin(angle / 2), 0.0, 0.0, cos(angle / 2))))
+    kept = keyframes.thin_samples(samples, keep=(17,))
+    assert samples[17] in kept and len(kept) < len(samples), len(kept)
+    for sample in samples:
+        before = max((key for key in kept if key[0] <= sample[0]),
+                     key=lambda key: key[0])
+        after = min((key for key in kept if key[0] >= sample[0]),
+                    key=lambda key: key[0])
+        assert keyframes._miss(sample, before, after) <= 1.0, sample
+    print(f"    {len(samples)} samples, {len(kept)} keys")
+
+
 if __name__ == "__main__":
     ok = run_all()
     # sys.exit() crashes Blender when called from the Text Editor (operator

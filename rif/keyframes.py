@@ -1,0 +1,130 @@
+"""Turn sampled poses into the keys of a movement.
+
+Plain Python, no `bpy`, so the rules can be tested on numbers alone. A sample is
+`(when, position, orientation)`: `when` is a share of the movement from 0 to 1,
+`position` is in millimetres and `orientation` is `(x, y, z, w)`, both measured
+from the parent.
+
+The game draws a straight line between two places and turns the short way between
+two orientations. Everything here follows from that.
+"""
+from math import acos, asin, degrees, sin
+
+from .chunks.hierarchy_anim import HOLD_START, SEQUENCE_UNITS
+
+# A key is dropped when the line between the keys around it gives its pose this
+# closely. Half a millimetre is the rounding of the file itself.
+PLACE_TOLERANCE_MM = 0.5
+TURN_TOLERANCE_DEG = 0.1
+
+
+def turn_between(first, second):
+    """Return the angle in degrees between two orientations, the short way."""
+    # A quaternion and its negative are the same orientation, so the nearer of the
+    # two counts. Their distance is 2 sin(angle / 4), which keeps small angles
+    # that the usual dot product loses to rounding.
+    chord = min(distance_between(first, second),
+                distance_between(first, [-value for value in second]))
+    return degrees(4.0 * asin(min(1.0, chord / 2.0)))
+
+
+def blend_turn(first, second, share):
+    """Return the orientation `share` of the way from first to second."""
+    dot = sum(a * b for a, b in zip(first, second))
+    if dot < 0.0:
+        second = tuple(-value for value in second)
+        dot = -dot
+    if dot > 0.99999:
+        mixed = [a + (b - a) * share for a, b in zip(first, second)]
+    else:
+        angle = acos(min(1.0, dot))
+        near = sin((1.0 - share) * angle) / sin(angle)
+        far = sin(share * angle) / sin(angle)
+        mixed = [a * near + b * far for a, b in zip(first, second)]
+    length = sum(value * value for value in mixed) ** 0.5
+    return tuple(value / length for value in mixed)
+
+
+def distance_between(first, second):
+    """Return the straight distance between two points."""
+    return sum((a - b) ** 2 for a, b in zip(first, second)) ** 0.5
+
+
+def _miss(sample, before, after):
+    """Return how far the line between two samples misses one, in tolerances."""
+    span = after[0] - before[0]
+    share = (sample[0] - before[0]) / span if span > 0.0 else 0.0
+    place = [a + (b - a) * share for a, b in zip(before[1], after[1])]
+    turn = blend_turn(before[2], after[2], share)
+    return max(distance_between(sample[1], place) / PLACE_TOLERANCE_MM,
+               turn_between(sample[2], turn) / TURN_TOLERANCE_DEG)
+
+
+def thin_samples(samples, keep=()):
+    """Return the samples needed to draw the same movement.
+
+    The first and the last always stay, and so does every index in `keep`. The
+    rest is split at its worst point until no dropped sample is missed by more
+    than the tolerances, so a full turn keeps enough keys to go the right way.
+    """
+    if len(samples) < 3:
+        return list(samples)
+    fixed = sorted({0, len(samples) - 1, *keep})
+    wanted = set(fixed)
+    spans = list(zip(fixed, fixed[1:]))
+    while spans:
+        low, high = spans.pop()
+        worst, worst_miss = None, 1.0
+        for index in range(low + 1, high):
+            miss = _miss(samples[index], samples[low], samples[high])
+            if miss > worst_miss:
+                worst, worst_miss = index, miss
+        if worst is not None:
+            wanted.add(worst)
+            spans += [(low, worst), (worst, high)]
+    return [samples[index] for index in sorted(wanted)]
+
+
+def returns_to_start(samples):
+    """True when the last pose is the first one, so the movement can go round."""
+    return _miss(samples[-1], samples[0], samples[0]) <= 1.0
+
+
+def frames_from_samples(samples, goes_round, optimize=True):
+    """Return the frames of one part for one movement.
+
+    A movement that goes round leaves its end out: the game itself moves from the
+    last key back to the first. Any other ends on a key at HOLD_START.
+    """
+    samples = list(samples)
+    if len(samples) == 1:
+        _when, position, orientation = samples[0]
+        return [(tuple(orientation), _whole(position), 0, 0)]
+    if goes_round:
+        # Where the game will really go at the end, which is what the keys
+        # before it have to be thinned against.
+        samples[-1] = (1.0,) + tuple(samples[0][1:])
+    if optimize:
+        samples = thin_samples(samples)
+    units = SEQUENCE_UNITS if goes_round else HOLD_START
+    if goes_round:
+        samples.pop()
+    frames = []
+    for when, position, orientation in samples:
+        start = int(round(when * units))
+        if frames and start <= frames[-1][2]:
+            # Two samples in one step of the file's clock: the later one wins, so
+            # that the pose a movement ends on is never the one left out.
+            frames[-1] = (tuple(orientation), _whole(position),
+                          frames[-1][2], 0)
+            continue
+        if goes_round and start >= HOLD_START:
+            # A key this late would be held instead of going round.
+            break
+        frames.append((tuple(orientation), _whole(position), start, 0))
+    return frames
+
+
+def _whole(position):
+    """Return a place in whole millimetres, which is all the file holds."""
+    return tuple(int(round(value)) for value in position)
