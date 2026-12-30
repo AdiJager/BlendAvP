@@ -421,9 +421,11 @@ def _write_pose(obj, pose):
 def _set_by_path(owner, path, value):
     """Set the property an animation path names, a custom one included."""
     if path.endswith("]"):
-        head, _bracket, key = path.rpartition("[")
+        # A quote inside the name has a backslash before it, so the last bare
+        # one after a bracket is where the name begins.
+        head, _bracket, key = path.rpartition('["')
         holder = owner.path_resolve(head) if head else owner
-        holder[literal_eval(key[:-1])] = value
+        holder[literal_eval('"' + key[:-1])] = value
         return
     head, _dot, name = path.rpartition(".")
     setattr(owner.path_resolve(head) if head else owner, name, value)

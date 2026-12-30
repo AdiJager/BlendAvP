@@ -254,6 +254,11 @@ BITMAP_IDX_PROP = "rif_bitmap_idx"
 # only a lookup into the Python list subtracts it again.
 FIRST_BITMAP_INDEX = 1
 
+# The 1999 game copies an object's name into 50 bytes (`OBCHUNK.CPP:504`), and the
+# file's name with an object's behind it into 100 (`:403-419`), without looking at
+# their length. A longer name writes over what lies behind.
+LONGEST_NAME_BYTES = 49
+
 DEFAULT_LIGHT_SET = "NORMALLT"
 
 # LTCHUNK.HPP:15 — marks a STDLIGHT as one SetUpRunTimeLights should adopt.
@@ -1055,6 +1060,14 @@ def build_rif_hierarchy(hierarchy_name, parts, sequences, file_name,
     like a limb with a mind of its own rather than like an error.
     """
     from mathutils import Matrix, Vector
+
+    for name in (file_name, hierarchy_name, *(part["name"] for part in parts)):
+        if not name.isascii():
+            raise ValueError(f"{name!r} has a letter the file cannot hold. Use "
+                             f"plain English letters and digits")
+        if len(name.encode("ascii")) > LONGEST_NAME_BYTES:
+            raise ValueError(f"{name!r} is {len(name)} letters long, and the "
+                             f"game has room for {LONGEST_NAME_BYTES}")
 
     # A part's vertices stay in its own axes: the whole model is turned into the
     # file's axes by the keys of the first part alone, and its children follow.
