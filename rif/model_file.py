@@ -136,6 +136,11 @@ class ModelFile:
         notes = []
         problems = [f"{name!r} is not in the scene and keeps its old keys"
                     for name in sorted(set(self.keys) - set(parents))]
+        problems += [f"{name!r} has no keys in the file, so its movement in "
+                     f"{entry['name']!r} is left out"
+                     for entry in sequences
+                     for name in sorted(set(parents) - set(self.keys))
+                     if len(entry["frames"][name]) > 1]
         changed = {}
         loops = self.loops()
         for entry in sequences:

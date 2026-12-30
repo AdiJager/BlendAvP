@@ -7561,6 +7561,20 @@ def test_replacing_refuses_a_model_from_an_older_blendrif():
 
 
 @test
+def test_a_part_without_keys_in_the_file_is_named():
+    """Its movement has no place to go, and that is said."""
+    module = _hierarchy_export()
+    collection, _lower, data = _marked_sticks()
+    # The keys of the outer part come after those of the parts inside it.
+    at = [at for at, _size in _find_all_chunks(data, "OBANALLS")][-1]
+    data = data[:at] + b"UNKNOWN\0" + data[at + 8:]
+    _data, _notes, problems = module.replace_sequences(
+        bpy.context, collection, data, {"seq0_sub0"})
+    assert problems == ["'upper' has no keys in the file, so its movement in "
+                        "'seq0_sub0' is left out"], problems
+
+
+@test
 def test_a_replaced_pose_keeps_its_time():
     """One key has no length in the scene, so the file's own length stays."""
     module = _hierarchy_export()
