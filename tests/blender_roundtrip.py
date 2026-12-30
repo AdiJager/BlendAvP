@@ -6743,6 +6743,32 @@ def test_convert_keeps_the_brightness_and_reach_of_a_light():
 
 
 @test
+def test_convert_makes_the_arrow_the_player_start():
+    """The arrow becomes the marker, and is turned round once.
+
+    BlendRIF shows a start that looks along Blender's -X as one along +X.
+    """
+    convert = _load_convert()
+    operators = load_operators()
+    _clear_scene()
+    arrow = bpy.data.objects.new("Lvl_pstart_000", None)
+    arrow["avp_type"] = "player_start"
+    arrow.location = (1.0, 2.0, 3.0)
+    arrow.rotation_euler = (0.0, 0.0, -1.5707963)
+    bpy.context.collection.objects.link(arrow)
+    bpy.context.view_layer.update()
+    assert operators._resolve_player_start(bpy.context) is None
+
+    for _press in range(2):
+        convert.convert_objects([arrow])
+        bpy.context.view_layer.update()
+        assert operators._resolve_player_start(bpy.context) == (1.0, 2.0, 3.0)
+        looks = (operators._resolve_player_orientation(bpy.context)
+                 @ Vector((0.0, 1.0, 0.0)))
+        assert (looks - Vector((-1.0, 0.0, 0.0))).length < 1e-5, looks
+
+
+@test
 def test_converting_again_keeps_the_users_changes():
     """The second press touches nothing it has already converted."""
     convert = _load_convert()
@@ -6767,14 +6793,14 @@ def test_convert_reports_a_taken_name_and_what_it_leaves():
     _opened_cube("Room")
     room = _opened_cube("Lvl_Room", avp_obj_flags=0x300, avp_tag="Room",
                         avp_strat_type=1)
-    start = bpy.data.objects.new("Lvl_start", None)
-    start["avp_type"] = "player_start"
-    bpy.context.collection.objects.link(start)
+    sound = bpy.data.objects.new("Lvl_sound", None)
+    sound["avp_type"] = "sound"
+    bpy.context.collection.objects.link(sound)
 
     _done, names_kept, waiting = convert.convert_objects(
         list(bpy.context.scene.objects))
     assert room.name == "Lvl_Room" and names_kept == ["Lvl_Room"], names_kept
-    assert waiting == {"behavior": 1, "player start": 1}, waiting
+    assert waiting == {"behavior": 1, "sound": 1}, waiting
 
 
 if __name__ == "__main__":
