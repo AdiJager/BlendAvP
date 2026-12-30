@@ -265,7 +265,7 @@ class RIF_OT_export(bpy.types.Operator, ExportHelper):
              "The sum the original level editor used for the walls of the "
              "shipped levels: a light fades along a curve, and a surface "
              "turned away from it gets none. A level opened from the game "
-             "keeps the light it had"),
+             "comes close to the light it had"),
         ),
         default="GAME",
     )
@@ -497,6 +497,12 @@ class RIF_OT_export(bpy.types.Operator, ExportHelper):
         if not lights:
             _report(self, {"INFO"},
                         "No point/spot lights found; World ambient only")
+        round_spots = _round_spot_lights(lights)
+        if self.wall_light == "EDITOR" and round_spots:
+            _report(self, {"WARNING"},
+                    f"{round_spots} spot light(s) of the opened level shine "
+                    "all round here, so the level comes out brighter than "
+                    "the original")
 
         # Prelight is always baked. It used to be a toggle, but the "off" state
         # only ever produced a black level: with no prelight and no placed-light
@@ -4522,6 +4528,17 @@ def _object_world_geometry(obj):
         vec = rotation @ Vector((vert.normal.x, vert.normal.y, vert.normal.z))
         normals.append(blender_to_rif_axis(vec.x, vec.y, vec.z))
     return verts_rif, normals
+
+
+def _round_spot_lights(lights):
+    """Return how many lights are spots in their file and point lights here.
+
+    The file's flags say such a light shines in a cone, and the scene has no
+    direction for it, so the original editor's sum cannot keep it to the cone.
+    """
+    return sum(1 for light in lights
+               if "engine_flags" in light and "direction" not in light
+               and not light["engine_flags"] & rif_lighting.EDITOR_FLAG_ALL_ROUND)
 
 
 def _bake_object_lights(objs, lights, base_colour, wall_light="GAME"):

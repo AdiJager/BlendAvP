@@ -2670,6 +2670,14 @@ def test_wall_light_setting_keeps_the_light_as_it_was_unless_asked():
     # A corner turned away from the light: the general light and no more.
     assert 0x101010 in editor and 0x101010 not in game, (editor, game)
 
+    # A spot of an opened level that came as a point light is counted, so the
+    # export can say the level comes out too bright.
+    spot = dict(light, engine_flags=rif_lighting.EDITOR_FLAG_RANGE_COSINE)
+    aimed = dict(spot, direction=(0.0, 0.0, -1.0))
+    all_round = dict(light, engine_flags=rif_lighting.EDITOR_FLAG_ALL_ROUND)
+    assert operators._round_spot_lights(
+        [light, spot, aimed, all_round]) == 1
+
 
 class _FakeExportSettings:
     """Stands in for the export operator, which Blender will not let us create.
