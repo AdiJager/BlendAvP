@@ -7287,6 +7287,196 @@ def test_hierarchy_empty_carries_its_children():
     assert len(_all_chunk_payloads(data, "RBOBJECT")) == 2
 
 
+# ------------------------------------------- replace in an existing file
+
+def _on_track(obj, name, keys):
+    """Key an object's turn and push it down as one track."""
+    _key_part(obj, "rotation_euler", keys)
+    action = obj.animation_data.action
+    obj.animation_data.action = None
+    track = obj.animation_data.nla_tracks.new()
+    track.name = name
+    track.strips.new(name, 1, action)
+    obj.rotation_euler = (0.0, 0.0, 0.0)
+
+
+def _marked_sticks():
+    """Return (collection, lower, file): two sequences, the second with marks.
+
+    The marks are put in by hand, as the export does not write any: a sound on
+    the first key of the lower stick, a hit on a middle one, and one chunk the
+    add-on does not know at the end of the hierarchy.
+    """
+    keys = load_package_module("rif.chunks.hierarchy_anim")
+    collection, upper, lower = _two_sticks()
+    for obj in (upper, lower):
+        _on_track(obj, "seq0_sub0", [(1, (0, 0, 0)), (7, (0.5, 0, 0)),
+                                     (25, (0, 0, 0))])
+        _on_track(obj, "seq1_sub0", [(1, (0, 0, 0)), (13, (0.9, 0, 0)),
+                                     (25, (0.2, 0, 0))])
+    data, _notes, problems = _bake_file(collection)
+    assert not problems, problems
+    first, second = _hierarchy_keys(data)["lower"]
+    turn, place, start, _flags = second[3][1]
+    second[3][0] = second[3][0][:3] + (0x02000000,)
+    second[3][1] = (turn, place, start, 0x00000001)
+    old = [(at, size) for at, size in _find_all_chunks(data, "OBANALLS")]
+    lists = [data[at:at + size] for at, size in old]
+    marked = keys.HierarchyKeysChunk([first, second]).serialize()
+    plain = keys.HierarchyKeysChunk(_hierarchy_keys(data)["lower"]).serialize()
+    at, size = old[lists.index(plain)]
+    assert len(marked) == size
+    data = data[:at] + marked + data[at + size:]
+    outer = next(start - 12 for ident, start, _end in _walk_chunks(data)
+                 if ident == "OBJCHIER")
+    extra = b"OBHALTSH" + struct.pack("<I", 16) + b"kept"
+    span = struct.unpack_from("<I", data, outer + 8)[0]
+    data = (data[:8] + struct.pack("<I", len(data) + 16) + data[12:outer + 8]
+            + struct.pack("<I", span + 16) + data[outer + 12:] + extra)
+    return collection, lower, data
+
+
+@test
+def test_replacing_changes_the_ticked_sequence_and_no_other_byte():
+    """Only the keys of the ticked sequence differ, and its marks stay."""
+    module = _hierarchy_export()
+    collection, lower, before = _marked_sticks()
+    lower.animation_data.nla_tracks.remove(
+        lower.animation_data.nla_tracks["seq1_sub0"])
+    _on_track(lower, "seq1_sub0", [(1, (0, 0, 0)), (19, (0, 1.5, 0)),
+                                   (25, (0, 0, 0.3))])
+    after, notes, problems = module.replace_sequences(
+        bpy.context, collection, before, {"seq1_sub0"})
+    assert not problems, problems
+    assert struct.unpack_from("<I", after, 8)[0] == len(after)
+
+    def rest(data):
+        return [(ident, data[start:end]) for ident, start, end
+                in _walk_chunks(data)
+                if ident not in ("REBINFF2", "OBJCHIER", "OBANALLS")]
+    assert rest(after) == rest(before), "a chunk without keys has changed"
+    assert _all_chunk_payloads(after, "OBHALTSH") == [b"kept"]
+    old, new = _hierarchy_keys(before), _hierarchy_keys(after)
+    assert new["lower"][0] == old["lower"][0], "the unticked sequence changed"
+    assert new["upper"][0] == old["upper"][0], "the unticked sequence changed"
+    assert new["lower"][1] != old["lower"][1], "the ticked one did not"
+    marks = [(frame[2], frame[3]) for frame in new["lower"][1][3] if frame[3]]
+    assert marks == [(0, 0x02000000), (32765, 1)], marks
+    assert "sound 2 on lower at 0%" in notes[0], notes
+    assert "mark 1 on lower at 49%" in notes[0], notes
+
+
+@test
+def test_a_carried_mark_stands_on_the_pose_of_its_moment():
+    """A mark between two new keys gets a key, and the movement stays."""
+    module = load_package_module("rif.model_file")
+    turn, half = (0.0, 0.0, 0.0, 1.0), (0.7071067811865476, 0.0, 0.0,
+                                         0.7071067811865476)
+    old = [(turn, (0, 0, 0), 0, 0x80000000), (turn, (0, 0, 0), 16384, 4),
+           (turn, (0, 0, 0), 49152, 2)]
+    new = [(turn, (0, 0, 0), 0, 0), (half, (100, 0, 0), 32768, 0)]
+    frames = module.carry_marks(old, new, True)
+    assert [frame[2:] for frame in frames] == [
+        (0, 0x80000000), (16384, 4), (32768, 0), (49152, 2)], frames
+    for frame in (frames[1], frames[3]):
+        assert frame[1] == (50, 0, 0), frame
+        assert _close(frame[0], (0.3826834, 0.0, 0.0, 0.9238795)), frame
+    held = module.carry_marks(
+        [(turn, (0, 0, 0), 65530, 1)],
+        [(turn, (0, 0, 0), 0, 0), (half, (0, 0, 0), 65530, 0)], False)
+    assert held[-1][2:] == (65530, 1) and len(held) == 2, held
+
+
+@test
+def test_an_opened_loop_keeps_its_last_key():
+    """A file leaves the end of a loop out; replaced, it still loops there."""
+    module = _hierarchy_export()
+    collection, lower, data = _marked_sticks()
+    last = _hierarchy_keys(data)["lower"][0][3][-1]
+    assert last[2] < 65530, last
+    tracks = lower.animation_data.nla_tracks
+    tracks.remove(tracks["seq0_sub0"])
+    # As opened: it ends on a pose that is not the first one.
+    _on_track(lower, "seq0_sub0", [(1, (0, 0, 0)), (25, (0.4, 0, 0))])
+    data, _notes, problems = module.replace_sequences(
+        bpy.context, collection, data, {"seq0_sub0"})
+    assert not problems, problems
+    frames = _hierarchy_keys(data)["lower"][0][3]
+    most = max(entry[0][3][-1][2] for entry in _hierarchy_keys(data).values())
+    assert frames[-1][2] == most < 65530, frames
+    assert _close(frames[-1][0][:1], (0.1986693,)), frames
+
+
+@test
+def test_a_loop_whose_last_key_is_its_first_pose_is_not_stretched():
+    """Some loops do hold their end, as a last key a little before it."""
+    module = _hierarchy_export()
+    chunks = load_package_module("rif.chunks.hierarchy_anim")
+    collection, _lower, data = _marked_sticks()
+    # Both sticks: the first pose again at 60000, and then round.
+    for at, size in _find_all_chunks(data, "OBANALLS"):
+        sequences = next(found for found in _hierarchy_keys(data).values()
+                         if chunks.HierarchyKeysChunk(found).serialize()
+                         == data[at:at + size])
+        first = sequences[0][3][0]
+        frames = sequences[0][3]
+        frames[-1] = first[:2] + (60000, 0)
+        new = chunks.HierarchyKeysChunk(sequences).serialize()
+        data = data[:at] + new + data[at + size:]
+    before = _hierarchy_keys(data)
+    data, _notes, _problems = module.replace_sequences(
+        bpy.context, collection, data, {"seq0_sub0"})
+    assert {entry[0][3][-1][2] for entry in before.values()} == {60000}
+    assert {entry[0][3][-1][2] for entry
+            in _hierarchy_keys(data).values()} == {60000}
+
+
+@test
+def test_a_replaced_pose_keeps_its_time():
+    """One key has no length in the scene, so the file's own length stays."""
+    module = _hierarchy_export()
+    collection, _lower, data = _marked_sticks()
+    for obj in collection.all_objects:
+        tracks = obj.animation_data.nla_tracks
+        tracks.remove(tracks["seq0_sub0"])
+        _on_track(obj, "seq0_sub0", [(1, (0.3, 0, 0))])
+    data, _notes, _problems = module.replace_sequences(
+        bpy.context, collection, data, {"seq0_sub0"})
+    for sequences in _hierarchy_keys(data).values():
+        assert sequences[0][2] == 1000 and len(sequences[0][3]) == 1, sequences
+
+
+@test
+def test_replacing_refuses_what_does_not_fit():
+    """Another tree, no tick, no such sequence, no model: nothing is written."""
+    module = _hierarchy_export()
+
+    def refusal(collection, data, *chosen):
+        try:
+            module.replace_sequences(bpy.context, collection, data, set(chosen))
+        except ValueError as exc:
+            return str(exc)
+        raise AssertionError("it was accepted")
+
+    collection, lower, data = _marked_sticks()
+    assert "Tick" in refusal(collection, data)
+    assert "not a RIF" in refusal(collection, b"nothing", "seq0_sub0")
+    assert "no hierarchy" in refusal(
+        collection, b"REBINFF2" + struct.pack("<I", 12), "seq0_sub0")
+    _on_track(lower, "seq7_sub0", [(1, (0, 0, 0)), (25, (0.2, 0, 0))])
+    assert "no sequence 7, 0" in refusal(collection, data, "seq7_sub0")
+    twice = data.replace(b"upper\0\0\0", b"lower\0\0\0")
+    assert "two parts named 'lower'" in refusal(collection, twice, "seq0_sub0")
+    model = load_package_module("rif.model_file").ModelFile(data)
+    parents = dict(model.parents, lower=None)
+    try:
+        model.replace([], parents)
+    except ValueError as exc:
+        assert "hangs on 'upper' in the file" in str(exc), exc
+    else:
+        raise AssertionError("another tree was accepted")
+
+
 if __name__ == "__main__":
     ok = run_all()
     # sys.exit() crashes Blender when called from the Text Editor (operator

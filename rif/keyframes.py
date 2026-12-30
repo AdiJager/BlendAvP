@@ -105,24 +105,27 @@ def returns_to_start(samples):
     return _miss(samples[-1], samples[0], samples[0]) <= 1.0
 
 
-def frames_from_samples(samples, goes_round, optimize=True):
+def frames_from_samples(samples, goes_round, optimize=True, last_start=0):
     """Return the frames of one part for one movement.
 
     A movement that goes round leaves its end out: the game itself moves from the
     last key back to the first. Any other ends on a key at HOLD_START.
+
+    `last_start` is for a movement opened from a file that left its end out: the
+    last sample is then its last key, starts there, and is not the first pose.
     """
     samples = list(samples)
     if len(samples) == 1:
         _when, position, orientation = samples[0]
         return [(tuple(orientation), _whole(position), 0, 0)]
-    if goes_round:
+    if goes_round and not last_start:
         # Where the game will really go at the end, which is what the keys
         # before it have to be thinned against.
         samples[-1] = (1.0,) + tuple(samples[0][1:])
     if optimize:
         samples = thin_samples(samples)
-    units = SEQUENCE_UNITS if goes_round else HOLD_START
-    if goes_round:
+    units = last_start or (SEQUENCE_UNITS if goes_round else HOLD_START)
+    if goes_round and not last_start:
         samples.pop()
     frames = []
     for when, position, orientation in samples:

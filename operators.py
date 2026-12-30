@@ -84,10 +84,12 @@ import pathlib
 import bpy
 from bpy.props import (
     StringProperty, FloatProperty, IntProperty, EnumProperty, BoolProperty,
+    CollectionProperty,
 )
 from bpy_extras.io_utils import ExportHelper, ImportHelper
 from mathutils import Vector
-from .hierarchy_export import bake_hierarchy
+from .hierarchy_export import (bake_hierarchy, collect_movements,
+                               hierarchy_parts, replace_sequences)
 from .rif.builder import (build_rif_bytes, build_rif_multi, build_rif_level,
                           build_rif_hierarchy, _texture_animations_for,
                           FIRST_BITMAP_INDEX)
@@ -560,6 +562,12 @@ class RIF_OT_export(bpy.types.Operator, ExportHelper):
             _restore_bitmap_indices(originals)
 
 
+class RIF_SequenceTick(bpy.types.PropertyGroup):
+    """One sequence of the scene, ticked when it goes into the file."""
+
+    use: BoolProperty(name="Replace", default=False)
+
+
 class RIF_OT_export_hierarchy(bpy.types.Operator, ExportHelper):
     """Export the active collection as an animated model for avp_huds. The file keeps its name inside, so do not rename it."""
 
@@ -597,8 +605,26 @@ class RIF_OT_export_hierarchy(bpy.types.Operator, ExportHelper):
         default=True,
     )
 
+    replace: BoolProperty(
+        name="Replace Sequences",
+        description="Put the ticked sequences into the chosen file and keep "
+                    "the rest of it",
+        default=False,
+    )
+
+    sequences: CollectionProperty(type=RIF_SequenceTick)
+
+    def invoke(self, context, event):
+        """List the scene's sequences, then open the file browser."""
+        self.sequences.clear()
+        names = {movement["name"]: None for movement in collect_movements(
+            context, hierarchy_parts(context.collection), "NLA_TRACKS")}
+        for name in names:
+            self.sequences.add().name = name
+        return ExportHelper.invoke(self, context, event)
+
     def draw(self, context):
-        """Show what is exported, then the three settings."""
+        """Show what is exported, then the settings."""
         layout = self.layout
         layout.use_property_split = True
         layout.use_property_decorate = False
@@ -607,9 +633,36 @@ class RIF_OT_export_hierarchy(bpy.types.Operator, ExportHelper):
         layout.prop(self, "animation_mode")
         layout.prop(self, "loop_mode")
         layout.prop(self, "optimize")
+        layout.prop(self, "replace")
+        if self.replace:
+            column = layout.column(align=True)
+            for entry in self.sequences:
+                column.prop(entry, "use", text=entry.name, translate=False)
+
+    def _replace(self, context):
+        """Put the ticked sequences into self.filepath."""
+        try:
+            data, notes, problems = replace_sequences(
+                context, context.collection, Path(self.filepath).read_bytes(),
+                {entry.name for entry in self.sequences if entry.use},
+                self.animation_mode, self.loop_mode, self.optimize)
+        except FileNotFoundError:
+            _report(self, {"ERROR"}, "Choose the file to change")
+            return {"CANCELLED"}
+        except ValueError as exc:
+            _report(self, {"ERROR"}, str(exc))
+            return {"CANCELLED"}
+        Path(self.filepath).write_bytes(data)
+        for problem in problems:
+            _report(self, {"WARNING"}, problem)
+        for note in notes:
+            _report(self, {"INFO"}, note)
+        return {"FINISHED"}
 
     def execute(self, context):
         """Bake the active collection and write it to self.filepath."""
+        if self.replace:
+            return self._replace(context)
         collection = context.collection
         try:
             parts, sequences, notes, problems = bake_hierarchy(
@@ -5042,6 +5095,7 @@ _CLASSES = (
     RIF_OT_load_shapes,
     RIF_PT_light,
     RIF_OT_export,
+    RIF_SequenceTick,
     RIF_OT_export_hierarchy,
     RIF_OT_load_game_textures,
     RIF_OT_build_texture_gallery,
