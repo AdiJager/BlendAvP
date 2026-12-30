@@ -7684,6 +7684,61 @@ def test_one_key_for_one_pose_stays_one_key():
 
 
 @test
+def test_a_damaged_model_file_is_refused_in_words():
+    """Parts nested without end, and keys out of order, are a sentence each."""
+    module = load_package_module("rif.model_file")
+    keys = load_package_module("rif.chunks.hierarchy_anim")
+    collection, _lower, good = _marked_sticks()
+
+    def chunk(name, body):
+        return name.ljust(8, b"\0") + struct.pack("<I", 12 + len(body)) + body
+    body = b""
+    for level in range(1000):
+        name = ("p%d" % level).encode().ljust(8, b"\0")
+        body = chunk(b"OBJCHIER", chunk(
+            b"OBJHIERD", struct.pack("<i", 0) + name) + body)
+    deep = b"REBINFF2" + struct.pack("<I", 12 + len(body)) + body
+    for data, words in ((deep, "deep"),):
+        try:
+            module.ModelFile(data, "sticks")
+        except ValueError as refused:
+            assert words in str(refused), refused
+        else:
+            raise AssertionError("a file nested 1000 deep was read")
+    # The second key before the first; then a key before the movement begins.
+    first, second = _hierarchy_keys(good)["lower"]
+    for wrong in ([second[3][1], second[3][0]] + second[3][2:],
+                  [second[3][0][:2] + (-5, 0)] + second[3][1:]):
+        marked = keys.HierarchyKeysChunk(
+            [first, second[:3] + (wrong,)]).serialize()
+        plain = keys.HierarchyKeysChunk([first, second]).serialize()
+        at = good.index(plain)
+        try:
+            module.ModelFile(good[:at] + marked + good[at + len(plain):],
+                             collection.name)
+        except ValueError as refused:
+            assert "order of their moments" in str(refused), refused
+        else:
+            raise AssertionError("keys out of order were read")
+    module.ModelFile(good, collection.name)
+
+
+@test
+def test_two_sounds_on_one_key_do_not_become_a_third():
+    """Marks that meet are joined; of two sounds the first stays, and it is said."""
+    module = load_package_module("rif.model_file")
+    turn, place = (0.0, 0.0, 0.0, 1.0), (0, 0, 0)
+    old = [(turn, place, 0, 0), (turn, place, 65529, 0x03000001),
+           (turn, place, 65533, 0x05000002)]
+    new = [(turn, place, 0, 0), (turn, place, 30000, 0)]
+    lost = []
+    frames = module.carry_marks(old, new, True, lost)
+    assert [(frame[2], frame[3]) for frame in frames if frame[3]] == [
+        (65529, 0x03000003)], frames
+    assert lost == [(3, 5)], lost
+
+
+@test
 def test_a_carried_mark_stands_on_the_pose_of_its_moment():
     """A mark between two new keys gets a key, and the movement stays."""
     module = load_package_module("rif.model_file")
@@ -7891,7 +7946,7 @@ def test_replacing_refuses_a_model_from_an_older_blendrif():
     try:
         module.replace_sequences(bpy.context, collection, data, {"seq0_sub0"})
     except ValueError as exc:
-        assert "Open the file again with BlendRIF 1.8.14" in str(exc), exc
+        assert "does not keep the times of the keys" in str(exc), exc
     else:
         raise AssertionError("it was accepted")
     _open_loop([lower], 50000)

@@ -23,6 +23,10 @@ from .shape_reader import children
 FLAG_BASE_POSE = 0x80000000
 FLAG_SOUND = 0x7F000000
 
+# Parts hang on parts. The deepest of the shipped models goes 14 down; a file
+# that goes much deeper was not made by the game's tools, and is not read.
+MOST_PARTS_DEEP = 64
+
 
 def keep_original(path, original):
     """Keep the bytes the file had at first beside it, and return their path.
@@ -80,8 +84,11 @@ class ModelFile:
             if ident == "OBJCHIER":
                 self._read_part(start, end, None)
 
-    def _read_part(self, start, end, parent):
+    def _read_part(self, start, end, parent, depth=1):
         """Read one part, then the parts that hang on it."""
+        if depth > MOST_PARTS_DEEP:
+            raise ValueError(f"The file's parts hang more than "
+                             f"{MOST_PARTS_DEEP} deep, so it is not read")
         name, keys, below = "", None, []
         for ident, at, stop in children(self.data, start, end):
             if ident == "OBJHIERD":
@@ -100,7 +107,7 @@ class ModelFile:
         if keys is not None:
             self.keys[name] = keys
         for span in below:
-            self._read_part(*span, name)
+            self._read_part(*span, name, depth + 1)
 
     def loops(self):
         """Return `{(number, sub_number): True, False or None}`.
@@ -160,6 +167,7 @@ class ModelFile:
                      if name not in self.keys
                      and any(frame[3] for frame in frames)]
         changed = {}
+        lost = []
         loops = self.loops()
         for entry in sequences:
             same_end = loops[entry["number"], entry["sub_number"]] in {
@@ -187,7 +195,14 @@ class ModelFile:
                             entry["samples"][name], old)):
                         as_it_was = False
                         frames = carry_marks(old, _as_many_keys(
-                            old, entry["frames"][name]), entry["goes_round"])
+                            old, entry["frames"][name]), entry["goes_round"],
+                            lost)
+                        problems += [
+                            f"Two sounds of {name!r} in {entry['name']!r} "
+                            f"fall on one key: sound {first} is kept and "
+                            f"sound {second} is left out"
+                            for first, second in lost]
+                        del lost[:]
                     elif name in parents:
                         # The part moves as it did, and keeps its keys. Marks
                         # set in the scene are put on them all the same.
@@ -226,8 +241,12 @@ def _as_many_keys(old, new):
     return [(turn, place, 0, 0)]
 
 
-def carry_marks(old, new, goes_round):
-    """Return the new frames with the marks of the old ones on them."""
+def carry_marks(old, new, goes_round, lost=None):
+    """Return the new frames with the marks of the old ones on them.
+
+    Marks that meet on one key are joined. A sound is a number, and two of them
+    joined would be a third: the first stays, and the pair goes into `lost`.
+    """
     frames = list(new)
     for _turn, _place, start, flags in old:
         if not flags:
@@ -242,6 +261,11 @@ def carry_marks(old, new, goes_round):
             frames.insert(index, _frame_between(frames, index, start,
                                                 goes_round))
         turn, place, start, there = frames[index]
+        if there & FLAG_SOUND and flags & FLAG_SOUND:
+            if (there ^ flags) & FLAG_SOUND and lost is not None:
+                lost.append(((there & FLAG_SOUND) >> 24,
+                             (flags & FLAG_SOUND) >> 24))
+            flags &= ~FLAG_SOUND
         frames[index] = (turn, place, start, there | flags)
     return frames
 
@@ -302,6 +326,15 @@ def _read_keys(data, start, end):
                     "<4f3iiI", data[offset:offset + size * 36]):
                 frames.append((values[:4], values[4:7], values[7], values[8]))
             offset += size * 36
+            # Every key of the shipped models stands inside its movement and
+            # after the key before it. What is written here counts on both.
+            moments = [frame[2] for frame in frames]
+            if (any(not 0 <= moment < SEQUENCE_UNITS for moment in moments)
+                    or any(later <= sooner for sooner, later
+                           in zip(moments, moments[1:]))):
+                raise ValueError(
+                    "The file's keys do not stand in the order of their "
+                    "moments, so it is not read")
             sequences.append((number, sub_number, time_ms, frames))
     except struct.error as exc:
         raise ValueError("The file's keys are cut short") from exc

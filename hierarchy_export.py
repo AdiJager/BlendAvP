@@ -26,8 +26,8 @@ from .rif.types import blender_to_rif_axis
 # name cannot repeat inside a file, and two weapons share their parts' names.
 PART_NAME_PROP = "avp_tag"
 
-# What BlendRIF writes on the action of a movement from 1.8.14 on: whether the game
-# plays it round and round. Such an action has every key at its own time, and its
+# What a BlendRIF that keeps the times of the keys writes on the action of a
+# movement: whether the game plays it round and round. Such an action has every key at its own time, and its
 # end is the end of the movement.
 LOOPS_PROP = "avp_sequence_loops"
 
@@ -665,9 +665,8 @@ def replace_sequences(context, collection, data, chosen, mode="NLA_TRACKS",
     if (any(PART_NAME_PROP in obj for obj, _parent in pairs)
             and all(movement["loops"] is None for movement in opened)):
         raise ValueError(
-            "This model was opened with an older BlendRIF, which did not keep "
-            "the times of the keys. Open the file again with BlendRIF 1.8.14 "
-            "or newer")
+            "This model was opened with a BlendRIF that does not keep the "
+            "times of the keys. Open the file again with one that does")
     movements = [movement for movement in opened if movement["name"] in chosen]
     if not movements:
         raise ValueError("Tick the sequences to replace")
