@@ -7118,6 +7118,23 @@ def test_convert_makes_a_door_of_a_module_with_a_second_shape():
 
 
 @test
+def test_doors_whose_names_differ_only_in_capitals_are_told_apart():
+    """Each gets its own shut shape, and a name in other capitals still fits."""
+    _ensure_door_properties()
+    convert = _load_convert()
+    _clear_scene()
+    upper, upper_shut = _opened_door("Gate")
+    lower, lower_shut = _opened_door("gate")
+    other, other_shut = _opened_door("Hatch")
+    other_shut["avp_morph_parent"] = "HATCH"
+    done, _names_kept, waiting = convert.convert_objects(
+        list(bpy.context.scene.objects))
+    assert done["door"] == 3 and not waiting, (done, waiting)
+    assert upper_shut.parent == upper and lower_shut.parent == lower
+    assert other_shut.parent == other
+
+
+@test
 def test_a_converted_door_keeps_what_its_strategy_says():
     """Locked, worked by a switch, two seconds to open, the game's own time to shut."""
     _ensure_door_properties()
