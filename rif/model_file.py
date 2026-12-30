@@ -25,12 +25,13 @@ FLAG_SOUND = 0x7F000000
 
 
 def keep_original(path, original):
-    """Keep the bytes the file had at first as `<name>.bak`, and return its path.
+    """Keep the bytes the file had at first beside it, and return their path.
 
     A backup that is there already is never written again: after the second
-    replacing, the file itself is no longer the original.
+    replacing, the file itself is no longer the original. It has a name of its
+    own, because a `.bak` can be another program's.
     """
-    backup = path.with_name(path.name + ".bak")
+    backup = path.with_name(path.name + ".before-blendavp")
     if not backup.is_file():
         write_whole(backup, original)
     return backup

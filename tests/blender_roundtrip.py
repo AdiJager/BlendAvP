@@ -7556,8 +7556,11 @@ def test_replacing_keeps_the_first_original():
     collection, lower, data = _marked_sticks()
     with tempfile.TemporaryDirectory() as folder:
         path = Path(folder) / "sticks.rif"
-        backup = Path(folder) / "sticks.rif.bak"
+        backup = Path(folder) / "sticks.rif.before-blendavp"
         path.write_bytes(data)
+        # Another program's backup is neither used nor changed.
+        other = Path(folder) / "sticks.rif.bak"
+        other.write_bytes(b"other")
         for turn in (0.7, 1.1):
             before = path.read_bytes()
             tracks = lower.animation_data.nla_tracks
@@ -7568,8 +7571,10 @@ def test_replacing_keeps_the_first_original():
             assert path.read_bytes() != before, "the file did not change"
             assert backup.is_file(), "there is no backup"
             assert backup.read_bytes() == data, "the backup is not the original"
-            assert f"The original is {backup}" in said, said
-        assert sorted(os.listdir(folder)) == ["sticks.rif", "sticks.rif.bak"]
+            assert f"before the first change: {backup}" in said, said
+        assert other.read_bytes() == b"other"
+        assert sorted(os.listdir(folder)) == [
+            "sticks.rif", "sticks.rif.bak", "sticks.rif.before-blendavp"]
 
 
 @test
@@ -7580,11 +7585,12 @@ def test_replacing_without_a_backup_changes_nothing():
     with tempfile.TemporaryDirectory() as folder:
         path = Path(folder) / "sticks.rif"
         path.write_bytes(data)
-        (Path(folder) / "sticks.rif.bak").mkdir()
+        (Path(folder) / "sticks.rif.before-blendavp").mkdir()
         _said, error = _replace_on_disk(collection, path, "seq1_sub0")
         assert error and "nothing was changed" in error, error
         assert path.read_bytes() == data
-        assert sorted(os.listdir(folder)) == ["sticks.rif", "sticks.rif.bak"]
+        assert sorted(os.listdir(folder)) == [
+            "sticks.rif", "sticks.rif.before-blendavp"]
 
 
 @test
@@ -7610,8 +7616,9 @@ def test_a_full_disk_leaves_the_old_file():
             os.fsync = real
         assert error and "the file is as it was" in error, error
         assert path.read_bytes() == data
-        assert (Path(folder) / "sticks.rif.bak").read_bytes() == data
-        assert sorted(os.listdir(folder)) == ["sticks.rif", "sticks.rif.bak"]
+        assert (Path(folder) / "sticks.rif.before-blendavp").read_bytes() == data
+        assert sorted(os.listdir(folder)) == [
+            "sticks.rif", "sticks.rif.before-blendavp"]
 
 
 if __name__ == "__main__":

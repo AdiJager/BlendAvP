@@ -609,8 +609,8 @@ class RIF_OT_export_hierarchy(bpy.types.Operator, ExportHelper):
     replace: BoolProperty(
         name="Replace Sequences",
         description="Put the ticked sequences into the chosen file and keep "
-                    "the rest of it. The first original stays beside it as "
-                    ".rif.bak",
+                    "the rest of it. The file as it was before the first "
+                    "change stays beside it as .rif.before-blendavp",
         default=False,
     )
 
@@ -672,7 +672,8 @@ class RIF_OT_export_hierarchy(bpy.types.Operator, ExportHelper):
             _report(self, {"WARNING"}, problem)
         for note in notes:
             _report(self, {"INFO"}, note)
-        _report(self, {"INFO"}, f"Changed {path}. The original is {backup}")
+        _report(self, {"INFO"}, f"Changed {path}. As it was "
+                f"before the first change: {backup}")
         return {"FINISHED"}
 
     def execute(self, context):
