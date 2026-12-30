@@ -32,6 +32,10 @@ SEQUENCE_NAME = re.compile(r"seq(\d+)_sub(\d+)$")
 # backslash before it.
 CUSTOM_PROPERTY = re.compile(r'\[("(?:[^"\\]|\\.)*")\]$')
 
+# The part of a first-person model that says where the player's eye is. The game
+# finds it by this name (`Weapons.c:3254`).
+CAMERA_PART = "Camera Root"
+
 # Blender (x, y, z) becomes RIF (x, -z, y), which is a quarter turn about X.
 AXIS_TURN = (sqrt(0.5), 0.0, 0.0, sqrt(0.5))
 
@@ -450,17 +454,26 @@ def _pose_now(context, parts):
     return poses
 
 
-def _place_in_file(poses, obj, parent):
+def _place_in_file(poses, obj, parent, first=None):
     """Return `(position, orientation)` of a part as its keys hold them.
 
     Only the first part is turned into the file's axes. A child's place and turn
     are measured inside its parent, and those stay in the parts' own axes, which
     the game uses where a part has a direction of its own: a muzzle, a camera.
+
+    The camera part on the first part is the exception. The game puts the hands
+    of a first-person model by the place in that part's first key, and takes the
+    three numbers as they are, without the turn of the part above
+    (`Weapons.c:3254-3261`). So it is measured from the first part in the
+    file's axes. For a model opened from a file nothing changes: its first part
+    is turned into those axes already.
     """
     location, rotation, _scale, _skewed = poses[obj]
     if parent is None:
         return _root_in_file(location, rotation)
     parent_location, parent_rotation = poses[parent][:2]
+    if parent is first and part_name(obj) == CAMERA_PART:
+        return _root_in_file(location - parent_location, rotation)
     # The parent's size is left out on purpose. The vertices already have it, and
     # so has the distance measured here: the game never scales a part.
     back = parent_rotation.inverted()
@@ -560,13 +573,14 @@ def _sample_movement(context, pairs, movement, standing, problems):
     start, end = movement["start"], movement["end"]
     samples = {part_name(obj): [] for obj, _parent in pairs}
     resized, skewed, spun = set(), set(), set()
+    first = next(obj for obj, parent in pairs if parent is None)
     for time in sample_times(movement):
         whole = floor(time)
         scene.frame_set(int(whole), subframe=time - whole)
         poses = _pose_now(context, pairs)
         when = (time - start) / (end - start) if end > start else 0.0
         for obj, parent in pairs:
-            place, turn = _place_in_file(poses, obj, parent)
+            place, turn = _place_in_file(poses, obj, parent, first)
             entries = samples[part_name(obj)]
             if entries:
                 before = entries[-1][2]

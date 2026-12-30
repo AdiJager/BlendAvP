@@ -7176,6 +7176,33 @@ def test_hierarchy_refuses_a_name_longer_than_the_game_holds():
 
 
 @test
+def test_the_camera_part_is_measured_as_the_game_reads_it():
+    """The game reads the place of "Camera Root" without the turn above it."""
+    from math import pi
+    module = _hierarchy_export()
+    collection, upper, _lower = _two_sticks()
+    camera = bpy.data.objects.new("Camera Root", None)
+    collection.objects.link(camera)
+    camera.parent = upper
+    camera.location = (0.0, 0.0, 0.252)
+    bpy.context.view_layer.update()
+    sequences = module.bake_hierarchy(bpy.context, collection)[1]
+    turn, place, _start, _flags = sequences[0]["frames"]["Camera Root"][0]
+    # 252 mm up in Blender is 252 mm against the file's y, which points down.
+    assert place == (0, -252, 0), place
+    assert _close(turn, (0.7071068, 0.0, 0.0, 0.7071068)), turn
+    # A model opened from a file has its first part turned into the file's
+    # axes already, and its camera part reads as it did.
+    upper.rotation_euler = (-pi / 2.0, 0.0, 0.0)
+    camera.location = (0.0, 0.252, 0.0)
+    bpy.context.view_layer.update()
+    sequences = module.bake_hierarchy(bpy.context, collection)[1]
+    turn, place, _start, _flags = sequences[0]["frames"]["Camera Root"][0]
+    assert place == (0, 252, 0), place
+    assert _close(turn, (0.0, 0.0, 0.0, 1.0)), turn
+
+
+@test
 def test_hierarchy_puts_back_a_property_with_a_bracket_in_its_name():
     """The path of a custom property is cut where its name begins."""
     module = _hierarchy_export()
