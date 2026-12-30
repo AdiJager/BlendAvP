@@ -7093,6 +7093,60 @@ def test_hierarchy_export_leaves_the_scene_alone():
 
 
 @test
+def test_hierarchy_puts_back_every_keyed_value():
+    """A keyed influence or property does not leak, nor stay after export."""
+    collection, upper, lower = _two_sticks()
+    goal = bpy.data.objects.new("goal", None)
+    goal.location = (1.0, 0.0, 2.0)
+    bpy.context.scene.collection.objects.link(goal)
+    pull = upper.constraints.new("COPY_LOCATION")
+    pull.name, pull.target, pull.influence = "a.pull", goal, 0.0
+    upper["power"] = 0.25
+    for frame, value in ((1, 0.0), (11, 1.0)):
+        pull.influence, upper["power"] = value, value
+        pull.keyframe_insert("influence", frame=frame)
+        upper.keyframe_insert('["power"]', frame=frame)
+    action = upper.animation_data.action
+    upper.animation_data.action = None
+    track = upper.animation_data.nla_tracks.new()
+    track.name = "seq0_sub0"
+    track.strips.new("seq0_sub0", 1, action)
+    track.mute = True
+    pull.influence, upper["power"] = 0.0, 0.25
+    _key_part(lower, "rotation_euler", [(1, (0, 0, 0)), (11, (0.5, 0, 0))])
+    action = lower.animation_data.action
+    lower.animation_data.action = None
+    track = lower.animation_data.nla_tracks.new()
+    track.name = "seq1_sub0"
+    track.strips.new("seq1_sub0", 1, action)
+    data, _notes, _problems = _bake_file(collection)
+    first, second = _hierarchy_keys(data)["upper"]
+    assert first[3][-1][1][0] == 1000, first
+    assert {frame[1][0] for frame in second[3]} == {0}, second
+    assert (pull.influence, upper["power"]) == (0.0, 0.25), (
+        pull.influence, upper["power"])
+
+
+@test
+def test_hierarchy_refuses_one_number_for_two_tracks():
+    """seq1_sub0 and seq01_sub0 are the same sequence to the game."""
+    collection, upper, _lower = _two_sticks()
+    for name in ("seq1_sub0", "seq01_sub0"):
+        _key_part(upper, "rotation_euler", [(1, (0, 0, 0)), (11, (0.5, 0, 0))])
+        action = upper.animation_data.action
+        upper.animation_data.action = None
+        track = upper.animation_data.nla_tracks.new()
+        track.name = name
+        track.strips.new(name, 1, action)
+    try:
+        _bake_file(collection)
+    except ValueError as exc:
+        assert "'seq1_sub0' and 'seq01_sub0'" in str(exc), exc
+    else:
+        raise AssertionError("two tracks went out under one number")
+
+
+@test
 def test_hierarchy_refuses_what_the_game_cannot_load():
     """Two roots, a repeated name, a hidden part: each is refused by name."""
     module = _hierarchy_export()

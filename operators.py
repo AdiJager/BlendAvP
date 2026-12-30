@@ -561,7 +561,7 @@ class RIF_OT_export(bpy.types.Operator, ExportHelper):
 
 
 class RIF_OT_export_hierarchy(bpy.types.Operator, ExportHelper):
-    """Export the active collection as an animated model for avp_huds."""
+    """Export the active collection as an animated model for avp_huds. The file keeps its name inside, so do not rename it."""
 
     bl_idname = "export_scene.rif_hierarchy"
     bl_label = "Export RIF Hierarchy"

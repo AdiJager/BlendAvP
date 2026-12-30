@@ -11,6 +11,7 @@ parents are the tree, and an NLA track is a movement, played by every part that
 has a track of that name.
 """
 import re
+from ast import literal_eval
 from math import floor, sqrt
 
 import bpy
@@ -177,7 +178,7 @@ def _actions_off_the_tracks(owners, movements):
 
 
 def _animated_paths(obj):
-    """Return the property names an object's own animation changes."""
+    """Return the paths of everything an object's own animation changes."""
     data = obj.animation_data
     if data is None:
         return set()
@@ -287,6 +288,7 @@ def collect_movements(context, parts, mode):
     taken = {(int(match[1]), int(match[2]))
              for match in map(SEQUENCE_NAME.match, tracks) if match}
     movements = []
+    numbered = {}
     free = 0
     for name, group in tracks.items():
         match = SEQUENCE_NAME.match(name)
@@ -297,6 +299,10 @@ def collect_movements(context, parts, mode):
                 free += 1
             number, sub_number = free, 0
             taken.add((number, sub_number))
+        other = numbered.setdefault((number, sub_number), name)
+        if other != name:
+            raise ValueError(f"The tracks {other!r} and {name!r} are both "
+                             f"sequence {number}, {sub_number}. Rename one")
         strips = [strip for track in group for strip in track.strips]
         movements.append({
             "track": name, "name": name,
@@ -379,10 +385,22 @@ class _SceneState:
 
 
 def _read_pose(obj):
-    """Return the values that place an object, and its bones if it has any."""
-    if isinstance(obj, bpy.types.Curve):
-        return [("eval_time", obj.eval_time)], []
-    return ([(name, tuple(getattr(obj, name)))
+    """Return what places an object and its bones, and all else keys change.
+
+    The strength of a constraint is the common one: left where one movement ends
+    it, it would pull the part through the next.
+    """
+    keyed = []
+    for path in sorted(_animated_paths(obj)):
+        try:
+            value = obj.path_resolve(path)
+        except ValueError:
+            continue  # A curve for something the object no longer has.
+        keyed.append((path, value[:] if hasattr(value, "__len__") else value))
+    if not isinstance(obj, bpy.types.Object):
+        return keyed, [], []
+    return (keyed,
+            [(name, tuple(getattr(obj, name)))
              for name in ("location", "rotation_euler", "rotation_quaternion",
                           "rotation_axis_angle", "scale")],
             [(bone.name, bone.matrix_basis.copy())
@@ -391,11 +409,24 @@ def _read_pose(obj):
 
 def _write_pose(obj, pose):
     """Set the values `_read_pose` returned."""
-    values, bones = pose
+    keyed, values, bones = pose
+    for path, value in keyed:
+        _set_by_path(obj, path, value)
     for name, value in values:
         setattr(obj, name, value)
     for name, matrix in bones:
         obj.pose.bones[name].matrix_basis = matrix
+
+
+def _set_by_path(owner, path, value):
+    """Set the property an animation path names, a custom one included."""
+    if path.endswith("]"):
+        head, _bracket, key = path.rpartition("[")
+        holder = owner.path_resolve(head) if head else owner
+        holder[literal_eval(key[:-1])] = value
+        return
+    head, _dot, name = path.rpartition(".")
+    setattr(owner.path_resolve(head) if head else owner, name, value)
 
 
 def _pose_now(context, parts):
