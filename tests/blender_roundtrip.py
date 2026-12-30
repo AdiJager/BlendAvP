@@ -6668,6 +6668,8 @@ def _two_sticks(name="sticks"):
                  (2, 6, 7, 3), (3, 7, 4, 0)]
         mesh = bpy.data.meshes.new(part)
         mesh.from_pydata(corners, [], faces)
+        mesh.materials.append(bpy.data.materials.get("sticks.RIM")
+                              or bpy.data.materials.new("sticks.RIM"))
         obj = bpy.data.objects.new(part, mesh)
         obj.rotation_mode = "XYZ"
         collection.objects.link(obj)
@@ -7173,6 +7175,22 @@ def test_hierarchy_refuses_a_name_longer_than_the_game_holds():
             assert "50 letters long" in str(exc), exc
         else:
             raise AssertionError(f"a name of 50 letters went through: {names}")
+
+
+@test
+def test_a_piece_without_a_material_is_named():
+    """Its faces have no texture of their own, and the export says which."""
+    module = _hierarchy_export()
+    collection, upper, lower = _two_sticks()
+    problems = module.bake_hierarchy(bpy.context, collection)[3]
+    assert not problems, problems
+    upper.data.materials.clear()
+    lower.data.materials[0] = None
+    problems = module.bake_hierarchy(bpy.context, collection)[3]
+    assert len(problems) == 2, problems
+    for name, problem in zip(("lower", "upper"), problems):
+        assert problem.startswith(f"{name!r} has faces without a material"), (
+            problems)
 
 
 @test

@@ -165,6 +165,28 @@ def _lost_in_game_problems(parts):
     return problems
 
 
+def _without_material_problems(parts):
+    """Return a message for every piece with faces that have no material.
+
+    A face gets its texture from its material. Without one it names none of its
+    own: in the game such a piece was seen drawn with another piece's texture.
+    """
+    problems = []
+    for obj, _parent in parts:
+        if obj.type != "MESH":
+            continue
+        materials = obj.data.materials
+        used = {polygon.material_index for polygon in obj.data.polygons}
+        if any(index >= len(materials) or materials[index] is None
+               for index in used):
+            problems.append(
+                f"{obj.name!r} has faces without a material, so they have no "
+                f"texture of their own and the game draws them with another "
+                f"piece's, or not at all. Give them a material named after a "
+                f"game texture")
+    return problems
+
+
 def _actions_off_the_tracks(owners, movements):
     """Return a message for every action the tracks leave out.
 
@@ -510,6 +532,7 @@ def bake_hierarchy(context, collection, mode="NLA_TRACKS", loop="AUTO",
 
     owners = _animated_owners(pairs)
     problems = (_lost_in_game_problems(pairs)
+                + _without_material_problems(pairs)
                 + _actions_off_the_tracks(owners, movements))
     sequences = []
     standing = _pose_now(context, pairs)
