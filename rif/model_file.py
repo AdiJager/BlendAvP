@@ -9,6 +9,8 @@ starts. The game acts on a mark when the movement reaches its key
 (`HModel.c:872`), so a mark is kept by putting it at the same share of the new
 movement, on a key of its own if there is none.
 """
+import contextlib
+import os
 import struct
 
 from .chunks.hierarchy_anim import (HOLD_START, SEQUENCE_UNITS,
@@ -20,6 +22,36 @@ from .shape_reader import children
 # game reads by movement: a hit, a shot, a shell going in.
 FLAG_BASE_POSE = 0x80000000
 FLAG_SOUND = 0x7F000000
+
+
+def keep_original(path, original):
+    """Keep the bytes the file had at first as `<name>.bak`, and return its path.
+
+    A backup that is there already is never written again: after the second
+    replacing, the file itself is no longer the original.
+    """
+    backup = path.with_name(path.name + ".bak")
+    if not backup.is_file():
+        write_whole(backup, original)
+    return backup
+
+
+def write_whole(path, data):
+    """Write a file beside `path` and swap it in once all of it is on the disk.
+
+    A full disk or a crash on the way leaves the old file as it was.
+    """
+    part = path.with_name(path.name + ".part")
+    try:
+        with open(part, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(part, path)
+    except OSError:
+        with contextlib.suppress(OSError):
+            part.unlink()
+        raise
 
 
 class ModelFile:

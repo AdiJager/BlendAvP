@@ -7524,6 +7524,96 @@ def test_replacing_refuses_what_does_not_fit():
         raise AssertionError("another tree was accepted")
 
 
+def _replace_on_disk(collection, path, name):
+    """Run the operator on a file; return (its messages, the error or None)."""
+    import contextlib
+    import io
+    operators = load_operators()
+    classes = (operators.RIF_SequenceTick, operators.RIF_OT_export_hierarchy)
+    for cls in classes:
+        bpy.utils.register_class(cls)
+    layer = bpy.context.view_layer
+    layer.active_layer_collection = (
+        layer.layer_collection.children[collection.name])
+    said, error = io.StringIO(), None
+    try:
+        with contextlib.redirect_stdout(said):
+            bpy.ops.export_scene.rif_hierarchy(
+                filepath=str(path), replace=True,
+                sequences=[{"name": name, "use": True}])
+    except RuntimeError as exc:
+        error = str(exc)
+    finally:
+        for cls in reversed(classes):
+            bpy.utils.unregister_class(cls)
+    return said.getvalue(), error
+
+
+@test
+def test_replacing_keeps_the_first_original():
+    """The second replacing leaves the backup of the first one alone."""
+    import tempfile
+    collection, lower, data = _marked_sticks()
+    with tempfile.TemporaryDirectory() as folder:
+        path = Path(folder) / "sticks.rif"
+        backup = Path(folder) / "sticks.rif.bak"
+        path.write_bytes(data)
+        for turn in (0.7, 1.1):
+            before = path.read_bytes()
+            tracks = lower.animation_data.nla_tracks
+            tracks.remove(tracks["seq1_sub0"])
+            _on_track(lower, "seq1_sub0", [(1, (0, 0, 0)), (25, (turn, 0, 0))])
+            said, error = _replace_on_disk(collection, path, "seq1_sub0")
+            assert error is None, error
+            assert path.read_bytes() != before, "the file did not change"
+            assert backup.is_file(), "there is no backup"
+            assert backup.read_bytes() == data, "the backup is not the original"
+            assert f"The original is {backup}" in said, said
+        assert sorted(os.listdir(folder)) == ["sticks.rif", "sticks.rif.bak"]
+
+
+@test
+def test_replacing_without_a_backup_changes_nothing():
+    """A folder has the backup's name, so no backup can be written."""
+    import tempfile
+    collection, _lower, data = _marked_sticks()
+    with tempfile.TemporaryDirectory() as folder:
+        path = Path(folder) / "sticks.rif"
+        path.write_bytes(data)
+        (Path(folder) / "sticks.rif.bak").mkdir()
+        _said, error = _replace_on_disk(collection, path, "seq1_sub0")
+        assert error and "nothing was changed" in error, error
+        assert path.read_bytes() == data
+        assert sorted(os.listdir(folder)) == ["sticks.rif", "sticks.rif.bak"]
+
+
+@test
+def test_a_full_disk_leaves_the_old_file():
+    """The disk is full once the backup stands: the file is as it was."""
+    import errno
+    import tempfile
+    collection, _lower, data = _marked_sticks()
+    real, calls = os.fsync, []
+
+    def full(handle):
+        calls.append(handle)
+        if len(calls) == 2:
+            raise OSError(errno.ENOSPC, "No space left on device")
+        real(handle)
+    with tempfile.TemporaryDirectory() as folder:
+        path = Path(folder) / "sticks.rif"
+        path.write_bytes(data)
+        os.fsync = full
+        try:
+            _said, error = _replace_on_disk(collection, path, "seq1_sub0")
+        finally:
+            os.fsync = real
+        assert error and "the file is as it was" in error, error
+        assert path.read_bytes() == data
+        assert (Path(folder) / "sticks.rif.bak").read_bytes() == data
+        assert sorted(os.listdir(folder)) == ["sticks.rif", "sticks.rif.bak"]
+
+
 if __name__ == "__main__":
     ok = run_all()
     # sys.exit() crashes Blender when called from the Text Editor (operator

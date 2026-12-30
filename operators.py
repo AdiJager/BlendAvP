@@ -99,6 +99,7 @@ from .rif.chunks.environment import (
 )
 from .rif import lighting as rif_lighting
 from .rif.types import blender_to_rif_axis, meters_to_rif
+from .rif.model_file import keep_original, write_whole
 from .rif.texture_library import RIM_LIBRARY_PROP, rim_name_for_material
 
 # The engine works in millimetres; Blender works in metres.
@@ -608,7 +609,8 @@ class RIF_OT_export_hierarchy(bpy.types.Operator, ExportHelper):
     replace: BoolProperty(
         name="Replace Sequences",
         description="Put the ticked sequences into the chosen file and keep "
-                    "the rest of it",
+                    "the rest of it. The first original stays beside it as "
+                    ".rif.bak",
         default=False,
     )
 
@@ -641,9 +643,11 @@ class RIF_OT_export_hierarchy(bpy.types.Operator, ExportHelper):
 
     def _replace(self, context):
         """Put the ticked sequences into self.filepath."""
+        path = Path(self.filepath)
         try:
+            original = path.read_bytes()
             data, notes, problems = replace_sequences(
-                context, context.collection, Path(self.filepath).read_bytes(),
+                context, context.collection, original,
                 {entry.name for entry in self.sequences if entry.use},
                 self.animation_mode, self.loop_mode, self.optimize)
         except FileNotFoundError:
@@ -652,11 +656,23 @@ class RIF_OT_export_hierarchy(bpy.types.Operator, ExportHelper):
         except ValueError as exc:
             _report(self, {"ERROR"}, str(exc))
             return {"CANCELLED"}
-        Path(self.filepath).write_bytes(data)
+        try:
+            backup = keep_original(path, original)
+        except OSError as exc:
+            _report(self, {"ERROR"},
+                    f"No backup could be made, so nothing was changed: {exc}")
+            return {"CANCELLED"}
+        try:
+            write_whole(path, data)
+        except OSError as exc:
+            _report(self, {"ERROR"},
+                    f"Could not write, the file is as it was: {exc}")
+            return {"CANCELLED"}
         for problem in problems:
             _report(self, {"WARNING"}, problem)
         for note in notes:
             _report(self, {"INFO"}, note)
+        _report(self, {"INFO"}, f"Changed {path}. The original is {backup}")
         return {"FINISHED"}
 
     def execute(self, context):
