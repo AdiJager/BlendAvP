@@ -6619,6 +6619,112 @@ def test_mission_objective_complete_text_is_not_reported():
 
 # ------------------------------------------------------- animated hierarchies
 
+def _hierarchy_export():
+    """Return the add-on's `hierarchy_export` module, from the add-on package."""
+    load_operators()
+    return sys.modules[f"{PACKAGE_NAME}.hierarchy_export"]
+
+
+def _key_part(obj, path, keys):
+    """Key one property on whole frames, with straight lines between."""
+    for frame, value in keys:
+        setattr(obj, path, value)
+        obj.keyframe_insert(path, frame=frame)
+    for curve in _hierarchy_curves(obj):
+        for point in curve.keyframe_points:
+            point.interpolation = "LINEAR"
+
+
+def _hierarchy_curves(obj):
+    """Return the curves of an object's action in any Blender version."""
+    action = obj.animation_data.action
+    if hasattr(action, "fcurves"):
+        return list(action.fcurves)
+    return [curve for layer in action.layers for strip in layer.strips
+            for bag in strip.channelbags for curve in bag.fcurves]
+
+
+def _two_sticks(name="sticks"):
+    """Return (collection, upper, lower): two sticks, one hung on the other.
+
+    The upper stick turns about its end, 2 m up. The lower one hangs from the
+    upper one's free end, 1 m further down, and turns about that end.
+    """
+    _clear_scene()
+    for old in list(bpy.data.collections):
+        bpy.data.collections.remove(old)
+    scene = bpy.context.scene
+    scene.render.fps, scene.render.fps_base = 24, 1.0
+    scene.frame_set(1)
+    collection = bpy.data.collections.new(name)
+    scene.collection.children.link(collection)
+    sticks = []
+    for part in ("upper", "lower"):
+        # 0.1 x 0.06 x 1 m, hanging down from its own origin.
+        corners = [(x, y, z) for z in (0.0, -1.0)
+                   for x, y in ((-0.05, -0.03), (0.05, -0.03),
+                                (0.05, 0.03), (-0.05, 0.03))]
+        faces = [(0, 1, 2, 3), (7, 6, 5, 4), (0, 4, 5, 1), (1, 5, 6, 2),
+                 (2, 6, 7, 3), (3, 7, 4, 0)]
+        mesh = bpy.data.meshes.new(part)
+        mesh.from_pydata(corners, [], faces)
+        obj = bpy.data.objects.new(part, mesh)
+        obj.rotation_mode = "XYZ"
+        collection.objects.link(obj)
+        sticks.append(obj)
+    upper, lower = sticks
+    upper.location = (0.0, 0.0, 2.0)
+    lower.parent = upper
+    lower.location = (0.0, 0.0, -1.0)
+    bpy.context.view_layer.update()
+    return collection, upper, lower
+
+
+def _hierarchy_keys(data):
+    """Return {part: [(number, sub, ms, [(turn, place, start, flags)])]}."""
+    result, names = {}, []
+    for ident, start, end in _walk_chunks(data):
+        if ident == "OBJHIERD":
+            names.append((start, data[start + 4:end].split(b"\0")[0].decode()))
+        if ident != "OBANALLS":
+            continue
+        offset = start + 4
+        sequences = []
+        for _index in range(struct.unpack_from("<i", data, start)[0]):
+            count, number, sub, time_ms = struct.unpack_from("<4i", data, offset)
+            offset += 16
+            frames = []
+            for _frame in range(count):
+                record = struct.unpack_from("<4f3iiI", data, offset)
+                frames.append((record[:4], record[4:7], record[7], record[8]))
+                offset += 36
+            sequences.append((number, sub, time_ms, frames))
+        assert offset == end, "OBANALLS holds more than its sequences"
+        # A part's keys come after its children, so its name is the first one of
+        # the smallest OBJCHIER around them.
+        owner = min((stop - begin, begin) for kind, begin, stop
+                    in _walk_chunks(data)
+                    if kind == "OBJCHIER" and begin <= start < stop)[1]
+        name = next(label for where, label in names if where > owner)
+        result[name] = sequences
+    return result
+
+
+def _bake_file(collection, **settings):
+    """Bake a collection; return (bytes, notes, problems)."""
+    module = _hierarchy_export()
+    builder = sys.modules[f"{PACKAGE_NAME}.rif.builder"]
+    parts, sequences, notes, problems = module.bake_hierarchy(
+        bpy.context, collection, **settings)
+    return (builder.build_rif_hierarchy(collection.name, parts, sequences,
+                                        "sticks"), notes, problems)
+
+
+def _close(found, expected, tolerance=1e-5):
+    """True when every number is within the tolerance."""
+    return all(abs(a - b) <= tolerance for a, b in zip(found, expected))
+
+
 @test
 def test_hierarchy_keys_bytes():
     """OBANALLS and OBASEQHD match bytes written out by hand."""
@@ -6637,6 +6743,164 @@ def test_hierarchy_keys_bytes():
     assert header.serialize() == bytes.fromhex(
         "4f42415345514844" "24000000"             # OBASEQHD, 36 bytes
         "00000100" "16000000" "00000000" "00000000" "6c616e6400000000")
+
+
+@test
+def test_hierarchy_two_sticks():
+    """Two sticks come out as one tree with the places worked out by hand."""
+    collection, upper, lower = _two_sticks()
+    quarter = 1.5707963267948966
+    _key_part(upper, "rotation_euler", [(1, (0, 0, 0)), (25, (quarter, 0, 0))])
+    _key_part(lower, "rotation_euler", [(1, (0, 0, 0)), (25, (0, 0, quarter))])
+    data, notes, problems = _bake_file(collection)
+    assert not problems, problems
+
+    order = [ident for ident, _start, _end in _walk_chunks(data)]
+    assert order[0] == "REBINFF2" and order[1] == "RIFVERIN", order
+    assert order.count("RBOBJECT") == 2 and order.count("REBSHAPE") == 2
+    assert "SHPVTINT" not in order, "a moving model must not have baked light"
+    for header in _all_chunk_payloads(data, "SHPHEAD1"):
+        assert struct.unpack_from("<i", header, 0)[0] == 0, "shape flags"
+    tail = order[order.index("OBJCHIER"):]
+    assert tail == ["OBJCHIER", "OBJCHIER", "OBJHIERD", "OBJCHIER", "OBJHIERD",
+                    "OBANALLS", "OBANALLS", "OBHIERNM", "OBANSEQS", "OBANSEQC",
+                    "OBASEQHD"], tail
+    assert _chunk_payload(data, "OBHIERNM") == b"sticks\0\0"
+
+    keys = _hierarchy_keys(data)
+    half = 0.7071067811865476
+    ((number, sub, time_ms, top),) = keys["upper"]
+    assert (number, sub, time_ms) == (0, 0, 1000), (number, sub, time_ms)
+    # The first part: 2 m up is y = -2000 in the file, and the quarter turn
+    # about X from Blender's axes to the file's comes before its own.
+    assert top[0][1] == (0, -2000, 0) and top[-1][1] == (0, -2000, 0), top
+    assert _close(top[0][0], (half, 0, 0, half)), top[0]
+    assert _close(top[-1][0], (1, 0, 0, 0)), top[-1]
+    assert (top[0][2], top[-1][2]) == (0, 65530), "it holds its last pose"
+
+    # The second part is measured inside the first, in the parts' own axes.
+    ((_number, _sub, _time, low),) = keys["lower"]
+    assert low[0][1] == (0, 0, -1000) and low[-1][1] == (0, 0, -1000), low
+    assert _close(low[0][0], (0, 0, 0, 1)), low[0]
+    assert _close(low[-1][0], (0, 0, half, half)), low[-1]
+    # The vertices too: 1 m down is z = -1000, not the file's y.
+    vertices = _chunk_payload(data, "SHPRAWVT")
+    assert struct.unpack_from("<3i", vertices, 0) == (-50, -30, 0)
+    assert struct.unpack_from("<3i", vertices, 48) == (-50, -30, -1000)
+    print(f"    {notes[0]}")
+
+
+@test
+def test_hierarchy_loop_leaves_its_end_out():
+    """A movement that ends as it began goes round; any other holds."""
+    collection, upper, _lower = _two_sticks()
+    _key_part(upper, "rotation_euler",
+              [(1, (0, 0, 0)), (13, (0.5, 0, 0)), (25, (0, 0, 0))])
+    for loop, last in (("AUTO", None), ("NEVER", 65530)):
+        data, _notes, _problems = _bake_file(collection, loop=loop)
+        starts = [frame[2] for frame in _hierarchy_keys(data)["upper"][0][3]]
+        assert starts[0] == 0 and 32768 in starts or last, starts
+        assert (starts[-1] == last) if last else (starts[-1] < 65530), starts
+        # A part that never moves keeps one key in a loop, two when it holds.
+        still = _hierarchy_keys(data)["lower"][0][3]
+        assert len(still) == (2 if last else 1), still
+
+
+@test
+def test_hierarchy_follows_what_drives_a_part():
+    """Keys, a constraint and a driver that move a part alike give equal bytes."""
+    results = []
+    for way in ("keys", "constraint", "driver"):
+        collection, upper, lower = _two_sticks()
+        rig = bpy.data.objects.new("rig", None)
+        bpy.context.scene.collection.objects.link(rig)
+        rig.location = lower.location
+        moved = lower if way == "keys" else rig
+        _key_part(moved, "location", [(1, (0, 0, -1)), (25, (0.4, 0, -1))])
+        if way == "constraint":
+            lower.location = (0, 0, 0)
+            follow = lower.constraints.new("COPY_LOCATION")
+            follow.target = rig
+            follow.owner_space = follow.target_space = "LOCAL"
+        elif way == "driver":
+            driver = lower.driver_add("location", 0).driver
+            driver.type = "AVERAGE"
+            variable = driver.variables.new()
+            variable.targets[0].id = rig
+            variable.targets[0].data_path = "location.x"
+        data, _notes, problems = _bake_file(collection)
+        assert not problems, (way, problems)
+        results.append(_hierarchy_keys(data))
+        last = results[-1]["lower"][0][3][-1]
+        assert last[1] == (400, 0, -1000), (way, last)
+    assert results[0] == results[1] == results[2], "the three ways differ"
+
+
+@test
+def test_hierarchy_parent_size_is_not_lost():
+    """A child of a part twice the size is as far away as it looks."""
+    collection, upper, lower = _two_sticks()
+    upper.scale = (2.0, 2.0, 2.0)
+    data, _notes, problems = _bake_file(collection, mode="SCENE")
+    assert not problems, problems
+    assert _hierarchy_keys(data)["lower"][0][3][0][1] == (0, 0, -2000)
+    for vertices in _all_chunk_payloads(data, "SHPRAWVT"):
+        assert struct.unpack_from("<3i", vertices, 48) == (-100, -60, -2000)
+
+
+@test
+def test_hierarchy_tracks_are_sequences():
+    """Each track name is a sequence, and a part without the track stands still."""
+    collection, upper, lower = _two_sticks()
+    for obj, name, angle in ((upper, "seq3_sub1", 0.5), (upper, "wave", 0.9),
+                             (lower, "seq3_sub1", 0.7)):
+        _key_part(obj, "rotation_euler", [(1, (0, 0, 0)), (11, (angle, 0, 0))])
+        action = obj.animation_data.action
+        obj.animation_data.action = None
+        track = obj.animation_data.nla_tracks.new()
+        track.name = name
+        track.strips.new(name, 1, action)
+        obj.rotation_euler = (0, 0, 0)
+    data, _notes, problems = _bake_file(collection)
+    keys = _hierarchy_keys(data)
+    assert [entry[:2] for entry in keys["upper"]] == [(0, 0), (3, 1)], keys
+    assert [entry[:2] for entry in keys["lower"]] == [(0, 0), (3, 1)], keys
+    names = [payload[16:].split(b"\0")[0]
+             for payload in _all_chunk_payloads(data, "OBASEQHD")]
+    assert names == [b"wave", b"seq3_sub1"], names
+    from math import sin
+    still = keys["lower"][0][3]
+    assert all(_close(frame[0], (0, 0, 0, 1)) for frame in still), still
+    assert _close(keys["lower"][1][3][-1][0], (sin(0.35), 0, 0,
+                                               (1 - sin(0.35) ** 2) ** 0.5))
+    assert len(problems) == 1 and "'lower'" in problems[0], problems
+
+
+@test
+def test_hierarchy_long_turn_keeps_its_way():
+    """270 degrees between two keys stays 270, in steps under half a circle."""
+    keyframes = load_package_module("rif.keyframes")
+    collection, upper, lower = _two_sticks()
+    _key_part(lower, "rotation_euler",
+              [(1, (0, 0, 0)), (25, (0, 0, 4.71238898038469))])
+    data, _notes, problems = _bake_file(collection)
+    assert not problems, problems
+    frames = _hierarchy_keys(data)["lower"][0][3]
+    steps = [keyframes.turn_between(a[0], b[0])
+             for a, b in zip(frames, frames[1:])]
+    assert max(steps) < 180.0 and abs(sum(steps) - 270.0) < 0.1, steps
+
+
+@test
+def test_hierarchy_key_between_frames_is_kept():
+    """The tip of a movement keyed between two frames is not cut off."""
+    collection, _upper, lower = _two_sticks()
+    _key_part(lower, "location",
+              [(1, (0, 0, -1)), (7.5, (0.3, 0, -1)), (25, (0, 0, -1))])
+    data, _notes, _problems = _bake_file(collection)
+    frames = _hierarchy_keys(data)["lower"][0][3]
+    assert (300, 0, -1000) in [frame[1] for frame in frames], frames
+    assert [frame[2] for frame in frames] == [0, round(6.5 / 24 * 65536)], frames
 
 
 @test
@@ -6659,6 +6923,93 @@ def test_hierarchy_thinning_stays_within_its_limits():
                     key=lambda key: key[0])
         assert keyframes._miss(sample, before, after) <= 1.0, sample
     print(f"    {len(samples)} samples, {len(kept)} keys")
+
+
+@test
+def test_hierarchy_export_leaves_the_scene_alone():
+    """Frame, action, mute and pose are the same after a bake, and a failed one."""
+    collection, upper, lower = _two_sticks()
+    _key_part(upper, "location", [(1, (0, 0, 2)), (30, (0, 0, 3))])
+    walk = upper.animation_data.action
+    for name in ("seq0_sub0", "seq1_sub0"):
+        track = upper.animation_data.nla_tracks.new()
+        track.name = name
+        track.strips.new(name, 1, walk)
+    upper.animation_data.nla_tracks[0].mute = True
+    lower.rotation_euler = (0.1, 0.2, 0.3)
+    scene = bpy.context.scene
+    scene.frame_set(12, subframe=0.25)
+
+    def state():
+        data = upper.animation_data
+        return (scene.frame_current, round(scene.frame_subframe, 4),
+                data.action, [(t.mute, t.is_solo) for t in data.nla_tracks],
+                [round(v, 5) for v in (*upper.location, *lower.rotation_euler)])
+
+    before = state()
+    _bake_file(collection)
+    assert state() == before, (before, state())
+    scene.render.fps, saved = 1, scene.render.fps
+    track = upper.animation_data.nla_tracks[1]
+    track.strips[0].frame_end = 200
+    before = state()
+    try:
+        _bake_file(collection)
+        raise AssertionError("a movement of over 65 seconds was accepted")
+    except ValueError as exc:
+        assert "'seq1_sub0'" in str(exc), exc
+    finally:
+        scene.render.fps = saved
+    assert state() == before, (before, state())
+
+
+@test
+def test_hierarchy_refuses_what_the_game_cannot_load():
+    """Two roots, a repeated name, a hidden part: each is refused by name."""
+    module = _hierarchy_export()
+
+    def refusal(collection):
+        try:
+            module.bake_hierarchy(bpy.context, collection)
+        except ValueError as exc:
+            return str(exc)
+        raise AssertionError("it was accepted")
+
+    collection, _upper, lower = _two_sticks()
+    lower.parent = None
+    assert "exactly one part" in refusal(collection)
+    collection, _upper, lower = _two_sticks()
+    lower["avp_tag"] = "UPPER"
+    assert "both the part" in refusal(collection)
+    collection, _upper, lower = _two_sticks()
+    lower.hide_viewport = True
+    assert "'lower' is hidden" in refusal(collection)
+    collection, _upper, lower = _two_sticks()
+    lower.modifiers.new("bend", "ARMATURE")
+    assert "bent by an armature" in refusal(collection)
+    collection, _upper, lower = _two_sticks("st\u0142up")
+    assert "cannot hold" in refusal(collection)
+    empty = bpy.data.collections.new("nothing")
+    assert "nothing to export" in refusal(empty)
+
+
+@test
+def test_hierarchy_empty_carries_its_children():
+    """An empty between two parts keeps its keys and writes no shape."""
+    collection, upper, lower = _two_sticks()
+    joint = bpy.data.objects.new("joint", None)
+    collection.objects.link(joint)
+    joint.parent = upper
+    joint.location = (0, 0, -1)
+    lower.parent = joint
+    lower.location = (0, 0, 0)
+    data, _notes, problems = _bake_file(collection, mode="SCENE")
+    assert not problems, problems
+    keys = _hierarchy_keys(data)
+    assert set(keys) == {"upper", "joint", "lower"}, set(keys)
+    assert keys["joint"][0][3][0][1] == (0, 0, -1000)
+    assert keys["lower"][0][3][0][1] == (0, 0, 0)
+    assert len(_all_chunk_payloads(data, "RBOBJECT")) == 2
 
 
 if __name__ == "__main__":

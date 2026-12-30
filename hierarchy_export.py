@@ -1,0 +1,481 @@
+"""Sample a collection of moving objects into the parts and keys of a hierarchy.
+
+The usual flow of Blender's own exporters: play each movement, read where every
+object really is at every frame, and write only that. Constraints, drivers,
+parents and curves of any shape are therefore all allowed, because none of them
+is looked at; what they did to the object is. The game knows nothing but a place
+and a turn per part, so that is all a movement can hold.
+
+One collection is one hierarchy. Its meshes and empties are the parts, object
+parents are the tree, and an NLA track is a movement, played by every part that
+has a track of that name.
+"""
+import re
+from math import floor, sqrt
+
+import bpy
+from mathutils import Matrix, Quaternion
+
+from .rif import keyframes
+from .rif.chunks.hierarchy_anim import MAX_SEQUENCE_MS
+from .rif.types import blender_to_rif_axis
+
+# The name a part has in the game's files, when an importer kept one. A Blender
+# name cannot repeat inside a file, and two weapons share their parts' names.
+PART_NAME_PROP = "avp_tag"
+
+# How the community importer names the track of a movement.
+SEQUENCE_NAME = re.compile(r"seq(\d+)_sub(\d+)$")
+
+# Blender (x, y, z) becomes RIF (x, -z, y), which is a quarter turn about X.
+AXIS_TURN = (sqrt(0.5), 0.0, 0.0, sqrt(0.5))
+
+# The game turns the short way between two keys, and half a turn has none.
+WIDEST_TURN_DEG = 170.0
+
+# Size changes and skews smaller than this are rounding.
+SIZE_TOLERANCE = 0.001
+
+
+def hierarchy_parts(collection):
+    """Return `[(object, parent object or None)]`, sorted by part name.
+
+    A parent that is not a part, a rig for instance, is stepped over: the part
+    hangs on the nearest part above it.
+    """
+    from .placeables import OBJECT_TYPE_NONE
+
+    members = {obj for obj in collection.all_objects
+               if obj.type in {"MESH", "EMPTY"}
+               and getattr(obj, "rif_object_type", None) != OBJECT_TYPE_NONE}
+    pairs = []
+    for obj in members:
+        parent = obj.parent
+        while parent is not None and parent not in members:
+            parent = parent.parent
+        pairs.append((obj, parent))
+    return sorted(pairs, key=lambda pair: part_name(pair[0]))
+
+
+def part_name(obj):
+    """Return the name an object goes by in the file."""
+    return str(obj.get(PART_NAME_PROP) or obj.name)
+
+
+def _hierarchy_part_problems(context, collection, parts):
+    """Return what keeps a collection from being a hierarchy the game loads."""
+    problems = []
+    if not parts:
+        return [f"Collection {collection.name!r} holds no mesh and no empty, "
+                f"so there is nothing to export"]
+    roots = [obj.name for obj, parent in parts if parent is None]
+    if len(roots) != 1:
+        problems.append(
+            f"A hierarchy hangs on exactly one part, and {len(roots)} objects "
+            f"in {collection.name!r} have no parent in it: "
+            + ", ".join(roots[:4]) + ". Parent all of them to one")
+    seen = {}
+    for obj, _parent in parts:
+        name = part_name(obj)
+        # The game matches a part to its object by the exact name
+        # (`hierchnk.cpp:74`). The community importer ignores case, so names
+        # that differ in nothing else are refused as well.
+        other = seen.setdefault(name.lower(), obj)
+        if other is not obj:
+            problems.append(
+                f"{other.name!r} and {obj.name!r} are both the part {name!r}. "
+                f"The game finds a part by its name, so give each its own")
+    names = [collection.name] + [part_name(obj) for obj, _parent in parts]
+    for name in names:
+        if not name.isascii():
+            problems.append(f"{name!r} has a letter the file cannot hold. "
+                            f"Use plain English letters and digits")
+    visible = set(context.view_layer.objects)
+    for obj, _parent in parts:
+        if obj not in visible or not obj.visible_get():
+            problems.append(
+                f"{obj.name!r} is hidden, and Blender does not animate hidden "
+                f"objects. Show it, or set its type to No Export")
+        if any(modifier.type == "ARMATURE" and modifier.show_viewport
+               for modifier in getattr(obj, "modifiers", ())):
+            problems.append(
+                f"{obj.name!r} is bent by an armature. A part is rigid in the "
+                f"game, so split it where it bends and parent the pieces to "
+                f"the bones")
+        if obj.type == "MESH" and not obj.data.polygons:
+            problems.append(f"{obj.name!r} has no faces. Use an empty for a "
+                            f"part that only moves others")
+    for owner in _animated_owners(parts):
+        if owner.animation_data.use_tweak_mode:
+            problems.append(f"{owner.name!r} is in tweak mode. Leave it in the "
+                            f"NLA editor first")
+    return problems
+
+
+def _animated_owners(parts):
+    """Return every animated object that can move a part, the parts included.
+
+    A part may be driven by a rig outside the collection. The rig's tracks have
+    to be switched with the parts' own, or the part would play one movement and
+    its rig another.
+    """
+    found = []
+    waiting = [obj for obj, _parent in parts]
+    seen = set()
+    while waiting:
+        obj = waiting.pop()
+        if obj is None or obj in seen:
+            continue
+        seen.add(obj)
+        if obj.animation_data is not None:
+            found.append(obj)
+        waiting.append(obj.parent)
+        constraints = list(obj.constraints)
+        for bone in (obj.pose.bones if obj.pose else ()):
+            constraints.extend(bone.constraints)
+        waiting.extend(getattr(constraint, "target", None)
+                       for constraint in constraints)
+        for curve in getattr(obj.animation_data, "drivers", ()):
+            waiting.extend(target.id for variable in curve.driver.variables
+                           for target in variable.targets
+                           if isinstance(target.id, bpy.types.Object))
+    return sorted(found, key=lambda obj: obj.name)
+
+
+def _action_key_times(action):
+    """Return every key time of an action, whatever Blender made it."""
+    curves = []
+    if hasattr(action, "fcurves"):
+        curves.extend(action.fcurves)
+    else:
+        for layer in action.layers:
+            for strip in layer.strips:
+                for bag in strip.channelbags:
+                    curves.extend(bag.fcurves)
+    return {point.co[0] for curve in curves for point in curve.keyframe_points}
+
+
+def _strip_key_times(strip):
+    """Return the scene frames at which a strip's own keys play."""
+    if strip.action is None or not strip.scale:
+        return set()
+    length = (strip.action_frame_end - strip.action_frame_start) * strip.scale
+    times = set()
+    for key in _action_key_times(strip.action):
+        inside = (key - strip.action_frame_start) * strip.scale
+        if strip.use_reverse:
+            inside = length - inside
+        for turn in range(int(strip.repeat) + 1):
+            time = strip.frame_start + turn * length + inside
+            if strip.frame_start <= time <= strip.frame_end:
+                times.add(time)
+    return times
+
+
+def collect_movements(context, parts, mode):
+    """Return the movements to export, in the order they are written.
+
+    Each is a dict: `track` (None when the scene is played as it is), `name`,
+    `number`, `sub_number`, `start`, `end` in frames and `key_times`.
+    """
+    scene = context.scene
+    owners = _animated_owners(parts)
+    tracks = {}
+    if mode == "NLA_TRACKS":
+        for owner in owners:
+            for track in owner.animation_data.nla_tracks:
+                if len(track.strips):
+                    tracks.setdefault(track.name, []).append(track)
+    if not tracks:
+        # Nothing on tracks: the scene is one movement, the one that plays now.
+        actions = [owner.animation_data.action for owner in owners
+                   if owner.animation_data.action is not None]
+        times = set().union(*(_action_key_times(action) for action in actions))
+        if mode == "NLA_TRACKS" and times:
+            start, end = min(times), max(times)
+        else:
+            start, end = scene.frame_start, scene.frame_end
+        return [{"track": None, "name": "seq0_sub0", "number": 0,
+                 "sub_number": 0, "start": start, "end": end,
+                 "key_times": times}]
+
+    taken = {(int(match[1]), int(match[2]))
+             for match in map(SEQUENCE_NAME.match, tracks) if match}
+    movements = []
+    free = 0
+    for name, group in tracks.items():
+        match = SEQUENCE_NAME.match(name)
+        if match:
+            number, sub_number = int(match[1]), int(match[2])
+        else:
+            while (free, 0) in taken:
+                free += 1
+            number, sub_number = free, 0
+            taken.add((number, sub_number))
+        strips = [strip for track in group for strip in track.strips]
+        movements.append({
+            "track": name, "name": name,
+            "number": number, "sub_number": sub_number,
+            "start": min(strip.frame_start for strip in strips),
+            "end": max(strip.frame_end for strip in strips),
+            "key_times": set().union(*map(_strip_key_times, strips))})
+    movements.sort(key=lambda entry: (entry["number"], entry["sub_number"]))
+    return movements
+
+
+def sample_times(movement):
+    """Return the frames to sample: every whole step, and every key's own time.
+
+    Keys between two frames are common, in the shipped files as much as after
+    stretching a strip. Whole frames alone cut the tip off such a swing.
+    """
+    start, end = movement["start"], movement["end"]
+    times = {start, end}
+    times.update(start + step for step in range(1, int(floor(end - start)) + 1))
+    times.update(time for time in movement["key_times"] if start < time < end)
+    kept = []
+    for time in sorted(times):
+        # A key typed on a frame can sit a rounding error beside it.
+        if not kept or time - kept[-1] > 0.001:
+            kept.append(time)
+    kept[-1] = max(kept[-1], end) if len(kept) > 1 else kept[-1]
+    return kept
+
+
+class _SceneState:
+    """Everything sampling changes in a scene, and the way back."""
+
+    def __init__(self, context, owners):
+        self.scene = context.scene
+        self.frame = (self.scene.frame_current, self.scene.frame_subframe)
+        self.saved = []
+        for owner in owners:
+            data = owner.animation_data
+            self.saved.append((owner, data.action,
+                               getattr(data, "action_slot", None), data.use_nla,
+                               [(track, track.mute, track.is_solo)
+                                for track in data.nla_tracks],
+                               _read_pose(owner)))
+
+    def rest(self):
+        """Put every animated object back where it stood before the export.
+
+        An object with no track for a movement would otherwise keep the pose the
+        movement before it left behind.
+        """
+        for owner, *_rest, pose in self.saved:
+            _write_pose(owner, pose)
+
+    def play_track(self, name):
+        """Leave only the tracks of this name running."""
+        for owner, _action, _slot, _nla, tracks, _pose in self.saved:
+            data = owner.animation_data
+            data.action = None
+            data.use_nla = True
+            for track, _mute, _solo in tracks:
+                track.is_solo = False
+                track.mute = track.name != name
+        self.rest()
+
+    def restore(self):
+        """Undo everything, so an export leaves no trace in the scene."""
+        for owner, action, slot, use_nla, tracks, _pose in self.saved:
+            data = owner.animation_data
+            for track, mute, solo in tracks:
+                track.mute = mute
+                if solo:
+                    track.is_solo = True
+            data.use_nla = use_nla
+            data.action = action
+            if slot is not None:
+                data.action_slot = slot
+        self.rest()
+        self.scene.frame_set(self.frame[0], subframe=self.frame[1])
+
+
+def _read_pose(obj):
+    """Return the values that place an object, and its bones if it has any."""
+    return ([(name, tuple(getattr(obj, name)))
+             for name in ("location", "rotation_euler", "rotation_quaternion",
+                          "rotation_axis_angle", "scale")],
+            [(bone.name, bone.matrix_basis.copy())
+             for bone in (obj.pose.bones if obj.pose else ())])
+
+
+def _write_pose(obj, pose):
+    """Set the values `_read_pose` returned."""
+    values, bones = pose
+    for name, value in values:
+        setattr(obj, name, value)
+    for name, matrix in bones:
+        obj.pose.bones[name].matrix_basis = matrix
+
+
+def _pose_now(context, parts):
+    """Return `{object: (location, rotation, scale, skewed)}` in world space."""
+    graph = context.evaluated_depsgraph_get()
+    poses = {}
+    for obj, _parent in parts:
+        world = obj.evaluated_get(graph).matrix_world
+        location, rotation, scale = world.decompose()
+        rebuilt = Matrix.LocRotScale(location, rotation, scale)
+        size = max(abs(value) for value in scale) or 1.0
+        skewed = any(abs(world[row][column] - rebuilt[row][column])
+                     > SIZE_TOLERANCE * size
+                     for row in range(3) for column in range(3))
+        poses[obj] = (location, rotation, scale, skewed)
+    return poses
+
+
+def _place_in_file(poses, obj, parent):
+    """Return `(position, orientation)` of a part as its keys hold them.
+
+    Only the first part is turned into the file's axes. A child's place and turn
+    are measured inside its parent, and those stay in the parts' own axes, which
+    the game uses where a part has a direction of its own: a muzzle, a camera.
+    """
+    location, rotation, _scale, _skewed = poses[obj]
+    if parent is None:
+        return _root_in_file(location, rotation)
+    parent_location, parent_rotation = poses[parent][:2]
+    # The parent's size is left out on purpose. The vertices already have it, and
+    # so has the distance measured here: the game never scales a part.
+    back = parent_rotation.inverted()
+    place = back @ (location - parent_location)
+    turn = back @ rotation
+    return tuple(value * 1000.0 for value in place), \
+        (turn.x, turn.y, turn.z, turn.w)
+
+
+def _root_in_file(location, rotation):
+    """Return a world place and turn in millimetres and in the file's axes."""
+    x, y, z, w = AXIS_TURN
+    turn = Quaternion((w, x, y, z)) @ rotation
+    place = blender_to_rif_axis(*location)
+    return tuple(value * 1000.0 for value in place), \
+        (turn.x, turn.y, turn.z, turn.w)
+
+
+def bake_hierarchy(context, collection, mode="NLA_TRACKS", loop="AUTO",
+                   optimize=True):
+    """Return `(parts, sequences, notes, problems)` for the chunk builder.
+
+    `notes` says in one line per movement what was written. `problems` is what
+    the file will not show as the scene does. Raises ValueError when the
+    collection cannot become a hierarchy at all.
+    """
+    context.view_layer.update()
+    pairs = hierarchy_parts(collection)
+    refused = _hierarchy_part_problems(context, collection, pairs)
+    if refused:
+        raise ValueError(". ".join(refused))
+    movements = collect_movements(context, pairs, mode)
+    rate = context.scene.render.fps / context.scene.render.fps_base
+
+    problems = []
+    sequences = []
+    standing = _pose_now(context, pairs)
+    state = _SceneState(context, _animated_owners(pairs))
+    try:
+        for movement in movements:
+            name = movement["name"]
+            time_ms = int(round(
+                (movement["end"] - movement["start"]) / rate * 1000.0))
+            if time_ms > MAX_SEQUENCE_MS:
+                raise ValueError(
+                    f"{name!r} lasts {time_ms / 1000.0:.1f} seconds, and a "
+                    f"movement can last {MAX_SEQUENCE_MS / 1000.0:.1f} at most")
+            if not name.isascii():
+                raise ValueError(f"{name!r} has a letter the file cannot hold. "
+                                 f"Use plain English letters and digits")
+            if movement["track"] is not None:
+                state.play_track(movement["track"])
+            samples = _sample_movement(context, pairs, movement, standing,
+                                       problems)
+            circle = all(map(keyframes.returns_to_start, samples.values()))
+            goes_round = loop == "ALWAYS" or (loop == "AUTO" and circle)
+            if goes_round and not circle:
+                problems.append(
+                    f"{name!r} goes round but does not end as it begins, so "
+                    f"the game slides from its last key to its first")
+            frames = {
+                part: keyframes.frames_from_samples(entries, goes_round,
+                                                    optimize)
+                for part, entries in samples.items()}
+            sequences.append({
+                "name": name, "number": movement["number"],
+                "sub_number": movement["sub_number"], "time_ms": time_ms,
+                "goes_round": goes_round, "frames": frames})
+    finally:
+        state.restore()
+
+    notes = [
+        f"{entry['name']}: number {entry['number']}, {entry['sub_number']}, "
+        f"{entry['time_ms'] / 1000.0:.2f} s, "
+        f"{sum(map(len, entry['frames'].values()))} keys, "
+        + ("goes round" if entry["goes_round"] else "holds its last pose")
+        for entry in sequences]
+    parts = []
+    for obj, parent in pairs:
+        location, rotation, scale, _skewed = standing[obj]
+        place, turn = _root_in_file(location, rotation)
+        parts.append({
+            "name": part_name(obj),
+            "parent": part_name(parent) if parent is not None else None,
+            "mesh": obj.data if obj.type == "MESH" else None,
+            "scale": tuple(scale),
+            "location": tuple(int(round(value)) for value in place),
+            "orientation": turn})
+    return parts, sequences, notes, problems
+
+
+def _sample_movement(context, pairs, movement, standing, problems):
+    """Play one movement; return `{part name: samples}` for `keyframes`."""
+    scene = context.scene
+    start, end = movement["start"], movement["end"]
+    samples = {part_name(obj): [] for obj, _parent in pairs}
+    resized, skewed, spun = set(), set(), set()
+    for time in sample_times(movement):
+        whole = floor(time)
+        scene.frame_set(int(whole), subframe=time - whole)
+        poses = _pose_now(context, pairs)
+        when = (time - start) / (end - start) if end > start else 0.0
+        for obj, parent in pairs:
+            place, turn = _place_in_file(poses, obj, parent)
+            entries = samples[part_name(obj)]
+            if entries:
+                before = entries[-1][2]
+                if keyframes.turn_between(before, turn) > WIDEST_TURN_DEG:
+                    spun.add(obj.name)
+                if sum(a * b for a, b in zip(before, turn)) < 0.0:
+                    # The same turn with the sign of the one before it. The game
+                    # does not care, but a reader that blends the four numbers
+                    # one by one would go the long way round.
+                    turn = tuple(-value for value in turn)
+            entries.append((when, place, turn))
+            _location, _rotation, scale, is_skewed = poses[obj]
+            if any(abs(now - then) > SIZE_TOLERANCE * max(abs(then), 1.0)
+                   for now, then in zip(scale, standing[obj][2])):
+                resized.add(obj.name)
+            if is_skewed:
+                skewed.add(obj.name)
+    name = movement["name"]
+    problems.extend(
+        f"{part!r} changes size in {name!r}. A part keeps one size in the "
+        f"game, the one it has now" for part in sorted(resized))
+    problems.extend(
+        f"{part!r} is skewed in {name!r} by a parent of uneven size. Apply the "
+        f"parent's scale" for part in sorted(skewed))
+    problems.extend(
+        f"{part!r} turns about half a circle between two frames of {name!r}, "
+        f"and the game takes the short way. Slow it down"
+        for part in sorted(spun))
+    if movement["track"] is not None:
+        for obj, _parent in pairs:
+            tracks = getattr(obj.animation_data, "nla_tracks", ())
+            if len(tracks) and movement["track"] not in {
+                    track.name for track in tracks}:
+                problems.append(
+                    f"{obj.name!r} has no track named {name!r}, so it stands "
+                    f"still in that movement where it stands now")
+    return samples
