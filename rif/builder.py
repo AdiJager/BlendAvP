@@ -590,12 +590,17 @@ def build_rif_level(objects, level_name, texture_paths=None, texture_sizes=None,
         module_bounds.append(modules.box_of(points))
 
         # The same numbers in the frame the entry point algorithm wants: local
-        # points plus a place, the way the file stores them.
+        # points plus a place, the way the file stores them. The place in the
+        # file is the middle of the mesh (`origin_offset`), which can be far from
+        # the object's own origin.
+        bound = module_bounds[-1]
+        place = tuple((bound[0][axis] + bound[1][axis]) // 2
+                      for axis in range(3))
         local_points = []
         for world_point in points:
-            local_points.extend((world_point[0] - world_origin[0],
-                                 world_point[1] - world_origin[1],
-                                 world_point[2] - world_origin[2]))
+            local_points.extend((world_point[0] - place[0],
+                                 world_point[1] - place[1],
+                                 world_point[2] - place[2]))
         corners = []
         normal_y = []
         for polygon in obj.data.polygons:
@@ -608,12 +613,11 @@ def build_rif_level(objects, level_name, texture_paths=None, texture_sizes=None,
                 normal = matrix_rotation @ normal
             _nx, ny, _nz = blender_to_rif_axis(normal.x, normal.y, normal.z)
             normal_y.append(ny)
-        bound = module_bounds[-1]
         entry_modules.append(EntryModule(
-            place=world_origin,
-            min_extent=tuple(bound[0][axis] - world_origin[axis]
+            place=place,
+            min_extent=tuple(bound[0][axis] - place[axis]
                              for axis in range(3)),
-            max_extent=tuple(bound[1][axis] - world_origin[axis]
+            max_extent=tuple(bound[1][axis] - place[axis]
                              for axis in range(3)),
             points=local_points,
             polygon_corners=corners,

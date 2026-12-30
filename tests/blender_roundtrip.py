@@ -3990,6 +3990,34 @@ def test_adjmdlep_links_modules_that_share_a_wall():
 
 
 @test
+def test_a_creature_arrives_in_a_module_far_from_its_own_origin():
+    """The arrival is right wherever the mesh stands from its object's origin.
+
+    Does what the loader does (`Projload.cpp:2423`: point minus the module's
+    place) and what a creature does with the result (plus the place again), for
+    a shaft modelled 137 m away from its origin beside an ordinary room.
+    """
+    for middle, away in (((100.0, 0.0, 0.0), 137.0), ((100.0, 0.0, 0.0), 0.0),
+                         ((0.0, 0.0, 0.0), 137.0)):
+        room, shaft = _cubes_at([(middle[0] - 1.0, 0.0, 0.0),
+                                 (middle[0] - away, 0.0, 0.0)])
+        for vertex in shaft.data.vertices:
+            vertex.co.x += away
+        bpy.context.view_layer.update()
+        data = build_rif_level([room, shaft], "lvl")
+        places = [struct.unpack_from("<3i", payload, 20)
+                  for payload in _all_chunk_payloads(data, "OBJHEAD1")]
+        (peer, _flags, point), = _adjmdlep_entries(data)[0]
+        loaded = [p - q for p, q in zip(point, places[peer])]
+        arrival = [p + q for p, q in zip(loaded, places[peer])]
+        # 100 mm past the wall between them, as for any other module.
+        wanted = middle[0] * 1000 - 400
+        print(f"    module at {middle[0]:.0f} m, mesh {away:.0f} m from its "
+              f"origin: arrives at x = {arrival[0]}")
+        assert arrival == [wanted, 0, 0], (middle, away, arrival)
+
+
+@test
 def test_a_way_straight_up_is_for_aliens_only():
     """Modules above each other get flag 0x8, modules side by side do not.
 
