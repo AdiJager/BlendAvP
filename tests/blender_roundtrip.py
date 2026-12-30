@@ -3972,7 +3972,9 @@ def test_adjmdlep_links_modules_that_share_a_wall():
         peers = [peer for peer, _flags, _point in listed]
         other = 1 - index
         assert other in peers, f"module {index} did not link to {other}: {listed}"
-    # The point is relative to the PEER's origin and must land INSIDE the peer.
+    # The point is a place in the world and must land INSIDE the peer. The loader
+    # subtracts the peer's position from it (`Projload.cpp:2423`), so writing it
+    # already relative takes that away twice.
     # Two unit cubes centred 1 m apart abut at x = 500 mm, and a point exactly
     # on that plane is in the wall: an NPC sent there walks into masonry and
     # stops, which is what happened before the clamp existed.
@@ -3983,11 +3985,8 @@ def test_adjmdlep_links_modules_that_share_a_wall():
     # margin is IntEng's: step 7 of `FUN_00402ae0` puts the coordinate 100 beyond
     # the main module's innermost point on the side the peer lies, and that value
     # is what 95 % of the stock entry points agree with.
-    assert point == (-400, 0, 0), f"arrival should clear the wall: {point}"
-    peer_origin = (1000, 0, 0)
-    absolute = tuple(peer_origin[axis] + point[axis] for axis in range(3))
-    assert absolute == (600, 0, 0), absolute  # cube B spans 500..1500 mm in x
-    print(f"    przybycie do B: {absolute} mm (wewnatrz bryly B)")
+    assert point == (600, 0, 0), point  # cube B spans 500..1500 mm in x
+    print(f"    przybycie do B: {point} mm (wewnatrz bryly B)")
 
 
 @test
