@@ -7644,6 +7644,46 @@ def test_a_mark_goes_on_kept_keys_too():
 
 
 @test
+def test_one_key_for_one_pose_stays_one_key():
+    """A part with a single key in the file gets a single key for its new pose."""
+    module = load_package_module("rif.model_file")
+    keyframes = load_package_module("rif.keyframes")
+    collection, _lower, before = _marked_sticks()
+    model = module.ModelFile(before, collection.name)
+    at, sequences = model.keys["upper"]
+    number, sub_number, time_ms, frames = sequences[1]
+    turn, place = frames[0][:2]
+    # As in a shipped file: the part stands still through this movement.
+    model.keys["upper"] = (at, [sequences[0],
+                                (number, sub_number, time_ms,
+                                 [(turn, place, 0, 0)])])
+    lower = model.keys["lower"][1][1]
+    turned = (0.0, 0.6, 0.0, 0.8)
+    entry = {"name": "seq1_sub0", "number": 1, "sub_number": 0,
+             "time_ms": time_ms, "goes_round": False,
+             # What a still part gives when played to its end: one pose twice.
+             "frames": {"upper": [(turned, place, 0, 0),
+                                  (turned, place, 65530, 0)],
+                        "lower": list(lower[3])},
+             "samples": {"upper": [(0.0, place, turned), (1.0, place, turned)],
+                         "lower": [(moment, place_, turn_) for moment,
+                                   (turn_, place_, _s, _f) in zip(
+                                       keyframes.key_moments(lower[3]),
+                                       lower[3])]}}
+    after, _notes, problems = model.replace([entry], dict(model.parents))
+    assert not problems, problems
+    new = _hierarchy_keys(after)["upper"][1][3]
+    assert len(new) == 1 and new[0][2:] == (0, 0), new
+    assert _close(new[0][0], turned), new
+    # A part that really moves keeps every key it is given.
+    moved = [(turned, place, 0, 0), (turn, place, 65530, 0)]
+    entry["frames"]["upper"] = moved
+    entry["samples"]["upper"] = [(0.0, place, turned), (1.0, place, turn)]
+    after, _notes, _problems = model.replace([entry], dict(model.parents))
+    assert len(_hierarchy_keys(after)["upper"][1][3]) == 2
+
+
+@test
 def test_a_carried_mark_stands_on_the_pose_of_its_moment():
     """A mark between two new keys gets a key, and the movement stays."""
     module = load_package_module("rif.model_file")

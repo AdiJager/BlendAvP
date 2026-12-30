@@ -186,8 +186,8 @@ class ModelFile:
                     if name in parents and not (same_end and drawn_from(
                             entry["samples"][name], old)):
                         as_it_was = False
-                        frames = carry_marks(old, entry["frames"][name],
-                                             entry["goes_round"])
+                        frames = carry_marks(old, _as_many_keys(
+                            old, entry["frames"][name]), entry["goes_round"])
                     elif name in parents:
                         # The part moves as it did, and keeps its keys. Marks
                         # set in the scene are put on them all the same.
@@ -208,6 +208,22 @@ class ModelFile:
         body = _copy_with(self.data, 12, len(self.data), edits)
         return (b"REBINFF2" + struct.pack("<I", 12 + len(body)) + body,
                 notes, problems)
+
+
+def _as_many_keys(old, new):
+    """Return the new frames, as one key where the file had one for one pose.
+
+    A part that stands still through a movement has a single key in the file.
+    Opened, it has a length like the rest, and played to its end it gives the
+    same pose twice: at the start, and held at the end. The game shows the same
+    with one key, so one is written, as it was.
+    """
+    if len(old) != 1 or len(new) < 2 or any(frame[3] for frame in new):
+        return new
+    turn, place = new[0][:2]
+    if any(frame[:2] != (turn, place) for frame in new):
+        return new
+    return [(turn, place, 0, 0)]
 
 
 def carry_marks(old, new, goes_round):
