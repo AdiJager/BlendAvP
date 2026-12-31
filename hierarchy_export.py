@@ -28,6 +28,12 @@ PART_NAME_PROP = "avp_tag"
 # How the community importer names the track of a movement.
 SEQUENCE_NAME = re.compile(r"seq(\d+)_sub(\d+)$")
 
+# What the community importer keeps on the actions of a movement it opened from
+# a file: its length there in milliseconds, and whether it goes round or holds
+# its last pose.
+LENGTH_PROP = "avp_sequence_time"
+LOOPS_PROP = "avp_sequence_loops"
+
 # A custom property at the end of an animation path. A quote inside its name has a
 # backslash before it.
 CUSTOM_PROPERTY = re.compile(r'\[("(?:[^"\\]|\\.)*")\]$')
@@ -288,11 +294,52 @@ def _strip_key_times(strip):
     return times
 
 
+def _kept(name, actions, prop):
+    """Return what the actions of one movement keep under `prop`, or None.
+
+    Every part has an action of its own, and the importer writes the same value
+    on each. Changed on one of them alone, the movement has two answers and the
+    file has room for one, so that is refused with both actions named.
+    """
+    said = {}
+    for action in actions:
+        if action is not None and prop in action:
+            try:
+                value = int(action[prop])
+            except (TypeError, ValueError) as error:
+                raise ValueError(f"{prop} on {action.name!r} is not a whole "
+                                 f"number") from error
+            said.setdefault(value, action.name)
+    if len(said) > 1:
+        (first, one), (second, other) = sorted(said.items())[:2]
+        raise ValueError(
+            f"{name!r} has two values of {prop}: {first} on {one!r} and "
+            f"{second} on {other!r}. Give every action of it the same one")
+    return next(iter(said), None)
+
+
+def length_ms(movement, rate):
+    """Return the length a movement is written with, in milliseconds.
+
+    A movement opened from a file keeps the length it had there, 0 included.
+    Half of the game's own movements have 0, and the game plays those in one
+    second (`HModel.c`, `InitHModelSequence`). What plays in Blender cannot
+    stand in for it: a movement of a single pose plays one frame there, and
+    would be written a sixtieth of a second long. A new movement lasts as long
+    as it plays at `rate` frames a second.
+    """
+    if movement["length"] is not None:
+        return movement["length"]
+    return int(round((movement["end"] - movement["start"]) / rate * 1000.0))
+
+
 def collect_movements(context, parts, mode):
     """Return the movements to export, in the order they are written.
 
     Each is a dict: `track` (None when the scene is played as it is), `name`,
-    `number`, `sub_number`, `start`, `end` in frames and `key_times`.
+    `number`, `sub_number`, `start`, `end` in frames and `key_times`. `length`
+    and `loops` are what the file of an opened movement said, see `LENGTH_PROP`;
+    both are None for a movement made in Blender.
     """
     scene = context.scene
     owners = _animated_owners(parts)
@@ -313,7 +360,9 @@ def collect_movements(context, parts, mode):
             start, end = scene.frame_start, scene.frame_end
         return [{"track": None, "name": "seq0_sub0", "number": 0,
                  "sub_number": 0, "start": start, "end": end,
-                 "key_times": times}]
+                 "key_times": times,
+                 "length": _kept("seq0_sub0", actions, LENGTH_PROP),
+                 "loops": _kept("seq0_sub0", actions, LOOPS_PROP)}]
 
     taken = {(int(match[1]), int(match[2]))
              for match in map(SEQUENCE_NAME.match, tracks) if match}
@@ -334,12 +383,16 @@ def collect_movements(context, parts, mode):
             raise ValueError(f"The tracks {other!r} and {name!r} are both "
                              f"sequence {number}, {sub_number}. Rename one")
         strips = [strip for track in group for strip in track.strips]
+        actions = [strip.action for strip in strips]
+        loops = _kept(name, actions, LOOPS_PROP)
         movements.append({
             "track": name, "name": name,
             "number": number, "sub_number": sub_number,
             "start": min(strip.frame_start for strip in strips),
             "end": max(strip.frame_end for strip in strips),
-            "key_times": set().union(*map(_strip_key_times, strips))})
+            "key_times": set().union(*map(_strip_key_times, strips)),
+            "length": _kept(name, actions, LENGTH_PROP),
+            "loops": None if loops is None else bool(loops)})
     movements.sort(key=lambda entry: (entry["number"], entry["sub_number"]))
     return movements
 
@@ -540,8 +593,11 @@ def bake_hierarchy(context, collection, mode="NLA_TRACKS", loop="AUTO",
     try:
         for movement in movements:
             name = movement["name"]
-            time_ms = int(round(
-                (movement["end"] - movement["start"]) / rate * 1000.0))
+            time_ms = length_ms(movement, rate)
+            if time_ms < 0:
+                raise ValueError(f"{name!r} has a length of {time_ms} ms in "
+                                 f"{LENGTH_PROP}, and a length cannot be "
+                                 f"less than 0")
             if time_ms > MAX_SEQUENCE_MS:
                 raise ValueError(
                     f"{name!r} lasts {time_ms / 1000.0:.1f} seconds, and a "
@@ -554,27 +610,46 @@ def bake_hierarchy(context, collection, mode="NLA_TRACKS", loop="AUTO",
             samples = _sample_movement(context, pairs, movement, standing,
                                        problems)
             circle = all(map(keyframes.returns_to_start, samples.values()))
-            goes_round = loop == "ALWAYS" or (loop == "AUTO" and circle)
+            # An opened movement goes round or holds as its file said. The Loop
+            # setting is one answer for the whole model, and a creature has
+            # thirty movements with an answer each.
+            if movement["loops"] is None:
+                goes_round = loop == "ALWAYS" or (loop == "AUTO" and circle)
+            else:
+                goes_round = movement["loops"]
+            problems.extend(_length_not_as_played(movement, time_ms, rate))
+            opened = (movement["length"] is not None
+                      or movement["loops"] is not None)
+            # An opened movement in which nothing moves is a single pose. The
+            # game's files give such a movement one key a part (63 of their
+            # 1,011 movements), so it is written that way, not as two keys
+            # that hold the pose.
+            one_pose = opened and all(
+                map(keyframes.stands_still, samples.values()))
             if goes_round and not circle:
                 problems.append(
                     f"{name!r} goes round but does not end as it begins, so "
                     f"the game slides from its last key to its first")
             frames = {
-                part: keyframes.frames_from_samples(entries, goes_round,
-                                                    optimize)
+                part: keyframes.frames_from_samples(
+                    entries[:1] if one_pose else entries, goes_round, optimize)
                 for part, entries in samples.items()}
             sequences.append({
                 "name": name, "number": movement["number"],
                 "sub_number": movement["sub_number"], "time_ms": time_ms,
-                "goes_round": goes_round, "frames": frames})
+                "goes_round": goes_round, "frames": frames,
+                "opened": opened, "one_pose": one_pose})
     finally:
         state.restore()
 
     notes = [
         f"{entry['name']}: number {entry['number']}, {entry['sub_number']}, "
-        f"{entry['time_ms'] / 1000.0:.2f} s, "
-        f"{sum(map(len, entry['frames'].values()))} keys, "
-        + ("goes round" if entry["goes_round"] else "holds its last pose")
+        + (f"{entry['time_ms'] / 1000.0:.2f} s, " if entry["time_ms"]
+           else "length 0 (one second in the game), ")
+        + f"{sum(map(len, entry['frames'].values()))} keys, "
+        + ("one pose" if entry["one_pose"]
+           else "goes round" if entry["goes_round"] else "holds its last pose")
+        + (", as its file had it" if entry["opened"] else "")
         for entry in sequences]
     parts = []
     for obj, parent in pairs:
@@ -588,6 +663,29 @@ def bake_hierarchy(context, collection, mode="NLA_TRACKS", loop="AUTO",
             "location": tuple(int(round(value)) for value in place),
             "orientation": turn})
     return parts, sequences, notes, problems
+
+
+def _length_not_as_played(movement, time_ms, rate):
+    """Name an opened movement that plays longer or shorter than it is written.
+
+    Stretching its strip changes how it plays in Blender and not the number its
+    file had, which is the one that is written. Said, so that nobody waits for a
+    change in the game that will not come.
+    """
+    if movement["length"] is None:
+        return []
+    plays = (movement["end"] - movement["start"]) / rate * 1000.0
+    frame = 1000.0 / rate + 1.0
+    # The importer shows a length of 0 as one second, and as one frame when the
+    # movement is a single pose.
+    if abs(plays - (time_ms or 1000)) <= frame or (not time_ms
+                                                    and plays <= frame):
+        return []
+    written = (f"{time_ms / 1000.0:.2f} s long" if time_ms
+               else "with length 0, which the game plays in one second")
+    return [f"{movement['name']!r} plays {plays / 1000.0:.2f} s here and is "
+            f"written {written}, as {LENGTH_PROP} on its actions says. Change "
+            f"that number to change it in the game"]
 
 
 def _sample_movement(context, pairs, movement, standing, problems):

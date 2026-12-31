@@ -305,6 +305,95 @@ def test_hierarchy_tracks_are_sequences():
     assert len(problems) == 1 and "'lower'" in problems[0], problems
 
 
+def _opened_track(obj, name, keys, length, loops):
+    """Put keys on a track of their own, marked as the importer marks them."""
+    _key_part(obj, "rotation_euler", keys)
+    action = obj.animation_data.action
+    obj.animation_data.action = None
+    track = obj.animation_data.nla_tracks.new()
+    track.name = name
+    track.strips.new(name, 1, action)
+    obj.rotation_euler = (0, 0, 0)
+    if length is not None:
+        action["avp_sequence_time"] = length
+        action["avp_sequence_loops"] = loops
+    return action
+
+
+@test
+def test_hierarchy_opened_movement_keeps_its_length_and_loop():
+    """What the importer kept of a movement is written; Loop is for new ones."""
+    there_and_back = [(1, (0, 0, 0)), (13, (0.5, 0, 0)), (25, (0, 0, 0))]
+    one_way = [(1, (0, 0, 0)), (25, (0.5, 0, 0))]
+    for loop in ("ALWAYS", "NEVER"):
+        collection, upper, lower = _two_sticks()
+        for obj in (upper, lower):
+            # Ends as it began and was a second long, but its file said: holds,
+            # length 0.
+            _opened_track(obj, "seq3_sub0", there_and_back, 0, False)
+            # Plays a second here, and its file said 1.8 s and goes round.
+            _opened_track(obj, "seq3_sub1", one_way, 1800, True)
+            # One pose, which plays a single frame here.
+            _opened_track(obj, "seq3_sub2", [(1, (0.2, 0, 0))], 0, False)
+            # Made in Blender: nothing kept.
+            _opened_track(obj, "seq3_sub3", there_and_back, None, None)
+        data, notes, problems = _bake_file(collection, loop=loop)
+        held, round_, pose, new = _hierarchy_keys(data)["upper"]
+        assert [entry[2] for entry in (held, round_, pose)] == [0, 1800, 0], (
+            held[2], round_[2], pose[2])
+        assert held[3][-1][2] == 65530, held[3][-1]
+        assert round_[3][-1][2] < 65530, round_[3][-1]
+        # A single pose is one key a part, as in the game's files.
+        assert len(pose[3]) == 1, pose[3]
+        assert len(_hierarchy_keys(data)["lower"][2][3]) == 1
+        assert notes[2].endswith("one pose, as its file had it"), notes[2]
+        assert new[2] == 1000, new[2]
+        assert (new[3][-1][2] < 65530) == (loop == "ALWAYS"), (loop, new[3][-1])
+        assert "length 0 (one second in the game)" in notes[0], notes[0]
+        assert notes[0].endswith(
+            "holds its last pose, as its file had it"), notes[0]
+        assert notes[1].endswith("goes round, as its file had it"), notes[1]
+        assert "as its file had it" not in notes[3], notes[3]
+        # The stretched one is named, and so is the one told to go round that
+        # does not end as it begins. The single pose and the length 0 are not.
+        assert len(problems) == 2, problems
+        assert any("'seq3_sub1' goes round but does not end" in problem
+                   for problem in problems), problems
+        assert any("'seq3_sub1' plays 1.00 s here and is written 1.80 s long"
+                   in problem for problem in problems), problems
+
+
+@test
+def test_hierarchy_refuses_two_answers_for_one_movement():
+    """A kept value changed on one part's action alone is named, not picked."""
+    module = _hierarchy_export()
+    keys = [(1, (0, 0, 0)), (25, (0.5, 0, 0))]
+    for prop, other, said in (
+            ("avp_sequence_loops", True, "two values of avp_sequence_loops"),
+            ("avp_sequence_time", 900, "two values of avp_sequence_time"),
+            ("avp_sequence_time", "soon", "is not a whole number")):
+        collection, upper, lower = _two_sticks()
+        _opened_track(upper, "seq3_sub0", keys, 1000, False)
+        changed = _opened_track(lower, "seq3_sub0", keys, 1000, False)
+        changed[prop] = other
+        try:
+            module.bake_hierarchy(bpy.context, collection)
+        except ValueError as refused:
+            assert said in str(refused), refused
+            assert repr(changed.name) in str(refused), refused
+        else:
+            raise AssertionError(f"{prop} = {other!r} was written")
+    collection, upper, lower = _two_sticks()
+    for obj in (upper, lower):
+        _opened_track(obj, "seq3_sub0", keys, -5, False)
+    try:
+        module.bake_hierarchy(bpy.context, collection)
+    except ValueError as refused:
+        assert "a length cannot be less than 0" in str(refused), refused
+    else:
+        raise AssertionError("a length of -5 ms was written")
+
+
 @test
 @_cases
 def test_hierarchy_turn_keeps_its_way():
