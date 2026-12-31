@@ -719,7 +719,8 @@ def _note(entry):
     if not entry["time_ms"]:
         length += " (one second, unless the game sets its own)"
     if entry["file_ms"] is not None:
-        length += f" as it plays here (its file had {seconds(entry['file_ms'])})"
+        had = seconds(entry["file_ms"])
+        length += f" as it plays here (its file had {had})"
     way = ("one pose" if entry["one_pose"]
            else "loops" if entry["goes_round"] else "holds its last pose")
     if entry["opened"]:
