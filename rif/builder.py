@@ -365,7 +365,7 @@ def build_rif_multi(objects, hierarchy=None, visibility=None,
     return GodFatherChunk(children).serialize()
 
 
-def _written_as_placed(obj):
+def written_as_placed(obj):
     """True when an object is written as a placed object and not as a module.
 
     The one place this is decided. `Projload.cpp:2078` sends an object down
@@ -609,7 +609,7 @@ def build_rif_level(objects, level_name, texture_paths=None, texture_sizes=None,
         # box touches a room is no room to walk into, so it gets no box here
         # and with that no entry point in the room's list. The loader skips an
         # entry that names no module anyway (`Projload.cpp:2425-2427`).
-        module_bounds.append(None if _written_as_placed(obj) else box)
+        module_bounds.append(None if written_as_placed(obj) else box)
 
         # The same numbers in the frame the entry point algorithm wants: local
         # points plus a place, the way the file stores them. The place in the
@@ -679,11 +679,16 @@ def build_rif_level(objects, level_name, texture_paths=None, texture_sizes=None,
     # parent and its children (see `modules.linked_modules`). `hierarchy` maps
     # object NAME to parent NAME because that is what the writer needs for
     # OBJHIERD; indices are what the module graph needs.
-    name_to_index = {obj.name: i for i, obj in enumerate(objects)}
+    # Only a module is found by its name here, and only a module has a parent,
+    # so a module's list of drawn modules holds modules only: a placed object
+    # is not found as a name in a list, as a parent, or as a child.
+    name_to_index = {obj.name: i for i, obj in enumerate(objects)
+                     if not written_as_placed(obj)}
     parents = []
     for obj in objects:
         parent_name = (hierarchy or {}).get(obj.name)
-        parents.append(name_to_index.get(parent_name))
+        parents.append(None if written_as_placed(obj)
+                       else name_to_index.get(parent_name))
 
     shapes = []
     objs = []
@@ -698,7 +703,7 @@ def build_rif_level(objects, level_name, texture_paths=None, texture_sizes=None,
         # sends an object down `deal_with_placed_object` or
         # `deal_with_module_object`, and a placed object's orientation comes
         # from `OBJHEAD1`, not from its vertices.
-        as_placed = _written_as_placed(obj)
+        as_placed = written_as_placed(obj)
         shape = _build_shape_chunk(
             obj.data, obj.name, file_id, slot_bitmaps,
             shape_flags=shape_flags,
