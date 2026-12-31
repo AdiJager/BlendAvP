@@ -449,6 +449,45 @@ def collect_movements(context, parts, mode):
     return movements
 
 
+def export_summary(context, collection, mode="NLA_TRACKS"):
+    """Return what an export of this collection would write, for the panel.
+
+    `(model name, number of parts, rows)`. A row is `(name, milliseconds,
+    goes_round)` for one movement, in the order they are written.
+    `milliseconds` is the length that is written, from `length_ms`: 0 leaves
+    the length to the game. `goes_round` is True or False for a movement
+    opened from a file, which is written as its file had it, and None for a
+    new one, where the Loop setting decides at export.
+
+    Both come from `collect_movements`, as they do for the export itself, so
+    the panel cannot say something other than what is written. Nothing is
+    played or baked: only the tracks are read, so this is quick enough to run
+    when the export window opens. Raises ValueError with the reason when the
+    collection cannot become a hierarchy or its movements cannot be listed,
+    which is when the export refuses it too.
+    """
+    pairs = _parts_or_refusal(context, collection)
+    rate = context.scene.render.fps / context.scene.render.fps_base
+    rows = [(movement["name"], length_ms(movement, rate), movement["loops"])
+            for movement in collect_movements(context, pairs, mode)]
+    return collection.name, len(pairs), rows
+
+
+def _parts_or_refusal(context, collection):
+    """Return the parts of a collection as `hierarchy_parts` gives them.
+
+    Raises ValueError with every reason when the collection cannot become a
+    hierarchy the game loads. The export and the summary in its window both
+    come through here, so the window lists nothing the export would refuse.
+    """
+    context.view_layer.update()
+    pairs = hierarchy_parts(collection)
+    refused = _hierarchy_part_problems(context, collection, pairs)
+    if refused:
+        raise ValueError(". ".join(refused))
+    return pairs
+
+
 def sample_times(movement):
     """Return the frames to sample: every whole step, and every key's own time.
 
@@ -627,11 +666,7 @@ def bake_hierarchy(context, collection, mode="NLA_TRACKS", loop="AUTO",
     the file will not show as the scene does. Raises ValueError when the
     collection cannot become a hierarchy at all.
     """
-    context.view_layer.update()
-    pairs = hierarchy_parts(collection)
-    refused = _hierarchy_part_problems(context, collection, pairs)
-    if refused:
-        raise ValueError(". ".join(refused))
+    pairs = _parts_or_refusal(context, collection)
     movements = collect_movements(context, pairs, mode)
     rate = context.scene.render.fps / context.scene.render.fps_base
 

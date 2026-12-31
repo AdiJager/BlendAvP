@@ -17,7 +17,7 @@ import bpy
 
 from blender_roundtrip import (
     PACKAGE_NAME, SkipTest, _all_chunk_payloads, _chunk_payload, _clear_scene,
-    _walk_chunks, load_operators, load_package_module, test)
+    _RecordingLayout, _walk_chunks, load_operators, load_package_module, test)
 
 
 def _hierarchy_export():
@@ -824,6 +824,215 @@ def test_hierarchy_refuses_what_the_game_cannot_load():
     assert "cannot hold" in refusal(collection)
     empty = bpy.data.collections.new("nothing")
     assert "nothing to export" in refusal(empty)
+
+
+@test
+def test_hierarchy_summary_tells_what_will_be_written():
+    """The export window names the model, counts its parts and lists each
+    sequence with its length, and plays nothing to find out."""
+    module = _hierarchy_export()
+    collection, upper, lower = _two_sticks("sticks")
+    for obj, name, last in ((upper, "seq3_sub1", 13), (lower, "seq0_sub0", 25)):
+        _key_part(obj, "rotation_euler", [(1, (0, 0, 0)), (last, (0.5, 0, 0))])
+        action = obj.animation_data.action
+        obj.animation_data.action = None
+        track = obj.animation_data.nla_tracks.new()
+        track.name = name
+        track.strips.new(name, 1, action)
+        obj.rotation_euler = (0, 0, 0)
+    bpy.context.scene.frame_set(7)
+    name, parts, rows = module.export_summary(bpy.context, collection)
+    assert (name, parts) == ("sticks", 2), (name, parts)
+    # 24 frames a second: 24 frames last one second, 12 half of one, said in
+    # milliseconds. Whether a new sequence goes round is for the Loop setting,
+    # so it is not said here.
+    assert rows == [("seq0_sub0", 1000, None), ("seq3_sub1", 500, None)], rows
+    assert bpy.context.scene.frame_current == 7
+
+    # The window keeps both readings, so its list follows Animation Mode: each
+    # track as a sequence, or the playback range as one.
+    from types import SimpleNamespace
+
+    class Rows(list):
+        """Stand-in for the window's list of lines."""
+
+        def add(self):
+            """Add an empty line and return it, as Blender's list does."""
+            self.append(SimpleNamespace())
+            return self[-1]
+
+    scene = bpy.context.scene
+    scene.frame_start, scene.frame_end = 1, 37
+    window = SimpleNamespace(track_sequences=Rows([0]), scene_sequences=Rows())
+    context = SimpleNamespace(scene=scene, collection=collection,
+                              view_layer=bpy.context.view_layer)
+    load_operators().RIF_OT_export_hierarchy._read_summary(window, context)
+    assert window._summary == {"NLA_TRACKS": ("sticks", 2),
+                               "SCENE": ("sticks", 2)}, window._summary
+    assert [(row.name, row.length_ms, row.goes_round)
+            for row in window.track_sequences] == [
+        ("seq0_sub0", 1000, -1), ("seq3_sub1", 500, -1)], window.track_sequences
+    assert [(row.name, row.length_ms, row.goes_round)
+            for row in window.scene_sequences] == [
+        ("seq0_sub0", 1500, -1)], window.scene_sequences
+
+    # A model opened from a file keeps what its file said on every action:
+    # the length in milliseconds, 0 for "the game decides", and whether the
+    # sequence loops. Left as long as it was opened, a sequence is listed with
+    # that length: the importer shows a length of 0 as one second, which is
+    # what `lower` plays here.
+    def written():
+        """Return what the export writes, in the form of the window's rows."""
+        return [(entry["name"], entry["time_ms"], entry["goes_round"])
+                for entry in module.bake_hierarchy(bpy.context, collection)[1]]
+
+    for obj, length, loops in ((upper, 500, True), (lower, 0, False)):
+        action = obj.animation_data.nla_tracks[0].strips[0].action
+        action["avp_sequence_time"] = length
+        action["avp_sequence_loops"] = loops
+    rows = module.export_summary(bpy.context, collection)[2]
+    assert rows == [("seq0_sub0", 0, False), ("seq3_sub1", 500, True)], rows
+    # The summary and the export read length and loop in one place, so each
+    # line is what the export writes.
+    assert rows == written(), written()
+
+    # Made three times as long in Blender, the sequence is written as long as
+    # it plays, and the window lists that length and not the file's.
+    strip = upper.animation_data.nla_tracks[0].strips[0]
+    strip.scale = 3.0
+    rows = module.export_summary(bpy.context, collection)[2]
+    assert rows == [("seq0_sub0", 0, False), ("seq3_sub1", 1500, True)], rows
+    assert rows == written(), written()
+    strip.scale = 1.0
+
+    # Parts that disagree are refused by the export, and the window says so
+    # with the same words instead of listing anything.
+    track = lower.animation_data.nla_tracks.new()
+    track.name = "seq3_sub1"
+    other = bpy.data.actions.new("other")
+    other["avp_sequence_time"] = 700
+    other["avp_sequence_loops"] = True
+    track.strips.new("seq3_sub1", 1, other)
+    try:
+        module.export_summary(bpy.context, collection)
+    except ValueError as exc:
+        assert "'seq3_sub1' has two values of avp_sequence_time" in str(exc), exc
+    else:
+        raise AssertionError("a sequence with two lengths was listed")
+    load_operators().RIF_OT_export_hierarchy._read_summary(window, context)
+    assert "has two values of" in window._summary["NLA_TRACKS"], window._summary
+    assert not window.track_sequences, window.track_sequences
+
+    # A collection the export refuses is not listed either: the window gives
+    # the export's own reason, in both modes. Here a part hangs on nothing.
+    lower.parent = None
+    try:
+        module.export_summary(bpy.context, collection, "SCENE")
+    except ValueError as exc:
+        assert "hangs on exactly one part" in str(exc), exc
+    else:
+        raise AssertionError("a collection with two roots was listed")
+    load_operators().RIF_OT_export_hierarchy._read_summary(window, context)
+    assert all("hangs on exactly one part" in reason
+               for reason in window._summary.values()), window._summary
+    assert not window.scene_sequences, window.scene_sequences
+
+
+    # With no tracks, what plays now is the one sequence.
+    collection, _upper, lower = _two_sticks()
+    _key_part(lower, "rotation_euler", [(1, (0, 0, 0)), (49, (0.5, 0, 0))])
+    assert module.export_summary(bpy.context, collection)[2] == [
+        ("seq0_sub0", 2000, None)]
+
+    # Two tracks that are the same sequence cannot be listed, and say why.
+    collection, upper, lower = _two_sticks()
+    for obj, name in ((upper, "seq3_sub1"), (lower, "seq03_sub01")):
+        _key_part(obj, "rotation_euler", [(1, (0, 0, 0)), (13, (0.5, 0, 0))])
+        action = obj.animation_data.action
+        obj.animation_data.action = None
+        track = obj.animation_data.nla_tracks.new()
+        track.name = name
+        track.strips.new(name, 1, action)
+    try:
+        module.export_summary(bpy.context, collection)
+    except ValueError as exc:
+        assert "are both sequence 3, 1" in str(exc), exc
+    else:
+        raise AssertionError("two tracks of one number were listed")
+
+
+class _SummaryLayout(_RecordingLayout):
+    """The recording layout, with the two calls the export window adds."""
+
+    def split(self, **_kwargs):
+        """Return a nested layout that records into the same list."""
+        return self
+
+    def template_list(self, list_type, _list_id, _data, prop, *_rest,
+                      **_kwargs):
+        """Record a list and the property it shows."""
+        self.calls.append(("list", list_type, prop))
+
+
+@test
+def test_hierarchy_window_shows_what_will_be_written():
+    """Above its settings the export window shows the model, its parts, its
+    sequences, and one line for each sequence. An error is shown as it is."""
+    from types import SimpleNamespace
+    operators = load_operators()
+    panel = operators.RIF_OT_export_hierarchy._draw_summary
+    context = SimpleNamespace(collection=SimpleNamespace(name="sticks"))
+    layout = _SummaryLayout(record_icons=True)
+
+    def drawn(window):
+        layout.reset()
+        panel(window, layout, context)
+        return [call[1:] if call[0] == "list" else call[1]
+                for call in layout.calls]
+
+    # The list is the one of the Animation Mode that is chosen, and so is an
+    # error: here the tracks cannot be listed and the playback range can.
+    window = SimpleNamespace(
+        animation_mode="NLA_TRACKS", track_sequences=[0] * 11,
+        scene_sequences=[0],
+        _summary={"NLA_TRACKS": ("pred_hud", 23), "SCENE": ("pred_hud", 23)})
+    assert drawn(window) == [
+        "pred_hud", "Parts", "23", "Sequences", "11",
+        ("RIF_UL_export_sequences", "track_sequences")]
+    window.animation_mode = "SCENE"
+    assert drawn(window) == [
+        "pred_hud", "Parts", "23", "Sequences", "1",
+        ("RIF_UL_export_sequences", "scene_sequences")]
+    refusal = ("A hierarchy hangs on exactly one part, and 8 objects in "
+               "'pred_hud_Geometry' have no parent in it")
+    window._summary["NLA_TRACKS"] = refusal
+    assert drawn(window)[-1] == ("RIF_UL_export_sequences", "scene_sequences")
+    window.animation_mode = "NLA_TRACKS"
+    # Blender cuts a long label in its middle, so the reason is drawn on as
+    # many lines as the panel's width asks for, and no word of it is lost.
+    for width, longest in ((240, 30), (480, 66)):
+        context.region = SimpleNamespace(width=width)
+        name, *lines = drawn(window)
+        assert name == "sticks" and " ".join(lines) == refusal, lines
+        assert len(lines) > 1 and max(map(len, lines)) <= longest, lines
+    del context.region
+    assert drawn(SimpleNamespace(animation_mode="SCENE")) == ["sticks"]
+
+    # One line: name, length, and whether it loops. A sequence opened from a
+    # file says so itself whatever Loop is; a new one takes it from Loop.
+    line = operators.RIF_UL_export_sequences.draw_item
+    for item, loop, words in (
+            (("seq0_sub0", 1000, 1), "NEVER", ["seq0_sub0", "1.00 s", "Loops"]),
+            (("seq3_sub1", 0, 0), "ALWAYS", ["seq3_sub1", "By game", "Holds"]),
+            (("wave", 500, -1), "AUTO", ["wave", "0.50 s", "Auto"]),
+            (("wave", 500, -1), "ALWAYS", ["wave", "0.50 s", "Loops"]),
+            (("wave", 500, -1), "NEVER", ["wave", "0.50 s", "Holds"])):
+        layout.reset()
+        row = SimpleNamespace(name=item[0], length_ms=item[1],
+                              goes_round=item[2])
+        line(None, None, layout, SimpleNamespace(loop_mode=loop), row, 0,
+             None, "", 0)
+        assert [call[1] for call in layout.calls] == words, layout.calls
 
 
 @test
