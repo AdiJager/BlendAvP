@@ -66,6 +66,7 @@ from .chunks.waypoint import WaypointChunk
 from .types import (
     DEFAULT_LOCK_USER, DEFAULT_NOTES, DEFAULT_UV_PIXELS,
     meters_to_rif, uv_to_rif_pixels, blender_to_rif_axis,
+    rif_to_blender_axis,
 )
 from .texture_library import rim_name_for_material
 from .chunks.root import GodFatherChunk, RIFVersionChunk
@@ -85,6 +86,9 @@ from .chunks.object import (
 from .chunks.hierarchy import (
     ObjectHierarchyChunk, ObjectHierarchyDataChunk,
     ObjectHierarchyNameChunk,
+)
+from .chunks.hierarchy_anim import (
+    HierarchyKeysChunk, HierarchySequenceListChunk,
 )
 from .chunks.environment import (
     EnvironmentDataChunk, EnvironmentHeaderChunk, RIFNameChunk,
@@ -249,6 +253,11 @@ BITMAP_IDX_PROP = "rif_bitmap_idx"
 # texture number below (BMPNAMES, polygons, TEXTANIM frames) is in this form;
 # only a lookup into the Python list subtracts it again.
 FIRST_BITMAP_INDEX = 1
+
+# The 1999 game copies an object's name into 50 bytes (`OBCHUNK.CPP:504`), and the
+# file's name with an object's behind it into 100 (`:403-419`), without looking at
+# their length. A longer name writes over what lies behind.
+LONGEST_NAME_BYTES = 49
 
 DEFAULT_LIGHT_SET = "NORMALLT"
 
@@ -1014,6 +1023,116 @@ def build_rif_level(objects, level_name, texture_paths=None, texture_sizes=None,
     return GodFatherChunk(children).serialize()
 
 
+def build_rif_hierarchy(hierarchy_name, parts, sequences, file_name,
+                        texture_paths=None, texture_sizes=None) -> bytes:
+    """Assemble a model file: one hierarchy of rigid parts and its movements.
+
+    This is a file for `avp_huds`, never a level. The game takes hierarchies only
+    from there, and a level with one in it does nothing with it.
+
+    Composition, in the order of the smallest shipped file, `pred ship fury.RIF`:
+        REBINFF2
+          RIFVERIN
+          REBENVDT > ENDTHEAD + RIFFNAME + BMPNAMES + BMNAMEXT + BMNAMVER
+          REBSHAPE + RBOBJECT        one pair per part that has a mesh
+          OBJCHIER
+            OBJCHIER                 the first part, exactly one
+              OBJHIERD               its name
+              OBJCHIER ...           the parts hung on it, the same way
+              OBANALLS               its keys
+            OBHIERNM                 the hierarchy's name
+            OBANSEQS                 the movements' names and numbers
+
+    parts : list of dicts, parents before or after their children:
+            name        : part name, also the name of its RBOBJECT
+            parent      : name of the part it hangs on, None for the first
+            mesh        : mesh datablock, or None for a part that only moves others
+            scale       : (x, y, z), baked into the vertices
+            location    : (x, y, z) in RIF millimetres where the part stands
+            orientation : (x, y, z, w) in RIF form
+
+    sequences : list of dicts, one per movement:
+            name, number, sub_number, time_ms
+            frames      : {part name: frames}, see `HierarchyKeysChunk`
+
+    Every part must have frames for every sequence. A part without the movement
+    the game asks for plays its first one instead (`HModel.c:119-142`), which looks
+    like a limb with a mind of its own rather than like an error.
+    """
+    from mathutils import Matrix, Vector
+
+    for name in (file_name, hierarchy_name, *(part["name"] for part in parts)):
+        if not name.isascii():
+            raise ValueError(f"{name!r} has a letter the file cannot hold. Use "
+                             f"plain English letters and digits")
+        if len(name.encode("ascii")) > LONGEST_NAME_BYTES:
+            raise ValueError(f"{name!r} is {len(name)} letters long, and the "
+                             f"game has room for {LONGEST_NAME_BYTES}")
+
+    # A part's vertices stay in its own axes: the whole model is turned into the
+    # file's axes by the keys of the first part alone, and its children follow.
+    # The shape writer always converts, so it is handed the way back.
+    undo_axes = Matrix([rif_to_blender_axis(*row)
+                        for row in Matrix.Identity(3)]).transposed()
+
+    shapes_and_objects = []
+    drawn = [part for part in parts if part["mesh"] is not None]
+    for index, part in enumerate(drawn):
+        mesh = part["mesh"]
+        # No recentring: a part turns about its own origin, so moving the
+        # vertices to their middle would move the hinge. The flag that says they
+        # were moved stays off, as in the game's own model files.
+        shapes_and_objects.append(_build_shape_chunk(
+            mesh, part["name"], index + 1,
+            _resolve_bitmap_indices(mesh, texture_paths), shape_flags=0,
+            matrix=undo_axes @ Matrix.Diagonal(Vector(part["scale"])),
+            slot_sizes=_slot_sizes_for(
+                _resolve_bitmap_indices(mesh, texture_paths),
+                texture_paths or [], texture_sizes),
+        ))
+        shapes_and_objects.append(_build_object_chunk(
+            name=part["name"],
+            location_rif=part["location"],
+            orientation_rif=part["orientation"],
+            index_num=index,
+            shape_id_no=index + 1,
+            num_vertices=len(mesh.vertices),
+            # No SHPVTINT: a model that moves is lit by the lights it passes, and
+            # the game's creatures and weapons carry none either.
+            placed=True,
+        ))
+
+    env = EnvironmentDataChunk([
+        EnvironmentHeaderChunk(),
+        RIFNameChunk(file_name),
+        _build_bmpnames(texture_paths, texture_sizes),
+        BMPNamesExtraDataChunk(),
+        BMPNamesVersionChunk(1),
+    ])
+    first = next(part for part in parts if part["parent"] is None)
+    hierarchy = ObjectHierarchyChunk([
+        _build_animated_part(first, parts, sequences),
+        ObjectHierarchyNameChunk(hierarchy_name),
+        HierarchySequenceListChunk([
+            (entry["number"], entry["sub_number"], entry["name"])
+            for entry in sequences]),
+    ])
+    return GodFatherChunk([RIFVersionChunk(0), env, *shapes_and_objects,
+                           hierarchy]).serialize()
+
+
+def _build_animated_part(part, parts, sequences):
+    """Return the OBJCHIER of one part, with its children and its keys."""
+    children = [_build_animated_part(child, parts, sequences)
+                for child in parts if child["parent"] == part["name"]]
+    keys = HierarchyKeysChunk([
+        (entry["number"], entry["sub_number"], entry["time_ms"],
+         entry["frames"][part["name"]])
+        for entry in sequences])
+    return ObjectHierarchyChunk(
+        [ObjectHierarchyDataChunk(part["name"]), *children, keys])
+
+
 # ------------------------------------------------------------------ helpers
 
 def _convert_orientation(quat):
@@ -1118,7 +1237,7 @@ def _attach_door_morph(shape, module, leaf, texture_paths, slot_sizes=None):
     verts = [(x + shift[0], y + shift[1], z + shift[2]) for x, y, z in verts]
     bounds = _compute_bounds(verts)
     centre = _compute_centre(bounds)
-    radius = _compute_radius(verts, centre)
+    radius = _compute_radius(verts)
     # Already in pixels: converted per polygon in `_extract_geometry`,
     # where the material slot that owns the size is known.
     uv_pixels = uv_lists
@@ -1225,7 +1344,7 @@ def _build_shape_chunk(mesh, object_name, file_id_num, slot_bitmaps,
                      for v in verts_int]
     bounds = _compute_bounds(verts_int)
     centre = _compute_centre(bounds)
-    radius = _compute_radius(verts_int, centre)
+    radius = _compute_radius(verts_int)
     # Already in pixels: converted per polygon in `_extract_geometry`,
     # where the material slot that owns the size is known.
     uv_pixels = uv_lists
@@ -1689,7 +1808,7 @@ def _fragments_for(obj, texture_paths=None):
             continue
         bounds = _compute_bounds(verts)
         centre = _compute_centre(bounds)
-        radius = _compute_radius(verts, centre)
+        radius = _compute_radius(verts)
 
         # Where the piece sits relative to the parent, in RIF millimetres.
         delta = (child.matrix_world.translation
@@ -2911,15 +3030,16 @@ def _compute_centre(bounds):
     )
 
 
-def _compute_radius(verts_int, centre):
-    """Return float distance from centre to the farthest vertex."""
+def _compute_radius(verts_int):
+    """Return float distance from the shape's origin to the farthest vertex.
+
+    From the origin and not from the middle, because the game measures from
+    there: a shot that passes further away than this never reaches the faces
+    (`los.c:492`). A recentred shape has its middle there anyway.
+    """
     if not verts_int:
         return 0.0
-    cx, cy, cz = centre
-    return max(
-        sqrt((x - cx) ** 2 + (y - cy) ** 2 + (z - cz) ** 2)
-        for x, y, z in verts_int
-    )
+    return max(sqrt(x * x + y * y + z * z) for x, y, z in verts_int)
 
 
 def _uv_to_pixels(uv_lists):
