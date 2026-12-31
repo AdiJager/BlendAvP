@@ -87,8 +87,10 @@ from bpy.props import (
 )
 from bpy_extras.io_utils import ExportHelper, ImportHelper
 from mathutils import Vector
+from .hierarchy_export import bake_hierarchy
 from .rif.builder import (build_rif_bytes, build_rif_multi, build_rif_level,
-                          _texture_animations_for, FIRST_BITMAP_INDEX)
+                          build_rif_hierarchy, _texture_animations_for,
+                          FIRST_BITMAP_INDEX)
 from .rif.chunks.environment import (
     ORIENTATION_UNITS_PER_TURN, generator_flags, GENERATE_ALIENS,
     GENERATE_MARINES,
@@ -589,6 +591,88 @@ class RIF_OT_export(bpy.types.Operator, ExportHelper):
             )
         finally:
             _restore_bitmap_indices(originals)
+
+
+class RIF_OT_export_hierarchy(bpy.types.Operator, ExportHelper):
+    """Export the active collection as an animated model for avp_huds. The file keeps its name inside, so do not rename it."""
+
+    bl_idname = "export_scene.rif_hierarchy"
+    bl_label = "Export RIF Hierarchy"
+    bl_options = {"REGISTER", "UNDO"}
+
+    filename_ext = ".rif"
+    filter_glob: StringProperty(default="*.rif", options={"HIDDEN"})
+
+    animation_mode: EnumProperty(
+        name="Animation Mode",
+        items=[
+            ("NLA_TRACKS", "NLA Tracks",
+             "Each track name is a sequence. Without tracks, the active "
+             "actions are one"),
+            ("SCENE", "Scene", "The playback range is one sequence"),
+        ],
+        default="NLA_TRACKS",
+    )
+
+    loop_mode: EnumProperty(
+        name="Loop",
+        items=[
+            ("AUTO", "Auto", "Loop when the last pose is the first one"),
+            ("ALWAYS", "Always", "Every sequence loops"),
+            ("NEVER", "Never", "Every sequence holds its last pose"),
+        ],
+        default="AUTO",
+    )
+
+    optimize: BoolProperty(
+        name="Optimize Animation Size",
+        description="Drop keys that change nothing",
+        default=True,
+    )
+
+    def draw(self, context):
+        """Show what is exported, then the three settings."""
+        layout = self.layout
+        layout.use_property_split = True
+        layout.use_property_decorate = False
+        layout.label(text=context.collection.name, icon="OUTLINER_COLLECTION",
+                     translate=False)
+        layout.prop(self, "animation_mode")
+        layout.prop(self, "loop_mode")
+        layout.prop(self, "optimize")
+
+    def execute(self, context):
+        """Bake the active collection and write it to self.filepath."""
+        collection = context.collection
+        try:
+            parts, sequences, notes, problems = bake_hierarchy(
+                context, collection, self.animation_mode, self.loop_mode,
+                self.optimize)
+            objs = [obj for obj in collection.all_objects
+                    if obj.type == "MESH"
+                    and any(part["mesh"] is obj.data for part in parts)]
+            tex_paths, _mapping = _build_bitmap_mapping(objs)
+            texture_sizes, unknown_sizes = _texture_size_table(objs)
+            data = build_rif_hierarchy(
+                collection.name, parts, sequences, Path(self.filepath).stem,
+                texture_paths=tex_paths, texture_sizes=texture_sizes)
+        except ValueError as exc:
+            _report(self, {"ERROR"}, str(exc))
+            return {"CANCELLED"}
+
+        if unknown_sizes:
+            problems.append("No image size, written as 128x128: "
+                            + ", ".join(unknown_sizes[:4]))
+        with open(self.filepath, "wb") as handle:
+            handle.write(data)
+        for problem in problems:
+            _report(self, {"WARNING"}, problem)
+        for note in notes:
+            _report(self, {"INFO"}, note)
+        _report(self, {"INFO"},
+                f"Wrote {len(data)} bytes to {self.filepath}: {len(parts)} "
+                f"parts, {len(sequences)} sequences")
+        return {"FINISHED"}
 
 
 def _material_texture_path(mat):
@@ -4992,6 +5076,8 @@ def _menu_func_export(self, context):
     """Add the AvP RIF entry to File > Export."""
     self.layout.operator(RIF_OT_export.bl_idname,
                          text="Aliens vs Predator RIF")
+    self.layout.operator(RIF_OT_export_hierarchy.bl_idname,
+                         text="Aliens vs Predator RIF Hierarchy")
 
 
 def _menu_func_image_rim(self, context):
@@ -5012,6 +5098,7 @@ _CLASSES = (
     RIF_OT_load_shapes,
     RIF_PT_light,
     RIF_OT_export,
+    RIF_OT_export_hierarchy,
     RIF_OT_load_game_textures,
     RIF_OT_build_texture_gallery,
     RIF_OT_clear_texture_library,
