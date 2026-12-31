@@ -105,38 +105,54 @@ def returns_to_start(samples):
     return _miss(samples[-1], samples[0], samples[0]) <= 1.0
 
 
-def frames_from_samples(samples, goes_round, optimize=True):
+def frames_from_samples(samples, goes_round, optimize=True, marks=None):
     """Return the frames of one part for one movement.
 
     A movement that goes round leaves its end out: the game itself moves from the
     last key back to the first. Any other ends on a key at HOLD_START.
+
+    `marks` is `{index of a sample: flags}`. The game acts on a mark when it
+    reaches the key that carries it, so such a sample always becomes a key, and
+    a mark is never lost with a key that is left out.
     """
-    samples = list(samples)
+    marks = dict(marks or {})
     if len(samples) == 1:
         _when, position, orientation = samples[0]
-        return [(tuple(orientation), _whole(position), 0, 0)]
+        return [(tuple(orientation), _whole(position), 0, marks.get(0, 0))]
+    samples = [tuple(sample[:3]) + (marks.get(index, 0),)
+               for index, sample in enumerate(samples)]
     if goes_round:
         # Where the game will really go at the end, which is what the keys
         # before it have to be thinned against.
-        samples[-1] = (1.0,) + tuple(samples[0][1:])
+        samples[-1] = (1.0,) + samples[0][1:3] + samples[-1][3:]
     if optimize:
-        samples = thin_samples(samples)
+        samples = thin_samples(samples, keep=marks)
     units = SEQUENCE_UNITS if goes_round else HOLD_START
-    if goes_round:
-        samples.pop()
     frames = []
-    for when, position, orientation in samples:
+    late = None
+    for when, position, orientation, flags in samples:
         start = int(round(when * units))
         if frames and start <= frames[-1][2]:
             # Two samples in one step of the file's clock: the later one wins, so
             # that the pose a movement ends on is never the one left out.
             frames[-1] = (tuple(orientation), _whole(position),
-                          frames[-1][2], 0)
+                          frames[-1][2], frames[-1][3] | flags)
             continue
         if goes_round and start >= HOLD_START:
-            # A key this late would be held instead of going round.
-            break
-        frames.append((tuple(orientation), _whole(position), start, 0))
+            # A key this late would be held instead of going round, so it is
+            # left out: the game itself goes on to the first key. Not its
+            # marks. A round can be played once, and they are due at its end,
+            # so they get the last key that still goes round. They cannot go on
+            # the first key: the game raises that one's as the movement starts.
+            if flags:
+                late = (tuple(orientation), _whole(position), HOLD_START - 1,
+                        flags | (late[3] if late else 0))
+            continue
+        frames.append((tuple(orientation), _whole(position), start, flags))
+    if late and frames[-1][2] >= late[2]:
+        frames[-1] = frames[-1][:3] + (frames[-1][3] | late[3],)
+    elif late:
+        frames.append(late)
     return frames
 
 
