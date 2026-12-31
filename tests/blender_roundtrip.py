@@ -7079,6 +7079,127 @@ def test_hierarchy_key_between_frames_is_kept():
 
 
 @test
+def test_hierarchy_marker_in_the_timeline_marks_a_key():
+    """A marker named "mark 0" puts the game's first mark on a key at its frame."""
+    collection, upper, _lower = _two_sticks()
+    # A straight swing, so thinning alone would leave no key at frame 9.
+    _key_part(upper, "rotation_euler", [(1, (0, 0, 0)), (25, (0.8, 0, 0))])
+    scene = bpy.context.scene
+    scene.timeline_markers.new("mark 0", frame=9)
+    scene.timeline_markers.new("Mark 2", frame=9)
+    scene.timeline_markers.new("landmark 1", frame=5)
+    scene.timeline_markers.new("mark 24", frame=5)
+    try:
+        data, notes, problems = _bake_file(collection)
+    finally:
+        scene.timeline_markers.clear()
+    keys = _hierarchy_keys(data)
+    marked = [(frame[2], frame[3]) for frame in keys["upper"][0][3] if frame[3]]
+    assert marked == [(round(8 / 24 * 65530), 5)], keys["upper"]
+    assert not any(frame[3] for frame in keys["lower"][0][3]), keys["lower"]
+    assert "2 mark(s)" in notes[0], notes
+    # There is no mark 24, and that is said.
+    assert len(problems) == 1 and "0 to 23" in problems[0], problems
+
+
+@test
+def test_hierarchy_marker_on_an_action_follows_its_strip():
+    """A marker kept on an action marks the track that plays the action."""
+    collection, upper, lower = _two_sticks()
+    for obj, name in ((upper, "seq3_sub1"), (upper, "seq4_sub0"),
+                      (lower, "seq3_sub1")):
+        _key_part(obj, "rotation_euler", [(1, (0, 0, 0)), (11, (0.5, 0, 0)),
+                                          (21, (0, 0, 0))])
+        action = obj.animation_data.action
+        if (obj, name) == (lower, "seq3_sub1"):
+            # On the child: the mark still goes to the part all others hang on.
+            action.pose_markers.new("mark 1").frame = 6
+            action.pose_markers.new("seq4_sub0 mark 5").frame = 6
+        if (obj, name) == (upper, "seq4_sub0"):
+            # On the action's first frame: once, not again where the strip ends.
+            action.pose_markers.new("mark 2").frame = 1
+        obj.animation_data.action = None
+        track = obj.animation_data.nla_tracks.new()
+        track.name = name
+        # Played from frame 11 on, at half speed.
+        track.strips.new(name, 11, action).scale = 2.0
+        obj.rotation_euler = (0, 0, 0)
+    scene = bpy.context.scene
+    scene.timeline_markers.new("seq4_sub0 mark 0", frame=31)
+    scene.timeline_markers.new("mark 0", frame=15)
+    scene.timeline_markers.new("seq9_sub0 mark 0", frame=15)
+    scene.timeline_markers.new("seq4_sub0 mark 3", frame=90)
+    try:
+        data, notes, problems = _bake_file(collection)
+    finally:
+        scene.timeline_markers.clear()
+    keys = {entry[:2]: entry[3] for entry in _hierarchy_keys(data)["upper"]}
+    assert [(frame[2], frame[3]) for frame in keys[(3, 1)] if frame[3]] == [
+        (round(10 / 40 * 65536), 2)], keys[(3, 1)]
+    assert [(frame[2], frame[3]) for frame in keys[(4, 0)] if frame[3]] == [
+        (0, 4), (round(20 / 40 * 65536), 1)], keys[(4, 0)]
+    # The fourth is the child without a track for the second movement.
+    assert len(problems) == 5, problems
+    assert "names a mark but not its track" in problems[0], problems
+    assert "not exported" in problems[1], problems
+    assert "Name it 'mark 5'" in problems[2], problems
+    assert "outside 'seq4_sub0'" in problems[4], problems
+
+
+@test
+def test_hierarchy_says_when_no_strip_plays_a_marker():
+    """A marker on a frame of its action that the track does not play is named."""
+    collection, upper, _lower = _two_sticks()
+    _key_part(upper, "rotation_euler", [(1, (0, 0, 0)), (11, (0.5, 0, 0)),
+                                        (21, (0, 0, 0))])
+    action = upper.animation_data.action
+    action.pose_markers.new("mark 0").frame = 15
+    upper.animation_data.action = None
+    track = upper.animation_data.nla_tracks.new()
+    track.name = "seq0_sub0"
+    first = track.strips.new("first", 1, action)
+    first.action_frame_end = 11
+    upper.rotation_euler = (0, 0, 0)
+    data, _notes, problems = _bake_file(collection)
+    keys = _hierarchy_keys(data)["upper"][0][3]
+    assert not any(frame[3] for frame in keys), keys
+    assert len(problems) == 1 and "'mark 0'" in problems[0] \
+        and "'seq0_sub0' does not play" in problems[0], problems
+    # A second strip of the same track plays that frame: written, nothing said.
+    second = track.strips.new("second", int(first.frame_end) + 1, action)
+    second.action_frame_start = 11
+    data, notes, problems = _bake_file(collection)
+    keys = _hierarchy_keys(data)["upper"][0][3]
+    assert [frame[3] for frame in keys if frame[3]] == [1], keys
+    assert "1 mark(s)" in notes[0] and not problems, (notes, problems)
+
+
+@test
+def test_hierarchy_marks_survive_thinning_and_the_end_of_a_round():
+    """A mark is never lost with a key that is left out."""
+    keyframes = sys.modules[f"{PACKAGE_NAME}.rif.keyframes"]
+    still = [(step / 10, (0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 1.0))
+             for step in range(11)]
+    frames = keyframes.frames_from_samples(still, False, True, {4: 1})
+    assert [(frame[2], frame[3]) for frame in frames] == [
+        (0, 0), (26212, 1), (65530, 0)], frames
+    # A round leaves its last key out. A mark there is due at the end, also
+    # when the round is played once, so it gets the last key that goes round.
+    frames = keyframes.frames_from_samples(still, True, True, {10: 2, 0: 1})
+    assert [(frame[2], frame[3]) for frame in frames] == [
+        (0, 1), (65529, 2)], frames
+    assert len(keyframes.frames_from_samples(still, True, True)) == 1
+    # Two samples in one step of the file's clock share one key.
+    close = [(0.0, (0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 1.0)),
+             (0.5, (0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 1.0)),
+             (0.500001, (9.0, 0.0, 0.0), (0.0, 0.0, 0.0, 1.0)),
+             (1.0, (0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 1.0))]
+    frames = keyframes.frames_from_samples(close, False, False, {1: 4})
+    assert [(frame[1], frame[2], frame[3]) for frame in frames] == [
+        ((0, 0, 0), 0, 0), ((9, 0, 0), 32765, 4), ((0, 0, 0), 65530, 0)], frames
+
+
+@test
 def test_hierarchy_thinning_stays_within_its_limits():
     """Dropped samples are still where the keys around them draw the part."""
     from math import cos, sin

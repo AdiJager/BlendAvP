@@ -36,6 +36,14 @@ CUSTOM_PROPERTY = re.compile(r'\[("(?:[^"\\]|\\.)*")\]$')
 # finds it by this name (`Weapons.c:3254`).
 CAMERA_PART = "Camera Root"
 
+# A marker with this name puts a mark on the key at its frame: "mark 0", or
+# "seq3_sub0 mark 0" for a timeline marker that is meant for one track only.
+MARK_NAME = re.compile(r"(?:(.+?)\s+)?mark\s*(\d+)$", re.IGNORECASE)
+
+# A key has room for this many marks, 0 to 23; the rest of the number is the
+# sound.
+MOST_MARKS = 24
+
 # Blender (x, y, z) becomes RIF (x, -z, y), which is a quarter turn about X.
 AXIS_TURN = (sqrt(0.5), 0.0, 0.0, sqrt(0.5))
 
@@ -273,19 +281,86 @@ def _action_key_times(action):
 
 def _strip_key_times(strip):
     """Return the scene frames at which a strip's own keys play."""
-    if strip.action is None or not strip.scale:
+    if strip.action is None:
         return set()
+    return {time for key in _action_key_times(strip.action)
+            for time in _strip_times(strip, key)}
+
+
+def _strip_times(strip, key):
+    """Return the scene frames at which a strip plays one frame of its action."""
+    if not strip.scale:
+        return []
     length = (strip.action_frame_end - strip.action_frame_start) * strip.scale
-    times = set()
-    for key in _action_key_times(strip.action):
-        inside = (key - strip.action_frame_start) * strip.scale
-        if strip.use_reverse:
-            inside = length - inside
-        for turn in range(int(strip.repeat) + 1):
-            time = strip.frame_start + turn * length + inside
-            if strip.frame_start <= time <= strip.frame_end:
-                times.add(time)
-    return times
+    inside = (key - strip.action_frame_start) * strip.scale
+    if strip.use_reverse:
+        inside = length - inside
+    times = (strip.frame_start + turn * length + inside
+             for turn in range(int(strip.repeat) + 1))
+    return [time for time in times
+            if strip.frame_start <= time <= strip.frame_end]
+
+
+def _strip_mark_times(strip, key):
+    """Return the scene frames at which a strip reaches a marker of its action.
+
+    As `_strip_times`, but for one thing. A pose at the very start of a turn is
+    also the pose at the end of the turn before, so a key there is right. A mark
+    is a moment: the turn that would begin where the strip ends never plays.
+    """
+    return [time for time in _strip_times(strip, key)
+            if not (time >= strip.frame_end - 0.001
+                    and time - strip.frame_start
+                    > (strip.frame_end - strip.frame_start) / 2.0
+                    and _begins_a_turn(strip, key))]
+
+
+def _begins_a_turn(strip, key):
+    """True when a frame of the action is where each turn of a strip begins."""
+    first = strip.action_frame_end if strip.use_reverse \
+        else strip.action_frame_start
+    return abs(key - first) < 0.001
+
+
+def _marks_out_of_range(markers):
+    """Return a message for every marker that asks for a mark there is none of."""
+    problems = []
+    for marker in markers:
+        match = MARK_NAME.match(marker.name.strip())
+        if match and int(match[2]) >= MOST_MARKS:
+            problems.append(
+                f"The marker {marker.name!r} is left out: the game has the "
+                f"marks 0 to {MOST_MARKS - 1}")
+    return problems
+
+
+def mark_flag(name):
+    """Return `(track name or None, flag)` for a marker that names a mark.
+
+    Marks are numbered from 0, as the game's level editor numbers them. "mark 0"
+    is the one the game's code asks for with `keyframe_flags & 1`: the moment
+    a strike hurts or a throw leaves the hand. "mark 1" is `& 2`, "mark 2" is
+    `& 4`, and so on. None for any other name.
+    """
+    match = MARK_NAME.match(name.strip())
+    if not match or int(match[2]) >= MOST_MARKS:
+        return None
+    return match[1], 1 << int(match[2])
+
+
+def _add_marks(marks, markers, times_of, track, bare=True):
+    """Add the marks of some markers to `{scene frame: flags}`.
+
+    A marker in the timeline belongs to the scene, so with several tracks it has
+    to say which one it is for, and a `bare` "mark 0" is not taken. A marker
+    kept on an action belongs to that action, and plays where its strip plays it.
+    """
+    for marker in markers:
+        found = mark_flag(marker.name)
+        if found is None or found[0] != track and (found[0] or not bare):
+            continue
+        for time in times_of(marker.frame):
+            marks[time] = marks.get(time, 0) | found[1]
 
 
 def collect_movements(context, parts, mode):
@@ -311,9 +386,18 @@ def collect_movements(context, parts, mode):
             start, end = min(times), max(times)
         else:
             start, end = scene.frame_start, scene.frame_end
+        marks = {}
+        _add_marks(marks, scene.timeline_markers, lambda frame: [frame],
+                   "seq0_sub0")
+        for action in actions:
+            _add_marks(marks, action.pose_markers, lambda frame: [frame],
+                       "seq0_sub0")
         return [{"track": None, "name": "seq0_sub0", "number": 0,
                  "sub_number": 0, "start": start, "end": end,
-                 "key_times": times}]
+                 "key_times": times, "marks": marks,
+                 "mark_problems": [
+                     problem for action in actions
+                     for problem in _marks_out_of_range(action.pose_markers)]}]
 
     taken = {(int(match[1]), int(match[2]))
              for match in map(SEQUENCE_NAME.match, tracks) if match}
@@ -334,7 +418,18 @@ def collect_movements(context, parts, mode):
             raise ValueError(f"The tracks {other!r} and {name!r} are both "
                              f"sequence {number}, {sub_number}. Rename one")
         strips = [strip for track in group for strip in track.strips]
+        marks = {}
+        _add_marks(marks, scene.timeline_markers, lambda frame: [frame], name,
+                   bare=len(tracks) == 1)
+        for strip in strips:
+            if strip.action is not None:
+                _add_marks(marks, strip.action.pose_markers,
+                           lambda frame, strip=strip: _strip_mark_times(
+                               strip, frame),
+                           name)
         movements.append({
+            "marks": marks,
+            "mark_problems": _action_mark_problems(name, strips),
             "track": name, "name": name,
             "number": number, "sub_number": sub_number,
             "start": min(strip.frame_start for strip in strips),
@@ -354,6 +449,7 @@ def sample_times(movement):
     times = {start, end}
     times.update(start + step for step in range(1, int(floor(end - start)) + 1))
     times.update(time for time in movement["key_times"] if start < time < end)
+    times.update(time for time in movement.get("marks", ()) if start < time < end)
     kept = []
     for time in sorted(times):
         # A key typed on a frame can sit a rounding error beside it.
@@ -533,7 +629,11 @@ def bake_hierarchy(context, collection, mode="NLA_TRACKS", loop="AUTO",
     owners = _animated_owners(pairs)
     problems = (_lost_in_game_problems(pairs)
                 + _without_material_problems(pairs)
-                + _actions_off_the_tracks(owners, movements))
+                + _actions_off_the_tracks(owners, movements)
+                + _markers_for_no_track(context.scene, movements)
+                + [problem for movement in movements
+                   for problem in movement.get("mark_problems", ())])
+    root = next(part_name(obj) for obj, parent in pairs if parent is None)
     sequences = []
     standing = _pose_now(context, pairs)
     state = _SceneState(context, owners)
@@ -559,14 +659,21 @@ def bake_hierarchy(context, collection, mode="NLA_TRACKS", loop="AUTO",
                 problems.append(
                     f"{name!r} goes round but does not end as it begins, so "
                     f"the game slides from its last key to its first")
+            marks = _marks_by_sample(movement, problems)
+            # The game gathers the marks of every part's keys into one number
+            # for the whole model (`hmodel.cpp`, `keyframe_flags |=`), so one
+            # part carries them all: the one the others hang on.
             frames = {
-                part: keyframes.frames_from_samples(entries, goes_round,
-                                                    optimize)
+                part: keyframes.frames_from_samples(
+                    entries, goes_round, optimize,
+                    marks if part == root else None)
                 for part, entries in samples.items()}
             sequences.append({
                 "name": name, "number": movement["number"],
                 "sub_number": movement["sub_number"], "time_ms": time_ms,
-                "goes_round": goes_round, "frames": frames})
+                "goes_round": goes_round, "frames": frames,
+                "marks": sum(bin(flags).count("1")
+                             for flags in marks.values())})
     finally:
         state.restore()
 
@@ -574,6 +681,7 @@ def bake_hierarchy(context, collection, mode="NLA_TRACKS", loop="AUTO",
         f"{entry['name']}: number {entry['number']}, {entry['sub_number']}, "
         f"{entry['time_ms'] / 1000.0:.2f} s, "
         f"{sum(map(len, entry['frames'].values()))} keys, "
+        + (f"{entry['marks']} mark(s), " if entry["marks"] else "")
         + ("goes round" if entry["goes_round"] else "holds its last pose")
         for entry in sequences]
     parts = []
@@ -588,6 +696,73 @@ def bake_hierarchy(context, collection, mode="NLA_TRACKS", loop="AUTO",
             "location": tuple(int(round(value)) for value in place),
             "orientation": turn})
     return parts, sequences, notes, problems
+
+
+def _marks_by_sample(movement, problems):
+    """Return `{index into sample_times: flags}` for one movement's marks."""
+    times = sample_times(movement)
+    marks = {}
+    for time, flags in sorted(movement["marks"].items()):
+        index = min(range(len(times)), key=lambda at: abs(times[at] - time))
+        if abs(times[index] - time) > 0.001:
+            problems.append(
+                f"A mark at frame {time:g} is outside {movement['name']!r}, "
+                f"which plays from frame {movement['start']:g} to "
+                f"{movement['end']:g}, so it is left out")
+            continue
+        marks[index] = marks.get(index, 0) | flags
+    return marks
+
+
+def _markers_for_no_track(scene, movements):
+    """Return a message for every timeline marker whose mark goes nowhere."""
+    names = {movement["name"] for movement in movements}
+    problems = _marks_out_of_range(scene.timeline_markers)
+    for marker in scene.timeline_markers:
+        found = mark_flag(marker.name)
+        if found is None or found[0] in names:
+            continue
+        if found[0] is not None:
+            problems.append(
+                f"The marker {marker.name!r} is for a track that is not "
+                f"exported, so it is left out")
+        elif len(movements) > 1:
+            problems.append(
+                f"The marker {marker.name!r} names a mark but not its track, "
+                f"so it is left out. Write the track's name before it, as in "
+                f"'{movements[0]['name']} mark 0'")
+    return problems
+
+
+def _action_mark_problems(name, strips):
+    """Return a message for every marker on a track's actions that is left out.
+
+    Said once for an action, however many strips of the track play it. A marker
+    that one of them plays is written, so nothing is said about it.
+    """
+    played_by = {}
+    for strip in strips:
+        if strip.action is not None:
+            played_by.setdefault(strip.action, []).append(strip)
+    problems = []
+    for action, users in played_by.items():
+        problems += _marks_out_of_range(action.pose_markers)
+        for marker in action.pose_markers:
+            found = mark_flag(marker.name)
+            if found is None:
+                continue
+            if found[0] not in (None, name):
+                problems.append(
+                    f"The marker {marker.name!r} is on an action of the "
+                    f"track {name!r}, so it is left out. Name it "
+                    f"'mark {found[1].bit_length() - 1}'")
+            elif not any(_strip_mark_times(strip, marker.frame)
+                         for strip in users):
+                problems.append(
+                    f"The marker {marker.name!r} of the action "
+                    f"{action.name!r} is at frame {marker.frame}, which the "
+                    f"track {name!r} does not play, so it is left out")
+    return problems
 
 
 def _sample_movement(context, pairs, movement, standing, problems):
