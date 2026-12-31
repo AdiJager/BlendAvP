@@ -360,12 +360,12 @@ def test_hierarchy_opened_movement_keeps_its_length_and_loop():
         assert "length 0 (one second, unless the game" in notes[0], notes[0]
         assert notes[0].endswith(
             "holds its last pose, as its file had it"), notes[0]
-        assert notes[1].endswith("goes round, as its file had it"), notes[1]
+        assert notes[1].endswith("loops, as its file had it"), notes[1]
         assert "as its file had it" not in notes[3], notes[3]
         # Only the one told to go round that does not end as it begins is a
         # problem.
         assert len(problems) == 1, problems
-        assert "'seq3_sub1' goes round but does not end" in problems[0]
+        assert "'seq3_sub1' loops but does not end" in problems[0]
 
 
 @test

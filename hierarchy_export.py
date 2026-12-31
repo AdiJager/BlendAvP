@@ -63,15 +63,14 @@ def name_notes(model, file_name):
     all of the game's files name their model otherwise, and a model the game
     cannot find is as good as missing. So that case is pointed out.
     """
-    note = (f"The model is named {model!r} and its file {file_name!r}. The "
-            f"game finds it by exactly these two names")
+    note = (f"The game finds this model as {model!r} in the file "
+            f"{file_name!r}, and under no other names")
     if model.lower() != file_name.lower():
         return note, None
     return note, (
-        f"The model has the name of its file, {model!r}. A collection opened "
-        f"from a game file may have been named after that file, and the game "
-        f"asks for the model's own name, 'Template' where its code names only "
-        f"the file. If so, give the collection that name and export again")
+        f"The model is named like its file, {model!r}. The game may look for "
+        f"another name, such as 'Template', and not find it. If so, rename "
+        f"the collection and export again")
 
 
 def hierarchy_parts(collection):
@@ -679,7 +678,7 @@ def bake_hierarchy(context, collection, mode="NLA_TRACKS", loop="AUTO",
                 map(keyframes.stands_still, samples.values()))
             if goes_round and not circle:
                 problems.append(
-                    f"{name!r} goes round but does not end as it begins, so "
+                    f"{name!r} loops but does not end as it begins, so "
                     f"the game slides from its last key to its first")
             frames = {
                 part: keyframes.frames_from_samples(
@@ -719,7 +718,7 @@ def _note(entry):
     if entry["file_ms"] is not None:
         length += f" as it plays here (its file had {seconds(entry['file_ms'])})"
     way = ("one pose" if entry["one_pose"]
-           else "goes round" if entry["goes_round"] else "holds its last pose")
+           else "loops" if entry["goes_round"] else "holds its last pose")
     if entry["opened"]:
         way += (" as its file did" if entry["file_ms"] is not None
                 else ", as its file had it")
