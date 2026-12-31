@@ -58,19 +58,20 @@ def name_notes(model, file_name):
     The game asks for a model by the name of its file and by its own
     (`Projload.cpp`, `GetNamedHierarchyFromLibrary`): the file's in any
     capitals, the model's letter for letter, and `Template` where its code names
-    only the file. The model's name is the collection's. An importer that names
-    a collection after the file it opened leaves the two alike, while nearly
-    all of the game's files name their model otherwise, and a model the game
-    cannot find is as good as missing. So that case is pointed out.
+    only the file. The file's name is the one written inside it, not the one it
+    has on the disk. The model's name is the collection's. An importer that
+    names a collection after the file it opened leaves the two alike. Five of
+    the game's 63 models are named so and 58 are not, and a model the game
+    cannot find is as good as missing. So that case is pointed out, without
+    saying which of the two it is.
     """
-    note = (f"The game finds this model as {model!r} in the file "
-            f"{file_name!r}, and under no other names")
+    note = (f"The game will find this model only as {model!r} in the file "
+            f"{file_name!r}. Both names are written inside the file")
     if model.lower() != file_name.lower():
         return note, None
     return note, (
-        f"The model is named like its file, {model!r}. The game may look for "
-        f"another name, such as 'Template', and not find it. If so, rename "
-        f"the collection and export again")
+        f"The model has the same name as its file, {model!r}. Check that the "
+        f"game uses that name: several of its models are called 'Template'")
 
 
 def hierarchy_parts(collection):
@@ -673,7 +674,9 @@ def bake_hierarchy(context, collection, mode="NLA_TRACKS", loop="AUTO",
             # An opened movement in which nothing moves is a single pose. The
             # game's files give such a movement one key a part (63 of their
             # 1,011 movements), so it is written that way, not as two keys
-            # that hold the pose.
+            # that hold the pose. Four more of those movements have two poses a
+            # part that are nearer to each other than this export tells apart,
+            # and they come out as one pose as well.
             one_pose = opened and all(
                 map(keyframes.stands_still, samples.values()))
             if goes_round and not circle:
