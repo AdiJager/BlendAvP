@@ -11,11 +11,12 @@ that read a written file.
 """
 import struct
 import sys
+import traceback
 
 import bpy
 
 from blender_roundtrip import (
-    PACKAGE_NAME, _all_chunk_payloads, _chunk_payload, _clear_scene,
+    PACKAGE_NAME, SkipTest, _all_chunk_payloads, _chunk_payload, _clear_scene,
     _walk_chunks, load_operators, load_package_module, test)
 
 
@@ -125,6 +126,32 @@ def _bake_file(collection, **settings):
 def _close(found, expected, tolerance=1e-5):
     """True when every number is within the tolerance."""
     return all(abs(a - b) <= tolerance for a, b in zip(found, expected))
+
+
+def _cases(build):
+    """Make one test of several cases, each a function named for its rule.
+
+    The function under this builds what the cases share and returns them.
+    Every case runs, also after one before it failed or broke, and the test
+    then fails with the name of each case that did. So a red still says which
+    rule broke. A case that cannot run here skips the whole test.
+    """
+    def run():
+        failed = []
+        for case in build():
+            try:
+                case()
+            except SkipTest:
+                raise
+            except AssertionError as exc:
+                failed.append(f"{case.__name__}: {exc}")
+            except Exception as exc:  # noqa: BLE001
+                traceback.print_exc()
+                failed.append(f"{case.__name__}: {type(exc).__name__}: {exc}")
+        assert not failed, "; ".join(failed)
+
+    run.__name__, run.__doc__ = build.__name__, build.__doc__
+    return run
 
 
 @test
@@ -279,66 +306,79 @@ def test_hierarchy_tracks_are_sequences():
 
 
 @test
-def test_hierarchy_long_turn_keeps_its_way():
-    """270 degrees between two keys stays 270, in steps under half a circle."""
+@_cases
+def test_hierarchy_turn_keeps_its_way():
+    """A turn keeps its sum and never steps half a circle between two keys:
+    through a whole export, and in the thinning of a loop alone."""
     keyframes = load_package_module("rif.keyframes")
-    collection, upper, lower = _two_sticks()
-    _key_part(lower, "rotation_euler",
-              [(1, (0, 0, 0)), (25, (0, 0, 4.71238898038469))])
-    data, _notes, problems = _bake_file(collection)
-    assert not problems, problems
-    frames = _hierarchy_keys(data)["lower"][0][3]
-    steps = [keyframes.turn_between(a[0], b[0])
-             for a, b in zip(frames, frames[1:])]
-    assert max(steps) < 180.0 and abs(sum(steps) - 270.0) < 0.1, steps
+
+    def hierarchy_long_turn_keeps_its_way():
+        """270 degrees between two keys stays 270, in steps under half a
+        circle."""
+        collection, _upper, lower = _two_sticks()
+        _key_part(lower, "rotation_euler",
+                  [(1, (0, 0, 0)), (25, (0, 0, 4.71238898038469))])
+        data, _notes, problems = _bake_file(collection)
+        assert not problems, problems
+        frames = _hierarchy_keys(data)["lower"][0][3]
+        steps = [keyframes.turn_between(a[0], b[0])
+                 for a, b in zip(frames, frames[1:])]
+        assert max(steps) < 180.0 and abs(sum(steps) - 270.0) < 0.1, steps
+
+    def hierarchy_spin_never_leaves_half_a_turn():
+        """A steady full turn from a tilted start keeps its keys well under
+        180."""
+        from mathutils import Quaternion
+        tilt = Quaternion((1.0, 0.0, 0.0), 0.5)
+        for steps in (24, 25, 30, 60, -24, -60):
+            samples = []
+            way, steps = 1 if steps > 0 else -1, abs(steps)
+            for step in range(steps + 1):
+                turn = tilt @ Quaternion(
+                    (0.0, 0.0, 1.0), way * 6.283185307179586 * step / steps)
+                samples.append((step / steps, (0.0, 0.0, 0.0),
+                                (turn.x, turn.y, turn.z, turn.w)))
+            frames = keyframes.frames_from_samples(samples, True)
+            turns = [frame[0] for frame in frames] + [frames[0][0]]
+            gaps = [keyframes.turn_between(a, b)
+                    for a, b in zip(turns, turns[1:])]
+            assert max(gaps) < 121.0, (steps, gaps)
+            assert abs(sum(gaps) - 360.0) < 0.1, (steps, gaps)
+            assert len(frames) < 6, (steps, len(frames))
+
+    return (hierarchy_long_turn_keeps_its_way,
+            hierarchy_spin_never_leaves_half_a_turn)
 
 
 @test
-def test_hierarchy_spin_never_leaves_half_a_turn():
-    """A steady full turn from a tilted start keeps its keys well under 180."""
-    keyframes = load_package_module("rif.keyframes")
-    from mathutils import Quaternion
-    tilt = Quaternion((1.0, 0.0, 0.0), 0.5)
-    for steps in (24, 25, 30, 60, -24, -60):
-        samples = []
-        way, steps = 1 if steps > 0 else -1, abs(steps)
-        for step in range(steps + 1):
-            turn = tilt @ Quaternion((0.0, 0.0, 1.0),
-                                     way * 6.283185307179586 * step / steps)
-            samples.append((step / steps, (0.0, 0.0, 0.0),
-                            (turn.x, turn.y, turn.z, turn.w)))
-        frames = keyframes.frames_from_samples(samples, True)
-        turns = [frame[0] for frame in frames] + [frames[0][0]]
-        gaps = [keyframes.turn_between(a, b) for a, b in zip(turns, turns[1:])]
-        assert max(gaps) < 121.0, (steps, gaps)
-        assert abs(sum(gaps) - 360.0) < 0.1, (steps, gaps)
-        assert len(frames) < 6, (steps, len(frames))
-
-
-@test
-def test_hierarchy_radius_reaches_from_the_hinge():
-    """The radius of a shape is measured from its origin, not its middle."""
-    collection, _upper, _lower = _two_sticks()
-    data, _notes, _problems = _bake_file(collection)
+@_cases
+def test_radius_reaches_from_the_origin():
+    """The radius of a shape is measured from its origin, not its middle: for
+    a part of a model, and for a piece an object breaks into."""
+    collection, upper, _lower = _two_sticks()
     # The stick hangs 1 m down from its hinge and is 0.1 x 0.06 m wide.
     reach = (50 ** 2 + 30 ** 2 + 1000 ** 2) ** 0.5
-    headers = _all_chunk_payloads(data, "SHPHEAD1")
-    assert len(headers) == 2, len(headers)
-    for header in headers:
-        assert abs(struct.unpack_from("<f", header, 32)[0] - reach) < 0.01
-    for centre in _all_chunk_payloads(data, "SHPCENTR"):
-        assert abs(struct.unpack_from("<f", centre, 12)[0] - reach) < 0.01
 
+    def hierarchy_radius_reaches_from_the_hinge():
+        """The radius of a part is measured from its hinge."""
+        data, _notes, _problems = _bake_file(collection)
+        headers = _all_chunk_payloads(data, "SHPHEAD1")
+        assert len(headers) == 2, len(headers)
+        for header in headers:
+            assert abs(struct.unpack_from("<f", header, 32)[0] - reach) < 0.01
+        for centre in _all_chunk_payloads(data, "SHPCENTR"):
+            assert abs(struct.unpack_from("<f", centre, 12)[0] - reach) < 0.01
 
-@test
-def test_piece_radius_reaches_from_its_origin():
-    """A piece that hangs from its origin has the radius measured from there."""
-    collection, upper, lower = _two_sticks()
-    upper.rif_fragments = True
-    chunk = sys.modules[f"{PACKAGE_NAME}.rif.builder"]._fragments_for(upper)
-    reach = (50 ** 2 + 30 ** 2 + 1000 ** 2) ** 0.5
-    (header,) = _all_chunk_payloads(chunk.serialize(), "SUBSHPHD")
-    assert abs(struct.unpack_from("<f", header, 16)[0] - reach) < 0.01
+    def piece_radius_reaches_from_its_origin():
+        """A piece that hangs from its origin has the radius measured from
+        there."""
+        upper.rif_fragments = True
+        chunk = sys.modules[f"{PACKAGE_NAME}.rif.builder"]._fragments_for(upper)
+        (header,) = _all_chunk_payloads(chunk.serialize(), "SUBSHPHD")
+        assert abs(struct.unpack_from("<f", header, 16)[0] - reach) < 0.01
+
+    return (hierarchy_radius_reaches_from_the_hinge,
+            piece_radius_reaches_from_its_origin)
 
 
 @test
@@ -495,38 +535,63 @@ def test_hierarchy_export_leaves_the_scene_alone():
 
 
 @test
-def test_hierarchy_puts_back_every_keyed_value():
-    """A keyed influence or property does not leak, nor stay after export."""
+@_cases
+def test_hierarchy_puts_back_what_is_keyed():
+    """What is keyed on a part is put back as it stood: after an export, and
+    for a property whose name has a bracket in it."""
     collection, upper, lower = _two_sticks()
-    goal = bpy.data.objects.new("goal", None)
-    goal.location = (1.0, 0.0, 2.0)
-    bpy.context.scene.collection.objects.link(goal)
-    pull = upper.constraints.new("COPY_LOCATION")
-    pull.name, pull.target, pull.influence = "a.pull", goal, 0.0
-    upper["power"] = 0.25
-    for frame, value in ((1, 0.0), (11, 1.0)):
-        pull.influence, upper["power"] = value, value
-        pull.keyframe_insert("influence", frame=frame)
-        upper.keyframe_insert('["power"]', frame=frame)
-    action = upper.animation_data.action
-    upper.animation_data.action = None
-    track = upper.animation_data.nla_tracks.new()
-    track.name = "seq0_sub0"
-    track.strips.new("seq0_sub0", 1, action)
-    track.mute = True
-    pull.influence, upper["power"] = 0.0, 0.25
-    _key_part(lower, "rotation_euler", [(1, (0, 0, 0)), (11, (0.5, 0, 0))])
-    action = lower.animation_data.action
-    lower.animation_data.action = None
-    track = lower.animation_data.nla_tracks.new()
-    track.name = "seq1_sub0"
-    track.strips.new("seq1_sub0", 1, action)
-    data, _notes, _problems = _bake_file(collection)
-    first, second = _hierarchy_keys(data)["upper"]
-    assert first[3][-1][1][0] == 1000, first
-    assert {frame[1][0] for frame in second[3]} == {0}, second
-    assert (pull.influence, upper["power"]) == (0.0, 0.25), (
-        pull.influence, upper["power"])
+
+    def hierarchy_puts_back_every_keyed_value():
+        """A keyed influence or property does not leak, nor stay after
+        export."""
+        goal = bpy.data.objects.new("goal", None)
+        goal.location = (1.0, 0.0, 2.0)
+        bpy.context.scene.collection.objects.link(goal)
+        pull = upper.constraints.new("COPY_LOCATION")
+        pull.name, pull.target, pull.influence = "a.pull", goal, 0.0
+        upper["power"] = 0.25
+        for frame, value in ((1, 0.0), (11, 1.0)):
+            pull.influence, upper["power"] = value, value
+            pull.keyframe_insert("influence", frame=frame)
+            upper.keyframe_insert('["power"]', frame=frame)
+        action = upper.animation_data.action
+        upper.animation_data.action = None
+        track = upper.animation_data.nla_tracks.new()
+        track.name = "seq0_sub0"
+        track.strips.new("seq0_sub0", 1, action)
+        track.mute = True
+        pull.influence, upper["power"] = 0.0, 0.25
+        _key_part(lower, "rotation_euler",
+                  [(1, (0, 0, 0)), (11, (0.5, 0, 0))])
+        action = lower.animation_data.action
+        lower.animation_data.action = None
+        track = lower.animation_data.nla_tracks.new()
+        track.name = "seq1_sub0"
+        track.strips.new("seq1_sub0", 1, action)
+        data, _notes, _problems = _bake_file(collection)
+        first, second = _hierarchy_keys(data)["upper"]
+        assert first[3][-1][1][0] == 1000, first
+        assert {frame[1][0] for frame in second[3]} == {0}, second
+        assert (pull.influence, upper["power"]) == (0.0, 0.25), (
+            pull.influence, upper["power"])
+
+    def hierarchy_puts_back_a_property_with_a_bracket_in_its_name():
+        """The path of a custom property is cut where its name begins."""
+        module = _hierarchy_export()
+        names = ('a[b', 'a["b', "a]b", "a[", 'a"]')
+        for name in names:
+            upper[name] = 1.0
+            upper.keyframe_insert(f'["{bpy.utils.escape_identifier(name)}"]',
+                                  frame=1)
+            upper[name] = 0.5
+        pose = module._read_pose(upper)
+        for name in names:
+            upper[name] = 0.0
+        module._write_pose(upper, pose)
+        assert [upper[name] for name in names] == [0.5] * len(names)
+
+    return (hierarchy_puts_back_every_keyed_value,
+            hierarchy_puts_back_a_property_with_a_bracket_in_its_name)
 
 
 @test
@@ -618,24 +683,6 @@ def test_the_camera_part_is_measured_as_the_game_reads_it():
     turn, place, _start, _flags = sequences[0]["frames"]["Camera Root"][0]
     assert place == (0, 252, 0), place
     assert _close(turn, (0.0, 0.0, 0.0, 1.0)), turn
-
-
-@test
-def test_hierarchy_puts_back_a_property_with_a_bracket_in_its_name():
-    """The path of a custom property is cut where its name begins."""
-    module = _hierarchy_export()
-    _collection, upper, _lower = _two_sticks()
-    names = ('a[b', 'a["b', "a]b", "a[", 'a"]')
-    for name in names:
-        upper[name] = 1.0
-        upper.keyframe_insert(f'["{bpy.utils.escape_identifier(name)}"]',
-                              frame=1)
-        upper[name] = 0.5
-    pose = module._read_pose(upper)
-    for name in names:
-        upper[name] = 0.0
-    module._write_pose(upper, pose)
-    assert [upper[name] for name in names] == [0.5] * len(names)
 
 
 @test
