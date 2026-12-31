@@ -397,6 +397,30 @@ def test_hierarchy_refuses_two_answers_for_one_movement():
 
 
 @test
+def test_hierarchy_single_pose_keeps_its_marks():
+    """An opened movement written as one pose carries every mark of it."""
+    collection, upper, lower = _two_sticks()
+    for obj in (upper, lower):
+        _opened_track(obj, "seq3_sub0", [(1, (0.2, 0, 0))], 0, False)
+    strip = upper.animation_data.nla_tracks[0].strips[0]
+    scene = bpy.context.scene
+    scene.timeline_markers.clear()
+    scene.timeline_markers.new("mark 0", frame=int(strip.frame_start))
+    scene.timeline_markers.new("mark 2", frame=int(strip.frame_end))
+    try:
+        data, notes, problems = _bake_file(collection)
+    finally:
+        # A marker belongs to the scene and would mark the next test's keys.
+        scene.timeline_markers.clear()
+    assert not problems, problems
+    keys = _hierarchy_keys(data)
+    # The part the others hang on carries the marks, on its only key.
+    assert [frame[3] for frame in keys["upper"][0][3]] == [1 | 4], keys
+    assert [frame[3] for frame in keys["lower"][0][3]] == [0], keys
+    assert "2 marks, one pose, as its file had it" in notes[0], notes
+
+
+@test
 def test_hierarchy_says_the_names_the_game_asks_for():
     """Both names are said, and a model named like its file is pointed out."""
     module = _hierarchy_export()
