@@ -3972,7 +3972,9 @@ def test_adjmdlep_links_modules_that_share_a_wall():
         peers = [peer for peer, _flags, _point in listed]
         other = 1 - index
         assert other in peers, f"module {index} did not link to {other}: {listed}"
-    # The point is relative to the PEER's origin and must land INSIDE the peer.
+    # The point is a place in the world and must land INSIDE the peer. The loader
+    # subtracts the peer's position from it (`Projload.cpp:2604`), so writing it
+    # already relative takes that away twice.
     # Two unit cubes centred 1 m apart abut at x = 500 mm, and a point exactly
     # on that plane is in the wall: an NPC sent there walks into masonry and
     # stops, which is what happened before the clamp existed.
@@ -3983,11 +3985,53 @@ def test_adjmdlep_links_modules_that_share_a_wall():
     # margin is IntEng's: step 7 of `FUN_00402ae0` puts the coordinate 100 beyond
     # the main module's innermost point on the side the peer lies, and that value
     # is what 95 % of the stock entry points agree with.
-    assert point == (-400, 0, 0), f"arrival should clear the wall: {point}"
-    peer_origin = (1000, 0, 0)
-    absolute = tuple(peer_origin[axis] + point[axis] for axis in range(3))
-    assert absolute == (600, 0, 0), absolute  # cube B spans 500..1500 mm in x
-    print(f"    przybycie do B: {absolute} mm (wewnatrz bryly B)")
+    assert point == (600, 0, 0), point  # cube B spans 500..1500 mm in x
+    print(f"    przybycie do B: {point} mm (wewnatrz bryly B)")
+
+
+@test
+def test_a_creature_arrives_in_a_module_far_from_its_own_origin():
+    """The arrival is right wherever the mesh stands from its object's origin.
+
+    Does what the loader does (`Projload.cpp:2604`: point minus the module's
+    place) and what a creature does with the result (plus the place again), for
+    a shaft modelled 137 m away from its origin beside an ordinary room.
+    """
+    for middle, away in (((100.0, 0.0, 0.0), 137.0), ((100.0, 0.0, 0.0), 0.0),
+                         ((0.0, 0.0, 0.0), 137.0)):
+        room, shaft = _cubes_at([(middle[0] - 1.0, 0.0, 0.0),
+                                 (middle[0] - away, 0.0, 0.0)])
+        for vertex in shaft.data.vertices:
+            vertex.co.x += away
+        bpy.context.view_layer.update()
+        data = build_rif_level([room, shaft], "lvl")
+        places = [struct.unpack_from("<3i", payload, 20)
+                  for payload in _all_chunk_payloads(data, "OBJHEAD1")]
+        (peer, _flags, point), = _adjmdlep_entries(data)[0]
+        loaded = [p - q for p, q in zip(point, places[peer])]
+        arrival = [p + q for p, q in zip(loaded, places[peer])]
+        # 100 mm past the wall between them, as for any other module.
+        wanted = middle[0] * 1000 - 400
+        print(f"    module at {middle[0]:.0f} m, mesh {away:.0f} m from its "
+              f"origin: arrives at x = {arrival[0]}")
+        assert arrival == [wanted, 0, 0], (middle, away, arrival)
+
+
+@test
+def test_a_way_straight_up_is_for_aliens_only():
+    """Modules above each other get flag 0x8, modules side by side do not.
+
+    The loader reads it as `alien_only` (`Projload.cpp:2452`). Without it a
+    marine or predator is sent up the shaft.
+    """
+    low, beside, above = _cubes_at(
+        [(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 0.0, 1.0)])
+    entries = _adjmdlep_entries(build_rif_level([low, beside, above], "lvl"))
+    flags = {(index, peer): value for index, listed in enumerate(entries)
+             for peer, value, _point in listed}
+    print(f"    {flags}")
+    assert flags[0, 1] == flags[1, 0] == 0, flags
+    assert flags[0, 2] == flags[2, 0] == 0x8, flags
 
 
 @test

@@ -54,7 +54,7 @@ S6 F9 (ROOT CAUSE — "empty level with Include Prelight on"):
 from math import sqrt
 
 from . import modules
-from .entry_points import EntryModule, compute_entry_point
+from .entry_points import EntryModule, FLAG_VERTICAL, compute_entry_point
 from .chunks.environment_settings import AVPEnvironmentChunk
 from .chunks.trigger import DeathVolume
 from .chunks.path import PathChunk, PathPoint
@@ -565,13 +565,6 @@ def build_rif_level(objects, level_name, texture_paths=None, texture_sizes=None,
     # module's box before it can write any module's chunk.
     module_bounds = []
     module_origins = []
-    # The frame the engine sees: `OBJHEAD1.location` is the object origin plus the
-    # recentring shift, and `Projload.cpp:2171` builds the AI module's world
-    # position out of exactly that. AI entry points are added to it
-    # (`Dynamics.c:6393`, `bh_far.c:742-744`), so they have to be relative to it
-    # and not to the object origin: a shaft modelled 137 m away from its origin
-    # teleported anything arriving in it 137 m off.
-    module_locations = []
     entry_modules = []
     for obj in objects:
         if obj.type != "MESH":
@@ -595,27 +588,19 @@ def build_rif_level(objects, level_name, texture_paths=None, texture_sizes=None,
             points.append((meters_to_rif(vx), meters_to_rif(vy),
                            meters_to_rif(vz)))
         module_bounds.append(modules.box_of(points))
-        # The shape keeps its vertices local to the object origin, so the
-        # recentring shift is the centre of the LOCAL geometry -- the same number
-        # `_extract_geometry` puts in `origin_offset`.
-        local_bounds = modules.box_of(
-            [(point[0] - world_origin[0], point[1] - world_origin[1],
-              point[2] - world_origin[2]) for point in points])
-        if local_bounds is None:
-            shift = (0, 0, 0)
-        else:
-            low, high = local_bounds
-            shift = tuple((low[axis] + high[axis]) // 2 for axis in range(3))
-        module_locations.append(tuple(world_origin[axis] + shift[axis]
-                                      for axis in range(3)))
 
         # The same numbers in the frame the entry point algorithm wants: local
-        # points plus a place, the way the file stores them.
+        # points plus a place, the way the file stores them. The place in the
+        # file is the middle of the mesh (`origin_offset`), which can be far from
+        # the object's own origin.
+        bound = module_bounds[-1]
+        place = tuple((bound[0][axis] + bound[1][axis]) // 2
+                      for axis in range(3))
         local_points = []
         for world_point in points:
-            local_points.extend((world_point[0] - world_origin[0],
-                                 world_point[1] - world_origin[1],
-                                 world_point[2] - world_origin[2]))
+            local_points.extend((world_point[0] - place[0],
+                                 world_point[1] - place[1],
+                                 world_point[2] - place[2]))
         corners = []
         normal_y = []
         for polygon in obj.data.polygons:
@@ -628,12 +613,11 @@ def build_rif_level(objects, level_name, texture_paths=None, texture_sizes=None,
                 normal = matrix_rotation @ normal
             _nx, ny, _nz = blender_to_rif_axis(normal.x, normal.y, normal.z)
             normal_y.append(ny)
-        bound = module_bounds[-1]
         entry_modules.append(EntryModule(
-            place=world_origin,
-            min_extent=tuple(bound[0][axis] - world_origin[axis]
+            place=place,
+            min_extent=tuple(bound[0][axis] - place[axis]
                              for axis in range(3)),
-            max_extent=tuple(bound[1][axis] - world_origin[axis]
+            max_extent=tuple(bound[1][axis] - place[axis]
                              for axis in range(3)),
             points=local_points,
             polygon_corners=corners,
@@ -654,10 +638,11 @@ def build_rif_level(objects, level_name, texture_paths=None, texture_sizes=None,
                                          entry_modules[peer], floor_below=0.0)
             if (not result.failed_to_place and not result.warned_no_touch
                     and result.axis >= 0):
-                kept.append((peer, result.point))
+                kept.append((peer, result.point,
+                             result.flags & FLAG_VERTICAL))
                 resolved += 1
             else:
-                kept.append((peer, arrival))
+                kept.append((peer, arrival, 0))
         refined[index] = kept
     module_neighbours = refined
 
@@ -784,7 +769,7 @@ def build_rif_level(objects, level_name, texture_paths=None, texture_sizes=None,
                     i, _visibility_peers(obj, visibility, name_to_index, i,
                                          parents, door_peers), door_peers),
                 "adjmdlep": modules.build_adjmdlep(
-                    module_neighbours.get(i, []), module_locations),
+                    module_neighbours.get(i, [])),
                 "modacous": (-1, -1.0, 0),
                 # AIMODMAS on a head, AIMODSLA on a member, nothing for a module
                 # that is its own AI node.
