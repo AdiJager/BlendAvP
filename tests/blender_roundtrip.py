@@ -7787,7 +7787,7 @@ def test_a_converted_level_draws_the_modules_its_file_lists():
                            ([10], [0]), None, ([11], [1])])
     done, _names_kept, waiting = convert.convert_objects(rooms)
     said = convert._summary(done, waiting)
-    assert "behind a shut door" in said, said
+    assert "1 module(s) hide others" in said, said
 
     assert _visible(rooms) == {
         "Room0": [("Room1", 0), ("Room2", 0), ("Room3", 0), ("Room2", 0)],
@@ -7799,6 +7799,228 @@ def test_a_converted_level_draws_the_modules_its_file_lists():
     assert listed["Room0"] == [("Room1", 2), ("Room2", 0), ("Room3", 0),
                                ("Room2", 0)], listed
     assert listed["Room3"] == [("Room1", 1)], listed
+
+
+@test
+def test_convert_gives_the_world_the_sky_and_abilities_of_the_level():
+    """The export writes them back as the file had them, and once only."""
+    operators = load_operators()
+    convert = _load_convert()
+    from rif.chunks.environment_settings import unpack_bits
+
+    for name in ("rif_stars_in_sky", "rif_predator_grappling_hook",
+                 "rif_marine_jetpack"):
+        if not hasattr(bpy.types.World, name):
+            setattr(bpy.types.World, name,
+                    bpy.props.BoolProperty(default=False))
+    if not hasattr(bpy.types.World, "rif_sky_colour"):
+        bpy.types.World.rif_sky_colour = bpy.props.FloatVectorProperty(
+            subtype="COLOR", size=3, min=0.0, max=1.0,
+            default=(0.0129, 0.0129, 0.0129))
+    _clear_scene()
+    scene = bpy.context.scene
+    scene.world = bpy.data.worlds.new("Sky")
+    scene.world.use_nodes = True
+    level = bpy.data.collections.new("Lvl")
+    scene.collection.children.link(level)
+    level["avp_env_level_name"] = "Lvl"
+    for name, value in (("sky_red", 30), ("sky_green", 30), ("sky_blue", 60),
+                        ("stars_in_sky", 1), ("predator_grappling_hook", 1),
+                        ("marine_jetpack", 0)):
+        level[f"avp_env_avpenvir_{name}"] = value
+    # 256 to one step of 255, so this is 3.
+    level["avp_env_ambience_value"] = 655
+    try:
+        # A World without a Background node takes all but the general light.
+        bare = bpy.data.worlds.new("Bare")
+        bare.use_nodes = True
+        for node in list(bare.node_tree.nodes):
+            if node.type == "BACKGROUND":
+                bare.node_tree.nodes.remove(node)
+        whole = scene.world
+        scene.world = bare
+        given = convert.convert_level_settings(scene)
+        assert given == ("sky", "abilities"), given
+        scene.world = whole
+        assert convert.convert_level_settings(scene) == (
+            "sky", "abilities", "general light")
+        general = rif_lighting.world_ambient_level(
+            *operators._world_color_strength(bpy.context))
+        assert general == 3, general
+        settings = operators._envir_settings(bpy.context)
+        assert settings["sky_colour"] == (30, 30, 60), settings
+        bits = unpack_bits(settings["bits"])
+        assert bits["stars_in_sky"] and bits["predator_grappling_hook"], bits
+        assert not bits["marine_jetpack"], bits
+        # The user's from now on.
+        scene.world.rif_stars_in_sky = False
+        assert not convert.convert_level_settings(scene)
+        assert not scene.world.rif_stars_in_sky
+        # Two levels: whose sky would it be?
+        del scene.world[convert.CONVERTED_PROP]
+        other = bpy.data.collections.new("Other")
+        scene.collection.children.link(other)
+        other["avp_env_avpenvir_sky_red"] = 99
+        assert not convert.convert_level_settings(scene)
+    finally:
+        for collection in (level, bpy.data.collections.get("Other")):
+            if collection is not None:
+                bpy.data.collections.remove(collection)
+
+
+def _ensure_door_properties():
+    """Give `bpy.types.Object` the door settings the add-on registers."""
+    _ensure_link_properties()
+    _ensure_module_stub_properties()
+    for name in ("locked", "proximity", "open", "lift", "horizontal"):
+        if not hasattr(bpy.types.Object, f"rif_module_door_{name}"):
+            setattr(bpy.types.Object, f"rif_module_door_{name}",
+                    bpy.props.BoolProperty(default=name in ("locked",
+                                                            "proximity")))
+    for name, default in (("open_seconds", 1.0), ("close_seconds", 0.5)):
+        if not hasattr(bpy.types.Object, f"rif_module_door_{name}"):
+            setattr(bpy.types.Object, f"rif_module_door_{name}",
+                    bpy.props.FloatProperty(default=default))
+
+
+def _opened_door(name, **props):
+    """Return a module and its shut shape, as BlendRIF opens a door."""
+    room = _opened_cube(f"Lvl_{name}", avp_obj_flags=0x200, avp_tag=name,
+                        **props)
+    shut = _opened_cube(f"Lvl_{name}_morph0", avp_tag=f"{name}_morph0",
+                        avp_type="morph", avp_morph_parent=name,
+                        avp_morph_index=0)
+    # The shut shape: the same corners, the top ones a metre lower.
+    for vertex in shut.data.vertices:
+        if vertex.co.z > 0:
+            vertex.co.z -= 1.0
+    return room, shut
+
+
+def _door_strategies(data):
+    """Return `(flags, open tenths, close tenths)` of every door strategy."""
+    found = []
+    for payload in _all_chunk_payloads(data, "AVPSTRAT"):
+        if struct.unpack_from("<i", payload, 8)[0] == 50:
+            found.append((struct.unpack_from("<i", payload, 20)[0],
+                          payload[24], payload[25]))
+    return found
+
+
+@test
+def test_convert_makes_a_door_of_a_module_with_a_second_shape():
+    """No strategy in the file: the game opens it on approach, 1 s and 0.5 s."""
+    _ensure_door_properties()
+    convert = _load_convert()
+    _clear_scene()
+    room, shut = _opened_door("Gate")
+    place = shut.matrix_world.copy()
+    done, _names_kept, waiting = convert.convert_objects([room, shut])
+    bpy.context.view_layer.update()
+    assert done["door"] == 1 and not waiting, (done, waiting)
+    assert room.rif_module_door and room.rif_module_door_proximity
+    assert not room.rif_module_door_locked and not room.rif_module_door_lift
+    assert not room.rif_module_door_open
+    assert not room.rif_module_door_horizontal
+    assert room.rif_module_door_open_seconds == 1.0
+    assert room.rif_module_door_close_seconds == 0.5
+    assert shut.parent == room and shut.matrix_world == place
+    assert "1 door(s)" in convert._summary(done, waiting)
+
+    data = build_rif_level([room, shut], "lvl")
+    assert data.count(b"OBJHEAD1") == 1, "the shut shape went out as a module"
+    assert data.count(b"SHPMORPH") == 1 and data.count(b"SUBSHAPE") == 1
+    assert _door_strategies(data) == [(0x02, 10, 5)], _door_strategies(data)
+
+
+@test
+def test_doors_whose_names_differ_only_in_capitals_are_told_apart():
+    """Each gets its own shut shape, and a name in other capitals still fits."""
+    _ensure_door_properties()
+    convert = _load_convert()
+    _clear_scene()
+    upper, upper_shut = _opened_door("Gate")
+    lower, lower_shut = _opened_door("gate")
+    other, other_shut = _opened_door("Hatch")
+    other_shut["avp_morph_parent"] = "HATCH"
+    # A module that has no second shape must not take the one of a module
+    # whose name is the same but for its capitals.
+    plain = _opened_cube("Lvl_Lock", avp_obj_flags=0x200, avp_tag="Lock")
+    locked, locked_shut = _opened_door("lock")
+    done, _names_kept, waiting = convert.convert_objects(
+        list(bpy.context.scene.objects))
+    assert done["door"] == 4 and not waiting, (done, waiting)
+    assert upper_shut.parent == upper and lower_shut.parent == lower
+    assert other_shut.parent == other
+    assert locked_shut.parent == locked and not plain.rif_module_door
+
+
+@test
+def test_a_converted_door_keeps_what_its_strategy_says():
+    """Locked, worked by a switch, two seconds to open, the game's own time to shut."""
+    _ensure_door_properties()
+    convert = _load_convert()
+    _clear_scene()
+    room, shut = _opened_door("Gate", avp_strat_type=50, avp_strat_name="door",
+                              avp_door_flags=0x19, avp_door_time_open=20,
+                              avp_door_time_close=0)
+    done, _names_kept, waiting = convert.convert_objects([room, shut])
+    assert done["door"] == 1 and not waiting, (done, waiting)
+    assert room.rif_module_door_locked and room.rif_module_door_lift
+    assert room.rif_module_door_horizontal
+    assert not room.rif_module_door_proximity
+    assert not room.rif_module_door_open
+    assert _door_strategies(build_rif_level([room, shut], "lvl")) == [
+        (0x19, 20, 0)]
+
+    # The settings are the user's from now on.
+    room.rif_module_door_locked = False
+    done, _names_kept, waiting = convert.convert_objects([room, shut])
+    assert not done["door"] and not room.rif_module_door_locked, done
+
+
+@test
+def test_convert_leaves_what_it_cannot_make_a_door_of():
+    """No shut shape, three shapes, or a strategy that is not a door's."""
+    _ensure_door_properties()
+    convert = _load_convert()
+    _clear_scene()
+    # Opened without Import Morph: the strategy is there, the shape is not.
+    bare = _opened_cube("Lvl_Bare", avp_obj_flags=0x200, avp_tag="Bare",
+                        avp_strat_type=50, avp_strat_name="door",
+                        avp_door_flags=0x02)
+    triple, _shut = _opened_door("Triple")
+    _opened_cube("Lvl_Triple_morph1", avp_tag="Triple_morph1",
+                 avp_type="morph", avp_morph_parent="Triple",
+                 avp_morph_index=1)
+    switched, _shut = _opened_door("Switched", avp_strat_type=59,
+                                   avp_type="switch",
+                                   avp_switch_kind="switch_door")
+    done, _names_kept, waiting = convert.convert_objects(
+        list(bpy.context.scene.objects))
+    assert not done["door"], done
+    assert not (bare.rif_module_door or triple.rif_module_door
+                or switched.rif_module_door)
+    # Other doors of the level have their shut shapes, so Import Morph was
+    # ticked and this one has none in the file.
+    assert dict(waiting) == {"door with no second shape": 1,
+                             "door with more than two shapes": 1,
+                             "door with a switch of its own": 1,
+                             "behavior": 1}, dict(waiting)
+    said = convert._summary(done, waiting)
+    assert ("Doors left as plain modules: 1 worked by a switch of their own, "
+            "1 with more than two shapes, 1 with a door's behavior and no "
+            "second shape in the file") in said, said
+    assert "Not converted: 1 behavior(s)" in said, said
+
+    # No shut shape in the whole level: Import Morph was not ticked.
+    _clear_scene()
+    _opened_cube("Lvl_Bare", avp_obj_flags=0x200, avp_tag="Bare",
+                 avp_strat_type=50, avp_strat_name="door", avp_door_flags=0x02)
+    done, _names_kept, waiting = convert.convert_objects(
+        list(bpy.context.scene.objects))
+    assert dict(waiting) == {"door without its shut shape": 1}, dict(waiting)
+    assert "Import Morph in BlendRIF" in convert._summary(done, waiting)
 
 
 @test
