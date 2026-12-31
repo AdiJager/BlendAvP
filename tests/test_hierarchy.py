@@ -397,6 +397,19 @@ def test_hierarchy_refuses_two_answers_for_one_movement():
 
 
 @test
+def test_hierarchy_says_the_names_the_game_asks_for():
+    """Both names are said, and a model named like its file is pointed out."""
+    module = _hierarchy_export()
+    note, warning = module.name_notes("Template", "hnpchugger")
+    assert "'Template'" in note and "'hnpchugger'" in note, note
+    assert warning is None, warning
+    # The game compares the file's name in any capitals.
+    note, warning = module.name_notes("hnpchugger", "HNPCHUGGER")
+    assert "'hnpchugger'" in note, note
+    assert warning and "'Template'" in warning, warning
+
+
+@test
 @_cases
 def test_hierarchy_turn_keeps_its_way():
     """A turn keeps its sum and never steps half a circle between two keys:

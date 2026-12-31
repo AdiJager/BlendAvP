@@ -87,7 +87,7 @@ from bpy.props import (
 )
 from bpy_extras.io_utils import ExportHelper, ImportHelper
 from mathutils import Vector
-from .hierarchy_export import bake_hierarchy
+from .hierarchy_export import bake_hierarchy, name_notes
 from .rif.builder import (build_rif_bytes, build_rif_multi, build_rif_level,
                           build_rif_hierarchy, _texture_animations_for,
                           FIRST_BITMAP_INDEX)
@@ -561,7 +561,7 @@ class RIF_OT_export(bpy.types.Operator, ExportHelper):
 
 
 class RIF_OT_export_hierarchy(bpy.types.Operator, ExportHelper):
-    """Export the active collection as an animated model for avp_huds. The file keeps its name inside, so do not rename it."""
+    """Export the active collection as an animated model for avp_huds. The game asks for it by the file's name and by the collection's, which is the model's name. The file keeps its name inside, so do not rename it."""
 
     bl_idname = "export_scene.rif_hierarchy"
     bl_label = "Export RIF Hierarchy"
@@ -636,12 +636,17 @@ class RIF_OT_export_hierarchy(bpy.types.Operator, ExportHelper):
         if unknown_sizes:
             problems.append("No image size, written as 128x128: "
                             + ", ".join(unknown_sizes[:4]))
+        named, same_as_file = name_notes(collection.name,
+                                         Path(self.filepath).stem)
+        if same_as_file:
+            problems.append(same_as_file)
         with open(self.filepath, "wb") as handle:
             handle.write(data)
         for problem in problems:
             _report(self, {"WARNING"}, problem)
         for note in notes:
             _report(self, {"INFO"}, note)
+        _report(self, {"INFO"}, named)
         _report(self, {"INFO"},
                 f"Wrote {len(data)} bytes to {self.filepath}: {len(parts)} "
                 f"parts, {len(sequences)} sequences")

@@ -52,6 +52,28 @@ WIDEST_TURN_DEG = 170.0
 SIZE_TOLERANCE = 0.001
 
 
+def name_notes(model, file_name):
+    """Return (note, warning or None) on the two names a model is found by.
+
+    The game asks for a model by the name of its file and by its own
+    (`Projload.cpp`, `GetNamedHierarchyFromLibrary`): the file's in any
+    capitals, the model's letter for letter, and `Template` where its code names
+    only the file. The model's name is the collection's. An importer that names
+    a collection after the file it opened leaves the two alike, while nearly
+    all of the game's files name their model otherwise, and a model the game
+    cannot find is as good as missing. So that case is pointed out.
+    """
+    note = (f"The model is named {model!r} and its file {file_name!r}. The "
+            f"game finds it by exactly these two names")
+    if model.lower() != file_name.lower():
+        return note, None
+    return note, (
+        f"The model has the name of its file, {model!r}. A collection opened "
+        f"from a game file may have been named after that file, and the game "
+        f"asks for the model's own name, 'Template' where its code names only "
+        f"the file. If so, give the collection that name and export again")
+
+
 def hierarchy_parts(collection):
     """Return `[(object, parent object or None)]`, sorted by part name.
 
