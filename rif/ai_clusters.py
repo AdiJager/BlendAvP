@@ -72,7 +72,7 @@ def without_internal_edges(neighbours, master_of):
     """
     filtered = {}
     for index, pairs in neighbours.items():
-        kept = [(peer, arrival) for peer, arrival in pairs
-                if node_of(master_of, peer) != node_of(master_of, index)]
+        kept = [pair for pair in pairs
+                if node_of(master_of, pair[0]) != node_of(master_of, index)]
         filtered[index] = kept
     return filtered

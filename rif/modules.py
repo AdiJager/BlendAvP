@@ -30,8 +30,8 @@ them.
 `AIMODMAS` / `AIMODSLA` cluster modules into AI modules and are **optional**:
 `Als-dm.RIF`, `Base.RIF` and `Battle.RIF` have none of either and work. A module
 with no AI chunks is simply its own AI module, which is the case this exporter
-writes, so `entry_point` is measured from that module's own origin — the engine
-adds `m_world` back (`Dynamics.c:6393`).
+writes. `entry_point` is a place in the world: the loader subtracts `m_world`
+from it (`Projload.cpp:2604`) and the engine adds it back (`Dynamics.c:6393`).
 
 See `context/NOTES_MODULES.md` for the full reconnaissance.
 """
@@ -279,26 +279,18 @@ def build_listed_vmdarray(self_index, rows, door_peers):
     return entries
 
 
-def build_adjmdlep(neighbour_list, origins, vertical=()):
+def build_adjmdlep(neighbour_list):
     """Return the ADJMDLEP entries for one module.
 
-    Each entry is `(object_index, flags, (x, y, z))`. The point is **relative to
-    the listed peer's origin**, not to the listing module's: the engine files
-    these under the destination (`Projload.cpp:2454`) and reads them back as
-    `destination->m_aimodule->m_world + position` (`Dynamics.c:6393`). Writing
-    them in the wrong frame puts every arrival point off by the distance between
-    the two modules.
+    Each entry is `(object_index, flags, (x, y, z))`. The point is **a place in
+    the world**, inside the listed peer: 31,821 of the 32,060 points in the
+    shipped levels whose peer is away from the world origin are. The loader makes
+    them relative itself (`Projload.cpp:2604`), so a point written relative loses
+    the peer's position twice and lands outside it.
 
-    `vertical` names the peers reached through a vent or shaft. They carry
-    `AdjacentModuleFlag_Vertical` (0x8), which `Projload.cpp:2452` turns into
-    `alien_only`, so marines and predators will not use that link.
+    `neighbour_list` holds `(peer, arrival, flags)`. A way straight up or down
+    carries `AdjacentModuleFlag_Vertical` (0x8), which `Projload.cpp:2452` turns
+    into `alien_only`, so marines and predators will not use that link.
     """
-    vertical = set(vertical)
-    entries = []
-    for peer, arrival in neighbour_list:
-        origin = origins[peer]
-        relative = (arrival[0] - origin[0], arrival[1] - origin[1],
-                    arrival[2] - origin[2])
-        flags = 0x8 if peer in vertical else 0
-        entries.append((peer, flags, relative))
-    return entries
+    return [(peer, flags, tuple(arrival))
+            for peer, arrival, flags in neighbour_list]
