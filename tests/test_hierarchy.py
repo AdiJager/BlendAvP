@@ -1009,18 +1009,39 @@ def test_hierarchy_summary_tells_what_will_be_written():
 
     scene = bpy.context.scene
     scene.frame_start, scene.frame_end = 1, 37
-    window = SimpleNamespace(track_sequences=Rows([0]), scene_sequences=Rows())
-    context = SimpleNamespace(scene=scene, collection=collection,
-                              view_layer=bpy.context.view_layer)
-    load_operators().RIF_OT_export_hierarchy._read_summary(window, context)
+    # The lines are kept on the window manager, not on the export: what an
+    # export carries, Blender prints after its name in the Info editor.
+    operators = load_operators()
+    carried = operators.RIF_OT_export_hierarchy.__annotations__
+    assert not [name for name, kept in carried.items()
+                if kept.function is bpy.props.CollectionProperty], carried
+    lists = SimpleNamespace(track_sequences=Rows([0]), scene_sequences=Rows())
+    window = SimpleNamespace()
+    context = SimpleNamespace(
+        scene=scene, collection=collection, view_layer=bpy.context.view_layer,
+        window_manager=SimpleNamespace(rif_hud_export_lists=lists))
+    operators.RIF_OT_export_hierarchy._read_summary(window, context)
     assert window._summary == {"NLA_TRACKS": ("sticks", 2),
                                "SCENE": ("sticks", 2)}, window._summary
     assert [(row.name, row.length_ms, row.goes_round)
-            for row in window.track_sequences] == [
-        ("seq0_sub0", 1000, -1), ("seq3_sub1", 500, -1)], window.track_sequences
+            for row in lists.track_sequences] == [
+        ("seq0_sub0", 1000, -1), ("seq3_sub1", 500, -1)], lists.track_sequences
     assert [(row.name, row.length_ms, row.goes_round)
-            for row in window.scene_sequences] == [
-        ("seq0_sub0", 1500, -1)], window.scene_sequences
+            for row in lists.scene_sequences] == [
+        ("seq0_sub0", 1500, -1)], lists.scene_sequences
+    # A window that closes leaves the lines alone. Asked for a second time,
+    # the export opens its new window before the old one closes, and an old
+    # window that emptied them would leave the new one with nothing to show.
+    assert "cancel" not in vars(operators.RIF_OT_export_hierarchy)
+    # They are emptied when the next window opens, and filled for it,
+    operators.RIF_OT_export_hierarchy._read_summary(window, context)
+    assert len(lists.track_sequences) == 2, lists.track_sequences
+    assert len(lists.scene_sequences) == 1, lists.scene_sequences
+    # and when an export starts.
+    operators._forget_export_window_lists(context)
+    assert not lists.track_sequences and not lists.scene_sequences, lists
+    operators.RIF_OT_export_hierarchy._read_summary(window, context)
+    assert len(lists.track_sequences) == 2, lists.track_sequences
 
     # A model opened from a file keeps what its file said on every action:
     # the length in milliseconds, 0 for "the game decides", and whether the
@@ -1065,9 +1086,9 @@ def test_hierarchy_summary_tells_what_will_be_written():
         assert "'seq3_sub1' has two values of avp_sequence_time" in str(exc), exc
     else:
         raise AssertionError("a sequence with two lengths was listed")
-    load_operators().RIF_OT_export_hierarchy._read_summary(window, context)
+    operators.RIF_OT_export_hierarchy._read_summary(window, context)
     assert "has two values of" in window._summary["NLA_TRACKS"], window._summary
-    assert not window.track_sequences, window.track_sequences
+    assert not lists.track_sequences, lists.track_sequences
 
     # A collection the export refuses is not listed either: the window gives
     # the export's own reason, in both modes. Here a part hangs on nothing.
@@ -1078,11 +1099,26 @@ def test_hierarchy_summary_tells_what_will_be_written():
         assert "hangs on exactly one part" in str(exc), exc
     else:
         raise AssertionError("a collection with two roots was listed")
-    load_operators().RIF_OT_export_hierarchy._read_summary(window, context)
+    operators.RIF_OT_export_hierarchy._read_summary(window, context)
     assert all("hangs on exactly one part" in reason
                for reason in window._summary.values()), window._summary
-    assert not window.scene_sequences, window.scene_sequences
+    assert not lists.scene_sequences, lists.scene_sequences
 
+    # A fault in reading the scene that is no refusal of the export's must
+    # not keep the window shut: it is shown in words, for both modes, and
+    # nothing is listed.
+    def broken(*_args):
+        raise RuntimeError("the scene could not be read")
+
+    reader, operators.export_summary = operators.export_summary, broken
+    try:
+        operators.RIF_OT_export_hierarchy._read_summary(window, context)
+    finally:
+        operators.export_summary = reader
+    assert all(reason == "The sequences could not be listed: RuntimeError: "
+               "the scene could not be read"
+               for reason in window._summary.values()), window._summary
+    assert not lists.track_sequences and not lists.scene_sequences, lists
 
     # With no tracks, what plays now is the one sequence.
     collection, _upper, lower = _two_sticks()
@@ -1127,7 +1163,10 @@ def test_hierarchy_window_shows_what_will_be_written():
     from types import SimpleNamespace
     operators = load_operators()
     panel = operators.RIF_OT_export_hierarchy._draw_summary
-    context = SimpleNamespace(collection=SimpleNamespace(name="sticks"))
+    lists = SimpleNamespace(track_sequences=[0] * 11, scene_sequences=[0])
+    context = SimpleNamespace(
+        collection=SimpleNamespace(name="sticks"),
+        window_manager=SimpleNamespace(rif_hud_export_lists=lists))
     layout = _SummaryLayout(record_icons=True)
 
     def drawn(window):
@@ -1139,8 +1178,7 @@ def test_hierarchy_window_shows_what_will_be_written():
     # The list is the one of the Animation Mode that is chosen, and so is an
     # error: here the tracks cannot be listed and the playback range can.
     window = SimpleNamespace(
-        animation_mode="NLA_TRACKS", track_sequences=[0] * 11,
-        scene_sequences=[0],
+        animation_mode="NLA_TRACKS",
         _summary={"NLA_TRACKS": ("pred_hud", 23), "SCENE": ("pred_hud", 23)})
     assert drawn(window) == [
         "pred_hud", "Parts", "23", "Sequences", "11",
@@ -1176,9 +1214,17 @@ def test_hierarchy_window_shows_what_will_be_written():
         layout.reset()
         row = SimpleNamespace(name=item[0], length_ms=item[1],
                               goes_round=item[2])
-        line(None, None, layout, SimpleNamespace(loop_mode=loop), row, 0,
-             None, "", 0)
+        export = SimpleNamespace(loop_mode=loop)
+        browser = SimpleNamespace(
+            space_data=SimpleNamespace(active_operator=export))
+        line(None, browser, layout, None, row, 0, None, "", 0)
         assert [call[1] for call in layout.calls] == words, layout.calls
+    # Drawn where no export's window is open, a row of a new sequence still
+    # draws, as for Auto.
+    layout.reset()
+    line(None, SimpleNamespace(space_data=None), layout, None, row, 0, None,
+         "", 0)
+    assert [call[1] for call in layout.calls] == ["wave", "0.50 s", "Auto"]
 
 
 @test
