@@ -4035,6 +4035,27 @@ def test_a_way_straight_up_is_for_aliens_only():
 
 
 @test
+def test_adjmdlep_leaves_out_what_is_not_a_module():
+    """A pickup in a room is no neighbour: entry points lead to modules only.
+
+    The loader skips an entry that names no module (`Projload.cpp:2425-2427`),
+    so such an entry does nothing in the game and has no place in the file.
+    """
+    # Two rooms that share a wall, and a small box inside the first one, as a
+    # mapper places a pickup.
+    first, second, pickup = _cubes_at(
+        [(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 0.0, 0.0)])
+    pickup.scale = (0.2, 0.2, 0.2)
+    pickup.rif_object_type = "SIMPLE_OBJECT"
+    bpy.context.view_layer.update()
+    data = build_rif_level([first, second, pickup], "lvl")
+    entries = _adjmdlep_entries(data)
+    # The pickup carries no list of its own, and neither room lists it.
+    peers = [[peer for peer, _flags, _point in listed] for listed in entries]
+    assert peers == [[1], [0]], peers
+
+
+@test
 def test_entry_point_lands_inside_the_peer():
     """The algorithm puts the point a margin inside the module being entered.
 
