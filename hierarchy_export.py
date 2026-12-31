@@ -318,19 +318,50 @@ def _kept(name, actions, prop):
     return next(iter(said), None)
 
 
+def _kept_loops(name, actions):
+    """Return whether an opened movement goes round, or None for a new one."""
+    kept = _kept(name, actions, LOOPS_PROP)
+    return None if kept is None else bool(kept)
+
+
+def _plays_ms(movement, rate):
+    """Return how long a movement plays in the scene, in milliseconds."""
+    return (movement["end"] - movement["start"]) / rate * 1000.0
+
+
+def plays_as_opened(movement, rate):
+    """True when an opened movement still plays as long as the importer set it.
+
+    The importer lays a movement out over exactly the length its file gave:
+    measured on the game's twelve files of one model each, 159 of their 169
+    movements play that length to the frame, and the other 10 are single poses
+    that play one frame. So half a frame is room enough for rounding, and a
+    movement made one frame longer or shorter no longer counts as untouched.
+    """
+    kept = movement["length"]
+    if kept is None or kept < 0:
+        return False
+    plays = _plays_ms(movement, rate)
+    half_frame = 500.0 / rate
+    # A length of 0 is shown as one second, and as one frame for a single pose.
+    return (abs(plays - (kept or 1000)) <= half_frame
+            or (kept == 0 and plays <= 1000.0 / rate + half_frame))
+
+
 def length_ms(movement, rate):
     """Return the length a movement is written with, in milliseconds.
 
-    A movement opened from a file keeps the length it had there, 0 included.
-    Half of the game's own movements have 0, and the game plays those in one
-    second (`HModel.c`, `InitHModelSequence`). What plays in Blender cannot
-    stand in for it: a movement of a single pose plays one frame there, and
-    would be written a sixtieth of a second long. A new movement lasts as long
-    as it plays at `rate` frames a second.
+    A movement opened from a file and left as long as it was keeps the length
+    it had there, 0 included. Half of the game's own movements have 0, and the
+    game plays those in one second (`HModel.c`, `InitHModelSequence`). What
+    plays in Blender cannot stand in for it: a single pose plays one frame
+    there, and would be written a sixtieth of a second long. Any other
+    movement, new or made longer or shorter in Blender, lasts as long as it
+    plays at `rate` frames a second.
     """
-    if movement["length"] is not None:
+    if plays_as_opened(movement, rate):
         return movement["length"]
-    return int(round((movement["end"] - movement["start"]) / rate * 1000.0))
+    return int(round(_plays_ms(movement, rate)))
 
 
 def collect_movements(context, parts, mode):
@@ -362,7 +393,7 @@ def collect_movements(context, parts, mode):
                  "sub_number": 0, "start": start, "end": end,
                  "key_times": times,
                  "length": _kept("seq0_sub0", actions, LENGTH_PROP),
-                 "loops": _kept("seq0_sub0", actions, LOOPS_PROP)}]
+                 "loops": _kept_loops("seq0_sub0", actions)}]
 
     taken = {(int(match[1]), int(match[2]))
              for match in map(SEQUENCE_NAME.match, tracks) if match}
@@ -384,7 +415,6 @@ def collect_movements(context, parts, mode):
                              f"sequence {number}, {sub_number}. Rename one")
         strips = [strip for track in group for strip in track.strips]
         actions = [strip.action for strip in strips]
-        loops = _kept(name, actions, LOOPS_PROP)
         movements.append({
             "track": name, "name": name,
             "number": number, "sub_number": sub_number,
@@ -392,7 +422,7 @@ def collect_movements(context, parts, mode):
             "end": max(strip.frame_end for strip in strips),
             "key_times": set().union(*map(_strip_key_times, strips)),
             "length": _kept(name, actions, LENGTH_PROP),
-            "loops": None if loops is None else bool(loops)})
+            "loops": _kept_loops(name, actions)})
     movements.sort(key=lambda entry: (entry["number"], entry["sub_number"]))
     return movements
 
@@ -594,10 +624,6 @@ def bake_hierarchy(context, collection, mode="NLA_TRACKS", loop="AUTO",
         for movement in movements:
             name = movement["name"]
             time_ms = length_ms(movement, rate)
-            if time_ms < 0:
-                raise ValueError(f"{name!r} has a length of {time_ms} ms in "
-                                 f"{LENGTH_PROP}, and a length cannot be "
-                                 f"less than 0")
             if time_ms > MAX_SEQUENCE_MS:
                 raise ValueError(
                     f"{name!r} lasts {time_ms / 1000.0:.1f} seconds, and a "
@@ -617,9 +643,12 @@ def bake_hierarchy(context, collection, mode="NLA_TRACKS", loop="AUTO",
                 goes_round = loop == "ALWAYS" or (loop == "AUTO" and circle)
             else:
                 goes_round = movement["loops"]
-            problems.extend(_length_not_as_played(movement, time_ms, rate))
             opened = (movement["length"] is not None
                       or movement["loops"] is not None)
+            # The length of its file, when it is no longer the one written.
+            file_ms = (None if movement["length"] is None
+                       or plays_as_opened(movement, rate)
+                       else movement["length"])
             # An opened movement in which nothing moves is a single pose. The
             # game's files give such a movement one key a part (63 of their
             # 1,011 movements), so it is written that way, not as two keys
@@ -638,19 +667,11 @@ def bake_hierarchy(context, collection, mode="NLA_TRACKS", loop="AUTO",
                 "name": name, "number": movement["number"],
                 "sub_number": movement["sub_number"], "time_ms": time_ms,
                 "goes_round": goes_round, "frames": frames,
-                "opened": opened, "one_pose": one_pose})
+                "opened": opened, "one_pose": one_pose, "file_ms": file_ms})
     finally:
         state.restore()
 
-    notes = [
-        f"{entry['name']}: number {entry['number']}, {entry['sub_number']}, "
-        + (f"{entry['time_ms'] / 1000.0:.2f} s, " if entry["time_ms"]
-           else "length 0 (one second in the game), ")
-        + f"{sum(map(len, entry['frames'].values()))} keys, "
-        + ("one pose" if entry["one_pose"]
-           else "goes round" if entry["goes_round"] else "holds its last pose")
-        + (", as its file had it" if entry["opened"] else "")
-        for entry in sequences]
+    notes = list(map(_note, sequences))
     parts = []
     for obj, parent in pairs:
         location, rotation, scale, _skewed = standing[obj]
@@ -665,27 +686,24 @@ def bake_hierarchy(context, collection, mode="NLA_TRACKS", loop="AUTO",
     return parts, sequences, notes, problems
 
 
-def _length_not_as_played(movement, time_ms, rate):
-    """Name an opened movement that plays longer or shorter than it is written.
+def _note(entry):
+    """Return the one line that says how a movement was written."""
+    def seconds(time_ms):
+        return f"{time_ms / 1000.0:.2f} s" if time_ms else "length 0"
 
-    Stretching its strip changes how it plays in Blender and not the number its
-    file had, which is the one that is written. Said, so that nobody waits for a
-    change in the game that will not come.
-    """
-    if movement["length"] is None:
-        return []
-    plays = (movement["end"] - movement["start"]) / rate * 1000.0
-    frame = 1000.0 / rate + 1.0
-    # The importer shows a length of 0 as one second, and as one frame when the
-    # movement is a single pose.
-    if abs(plays - (time_ms or 1000)) <= frame or (not time_ms
-                                                    and plays <= frame):
-        return []
-    written = (f"{time_ms / 1000.0:.2f} s long" if time_ms
-               else "with length 0, which the game plays in one second")
-    return [f"{movement['name']!r} plays {plays / 1000.0:.2f} s here and is "
-            f"written {written}, as {LENGTH_PROP} on its actions says. Change "
-            f"that number to change it in the game"]
+    length = seconds(entry["time_ms"])
+    if not entry["time_ms"]:
+        length += " (one second, unless the game sets its own)"
+    if entry["file_ms"] is not None:
+        length += f" as it plays here (its file had {seconds(entry['file_ms'])})"
+    way = ("one pose" if entry["one_pose"]
+           else "goes round" if entry["goes_round"] else "holds its last pose")
+    if entry["opened"]:
+        way += (" as its file did" if entry["file_ms"] is not None
+                else ", as its file had it")
+    return (f"{entry['name']}: number {entry['number']}, "
+            f"{entry['sub_number']}, {length}, "
+            f"{sum(map(len, entry['frames'].values()))} keys, {way}")
 
 
 def _sample_movement(context, pairs, movement, standing, problems):

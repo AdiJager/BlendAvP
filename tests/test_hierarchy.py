@@ -325,22 +325,30 @@ def test_hierarchy_opened_movement_keeps_its_length_and_loop():
     """What the importer kept of a movement is written; Loop is for new ones."""
     there_and_back = [(1, (0, 0, 0)), (13, (0.5, 0, 0)), (25, (0, 0, 0))]
     one_way = [(1, (0, 0, 0)), (25, (0.5, 0, 0))]
+    twice_as_long = [(1, (0, 0, 0)), (49, (0.5, 0, 0))]
     for loop in ("ALWAYS", "NEVER"):
         collection, upper, lower = _two_sticks()
         for obj in (upper, lower):
             # Ends as it began and was a second long, but its file said: holds,
             # length 0.
             _opened_track(obj, "seq3_sub0", there_and_back, 0, False)
-            # Plays a second here, and its file said 1.8 s and goes round.
-            _opened_track(obj, "seq3_sub1", one_way, 1800, True)
+            # Plays a second here to within a frame, and its file said 1.01 s
+            # and goes round.
+            _opened_track(obj, "seq3_sub1", one_way, 1010, True)
             # One pose, which plays a single frame here.
             _opened_track(obj, "seq3_sub2", [(1, (0.2, 0, 0))], 0, False)
             # Made in Blender: nothing kept.
             _opened_track(obj, "seq3_sub3", there_and_back, None, None)
+            # Its file said one second, and it was made twice as long here.
+            _opened_track(obj, "seq3_sub4", twice_as_long, 1000, False)
         data, notes, problems = _bake_file(collection, loop=loop)
-        held, round_, pose, new = _hierarchy_keys(data)["upper"]
-        assert [entry[2] for entry in (held, round_, pose)] == [0, 1800, 0], (
+        held, round_, pose, new, longer = _hierarchy_keys(data)["upper"]
+        assert [entry[2] for entry in (held, round_, pose)] == [0, 1010, 0], (
             held[2], round_[2], pose[2])
+        # A movement made longer is written as long as it plays, and said.
+        assert longer[2] == 2000, longer[2]
+        assert ("2.00 s as it plays here (its file had 1.00 s)" in notes[4]
+                and notes[4].endswith("as its file did")), notes[4]
         assert held[3][-1][2] == 65530, held[3][-1]
         assert round_[3][-1][2] < 65530, round_[3][-1]
         # A single pose is one key a part, as in the game's files.
@@ -349,18 +357,15 @@ def test_hierarchy_opened_movement_keeps_its_length_and_loop():
         assert notes[2].endswith("one pose, as its file had it"), notes[2]
         assert new[2] == 1000, new[2]
         assert (new[3][-1][2] < 65530) == (loop == "ALWAYS"), (loop, new[3][-1])
-        assert "length 0 (one second in the game)" in notes[0], notes[0]
+        assert "length 0 (one second, unless the game" in notes[0], notes[0]
         assert notes[0].endswith(
             "holds its last pose, as its file had it"), notes[0]
         assert notes[1].endswith("goes round, as its file had it"), notes[1]
         assert "as its file had it" not in notes[3], notes[3]
-        # The stretched one is named, and so is the one told to go round that
-        # does not end as it begins. The single pose and the length 0 are not.
-        assert len(problems) == 2, problems
-        assert any("'seq3_sub1' goes round but does not end" in problem
-                   for problem in problems), problems
-        assert any("'seq3_sub1' plays 1.00 s here and is written 1.80 s long"
-                   in problem for problem in problems), problems
+        # Only the one told to go round that does not end as it begins is a
+        # problem.
+        assert len(problems) == 1, problems
+        assert "'seq3_sub1' goes round but does not end" in problems[0]
 
 
 @test
@@ -383,15 +388,12 @@ def test_hierarchy_refuses_two_answers_for_one_movement():
             assert repr(changed.name) in str(refused), refused
         else:
             raise AssertionError(f"{prop} = {other!r} was written")
+    # A length below 0 is no length: the movement is written as it plays.
     collection, upper, lower = _two_sticks()
     for obj in (upper, lower):
         _opened_track(obj, "seq3_sub0", keys, -5, False)
-    try:
-        module.bake_hierarchy(bpy.context, collection)
-    except ValueError as refused:
-        assert "a length cannot be less than 0" in str(refused), refused
-    else:
-        raise AssertionError("a length of -5 ms was written")
+    data, _notes, _problems = _bake_file(collection)
+    assert _hierarchy_keys(data)["upper"][0][2] == 1000
 
 
 @test
