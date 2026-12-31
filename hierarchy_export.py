@@ -404,7 +404,8 @@ def _kept(name, actions, prop):
         if action is not None and prop in action:
             try:
                 value = int(action[prop])
-            except (TypeError, ValueError) as error:
+            except (TypeError, ValueError, OverflowError) as error:
+                # Text, a list, not-a-number and infinity all end here.
                 raise ValueError(f"{prop} on {action.name!r} is not a whole "
                                  f"number") from error
             said.setdefault(value, action.name)

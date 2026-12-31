@@ -376,7 +376,8 @@ def test_hierarchy_refuses_two_answers_for_one_movement():
     for prop, other, said in (
             ("avp_sequence_loops", True, "two values of avp_sequence_loops"),
             ("avp_sequence_time", 900, "two values of avp_sequence_time"),
-            ("avp_sequence_time", "soon", "is not a whole number")):
+            ("avp_sequence_time", "soon", "is not a whole number"),
+            ("avp_sequence_time", float("inf"), "is not a whole number")):
         collection, upper, lower = _two_sticks()
         _opened_track(upper, "seq3_sub0", keys, 1000, False)
         changed = _opened_track(lower, "seq3_sub0", keys, 1000, False)
