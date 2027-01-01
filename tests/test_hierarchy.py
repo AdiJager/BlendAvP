@@ -369,6 +369,32 @@ def test_hierarchy_opened_movement_keeps_its_length_and_loop():
 
 
 @test
+def test_hierarchy_note_claims_no_length_for_a_movement_opened_with_none():
+    """Opened with length 0 and played longer: the line quotes no file."""
+    # The importer marks a movement with 0 in two cases: its file had 0, or its
+    # file keeps the length once for the whole movement and not on each part
+    # (the editor's own format, where a model came in two seconds long with 0
+    # on every action). The export cannot tell the two apart, so its line says
+    # what is known: it plays this long here, and it was opened with no length
+    # of its own. A length that did come from the file is still quoted.
+    two_seconds = [(1, (0, 0, 0)), (49, (0.5, 0, 0))]
+    collection, upper, lower = _two_sticks()
+    for obj in (upper, lower):
+        _opened_track(obj, "seq3_sub0", two_seconds, 0, False)
+        _opened_track(obj, "seq3_sub1", two_seconds, 1000, False)
+    data, notes, _problems = _bake_file(collection)
+    none_kept, one_second_kept = _hierarchy_keys(data)["upper"]
+    assert (none_kept[2], one_second_kept[2]) == (2000, 2000), (
+        none_kept[2], one_second_kept[2])
+    assert ("2.00 s as it plays here (it was opened with no length of its own)"
+            in notes[0]), notes[0]
+    assert "its file had" not in notes[0], notes[0]
+    assert notes[0].endswith("as its file did"), notes[0]
+    assert ("2.00 s as it plays here (its file had 1.00 s)"
+            in notes[1]), notes[1]
+
+
+@test
 def test_hierarchy_refuses_two_answers_for_one_movement():
     """A kept value changed on one part's action alone is named, not picked."""
     module = _hierarchy_export()

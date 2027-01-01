@@ -870,9 +870,15 @@ def _note(entry):
     length = seconds(entry["time_ms"])
     if not entry["time_ms"]:
         length += " (one second, unless the game sets its own)"
-    if entry["file_ms"] is not None:
+    if entry["file_ms"]:
         had = seconds(entry["file_ms"])
         length += f" as it plays here (its file had {had})"
+    elif entry["file_ms"] is not None:
+        # Marked 0 and no longer played as a 0 is. Its file is not quoted: the
+        # importer also marks 0 when the file keeps the length once for the
+        # whole movement and not on each part (the editor's own format), and
+        # then lays the movement out as long as the file says.
+        length += " as it plays here (it was opened with no length of its own)"
     way = ("one pose" if entry["one_pose"]
            else "loops" if entry["goes_round"] else "holds its last pose")
     if entry["opened"]:
