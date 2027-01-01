@@ -4035,6 +4035,112 @@ def test_a_way_straight_up_is_for_aliens_only():
 
 
 @test
+def test_adjmdlep_leaves_out_what_is_not_a_module():
+    """A pickup in a room is no neighbour: entry points lead to modules only.
+
+    The loader skips an entry that names no module (`Projload.cpp:2425-2427`),
+    so such an entry does nothing in the game and has no place in the file.
+    """
+    # Two rooms that share a wall, and a small box inside the first one, as a
+    # mapper places a pickup.
+    first, second, pickup = _cubes_at(
+        [(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 0.0, 0.0)])
+    pickup.scale = (0.2, 0.2, 0.2)
+    pickup.rif_object_type = "SIMPLE_OBJECT"
+    bpy.context.view_layer.update()
+    data = build_rif_level([first, second, pickup], "lvl")
+    entries = _adjmdlep_entries(data)
+    # The pickup carries no list of its own, and neither room lists it.
+    peers = [[peer for peer, _flags, _point in listed] for listed in entries]
+    assert peers == [[1], [0]], peers
+    # Nor is it drawn from a room when the builder is handed a tree in which
+    # it is that room's child: a placed object has no parent in the file.
+    data = build_rif_level([first, second, pickup], "lvl",
+                           hierarchy={pickup.name: first.name,
+                                      second.name: first.name})
+    assert _vmdarray_peers(data) == [[1], [0]], _vmdarray_peers(data)
+
+
+@test
+def test_vmdarray_leaves_out_what_is_not_a_module():
+    """A Simple Object is never in a module's list of drawn modules.
+
+    Whatever the Link Mode: parented to the module, named in its Links list, or
+    the nearest thing it touches. The loader skips an entry that names no
+    module (`Projload.cpp:2336-2338`).
+    """
+    operators = load_operators()
+    # "the crate alone": a Links list that names nothing but the crate. The
+    # module then links to nothing, and the crate is not its parent either.
+    for case in ("OUTLINER", "LIST", "AUTO", "the crate alone"):
+        mode = "LIST" if case == "the crate alone" else case
+        first, second, crate = _cubes_at(
+            [(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 0.0, 0.0)])
+        crate.scale = (0.2, 0.2, 0.2)
+        crate.rif_object_type = "SIMPLE_OBJECT"
+        _ensure_link_properties()
+        if case == "OUTLINER":
+            second.parent = first
+            crate.parent = first
+        elif case == "LIST":
+            # The crate comes first in the list, the room second.
+            for module, names in ((first, (crate.name, second.name)),
+                                  (second, (first.name,))):
+                for name in names:
+                    module.rif_module_links.add().target_name = name
+        elif case == "the crate alone":
+            first.rif_module_links.add().target_name = crate.name
+        bpy.context.view_layer.update()
+        objs = operators._gather_meshes(bpy.context, False)
+        assert objs == [first, second, crate], [obj.name for obj in objs]
+        hierarchy = operators._build_hierarchy(objs, mode)
+        if case == "LIST":
+            # A module's parent is the first name in its list that is a module.
+            assert hierarchy == {first.name: second.name,
+                                 second.name: first.name}, hierarchy
+        elif case == "the crate alone":
+            assert hierarchy is None, hierarchy
+        # The links themselves name modules only, which is what the validator
+        # reads: a module linked to nothing but a crate is linked to nothing.
+        visibility = operators._visibility_links(objs, mode)
+        assert crate.name not in visibility, (case, visibility)
+        assert not any(crate.name in linked
+                       for linked in visibility.values()), (case, visibility)
+        data = build_rif_level(
+            objs, "lvl", hierarchy=hierarchy, visibility=visibility)
+        peers = _vmdarray_peers(data)
+        wanted = [[], []] if case == "the crate alone" else [[1], [0]]
+        assert peers == wanted, (case, peers)
+
+
+@test
+def test_auto_links_a_module_to_a_module_past_a_crate():
+    """Under Auto a crate standing in a room does not take a real room's place.
+
+    Auto gives each module one partner: the nearest thing before it in the
+    export's order that it touches. A Simple Object inside the module is nearer
+    than the room next door, and with it as the partner the two rooms were not
+    linked at all, so neither was drawn from the other.
+    """
+    operators = load_operators()
+    first, second, crate = _cubes_at(
+        [(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (1.0, 0.0, 0.0)])
+    crate.scale = (0.2, 0.2, 0.2)
+    crate.rif_object_type = "SIMPLE_OBJECT"
+    # The export goes by name: the crate comes before the room it stands in.
+    first.name, crate.name, second.name = "A", "Acrate", "B"
+    bpy.context.view_layer.update()
+    objs = operators._gather_meshes(bpy.context, False)
+    assert objs == [first, crate, second], [obj.name for obj in objs]
+    data = build_rif_level(
+        objs, "lvl",
+        hierarchy=operators._build_hierarchy(objs, "AUTO"),
+        visibility=operators._visibility_links(objs, "AUTO"))
+    # The two modules are objects 0 and 2, and each draws the other.
+    assert _vmdarray_peers(data) == [[2], [0]], _vmdarray_peers(data)
+
+
+@test
 def test_entry_point_lands_inside_the_peer():
     """The algorithm puts the point a margin inside the module being entered.
 

@@ -365,6 +365,23 @@ def build_rif_multi(objects, hierarchy=None, visibility=None,
     return GodFatherChunk(children).serialize()
 
 
+def written_as_placed(obj):
+    """True when an object is written as a placed object and not as a module.
+
+    The one place this is decided. `Projload.cpp:2078` sends an object down
+    `deal_with_placed_object` or `deal_with_module_object` by the flag this
+    becomes, so it settles where the object's rotation lives, whether it gets a
+    module's data, and whether a module can have it as a neighbour.
+    """
+    return bool(getattr(obj, "rif_object_type", "MODULE") != "MODULE"
+                or getattr(obj, "rif_module_plat_lift", False)
+                or getattr(obj, "rif_module_fan", False)
+                or getattr(obj, "rif_track_enabled", False)
+                or getattr(obj, "rif_fragments", False)
+                or getattr(obj, "rif_placed_light", False)
+                or getattr(obj, "rif_placed_switch", False))
+
+
 def build_rif_level(objects, level_name, texture_paths=None, texture_sizes=None,
                     player_start=None, player_orientation=None,
                     hierarchy=None, visibility=None, global_scale=None,
@@ -587,13 +604,18 @@ def build_rif_level(objects, level_name, texture_paths=None, texture_sizes=None,
             vx, vy, vz = blender_to_rif_axis(world.x, world.y, world.z)
             points.append((meters_to_rif(vx), meters_to_rif(vy),
                            meters_to_rif(vz)))
-        module_bounds.append(modules.box_of(points))
+        box = modules.box_of(points)
+        # Only a module can be a module's neighbour. A pickup or a lever whose
+        # box touches a room is no room to walk into, so it gets no box here
+        # and with that no entry point in the room's list. The loader skips an
+        # entry that names no module anyway (`Projload.cpp:2425-2427`).
+        module_bounds.append(None if written_as_placed(obj) else box)
 
         # The same numbers in the frame the entry point algorithm wants: local
         # points plus a place, the way the file stores them. The place in the
         # file is the middle of the mesh (`origin_offset`), which can be far from
         # the object's own origin.
-        bound = module_bounds[-1]
+        bound = box
         place = tuple((bound[0][axis] + bound[1][axis]) // 2
                       for axis in range(3))
         local_points = []
@@ -657,11 +679,16 @@ def build_rif_level(objects, level_name, texture_paths=None, texture_sizes=None,
     # parent and its children (see `modules.linked_modules`). `hierarchy` maps
     # object NAME to parent NAME because that is what the writer needs for
     # OBJHIERD; indices are what the module graph needs.
-    name_to_index = {obj.name: i for i, obj in enumerate(objects)}
+    # Only a module is found by its name here, and only a module has a parent,
+    # so a module's list of drawn modules holds modules only: a placed object
+    # is not found as a name in a list, as a parent, or as a child.
+    name_to_index = {obj.name: i for i, obj in enumerate(objects)
+                     if not written_as_placed(obj)}
     parents = []
     for obj in objects:
         parent_name = (hierarchy or {}).get(obj.name)
-        parents.append(name_to_index.get(parent_name))
+        parents.append(None if written_as_placed(obj)
+                       else name_to_index.get(parent_name))
 
     shapes = []
     objs = []
@@ -676,14 +703,7 @@ def build_rif_level(objects, level_name, texture_paths=None, texture_sizes=None,
         # sends an object down `deal_with_placed_object` or
         # `deal_with_module_object`, and a placed object's orientation comes
         # from `OBJHEAD1`, not from its vertices.
-        object_type = getattr(obj, "rif_object_type", "MODULE")
-        as_placed = bool(object_type != "MODULE"
-                         or getattr(obj, "rif_module_plat_lift", False)
-                         or getattr(obj, "rif_module_fan", False)
-                         or getattr(obj, "rif_track_enabled", False)
-                         or getattr(obj, "rif_fragments", False)
-                         or getattr(obj, "rif_placed_light", False)
-                         or getattr(obj, "rif_placed_switch", False))
+        as_placed = written_as_placed(obj)
         shape = _build_shape_chunk(
             obj.data, obj.name, file_id, slot_bitmaps,
             shape_flags=shape_flags,
