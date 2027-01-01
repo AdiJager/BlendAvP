@@ -98,6 +98,7 @@ from .rif.chunks.environment import (
     GENERATE_MARINES,
 )
 from .rif import lighting as rif_lighting
+from .rif.builder import written_as_placed
 from .rif.types import blender_to_rif_axis, meters_to_rif
 from .rif.texture_library import RIM_LIBRARY_PROP, rim_name_for_material
 
@@ -4056,6 +4057,10 @@ def _visibility_links(objs, mode):
     neighbours and VMDARRAY wants all of them. Reducing a Links list to its first
     entry is what made a corridor that named two rooms see only one.
     """
+    # Only what is written as a module can be linked, by the builder's own
+    # question. A Simple Object that is a room's child or stands in its Links
+    # list is no room to draw.
+    objs = [obj for obj in objs if not written_as_placed(obj)]
     links = {obj.name: set() for obj in objs}
     names = {obj.name for obj in objs}
 
@@ -4087,13 +4092,20 @@ def _build_hierarchy(objs, mode):
     reduced to one. `Auto` picks the nearest module that is close enough to
     touch and has a lower index, which also makes a cycle impossible.
     """
+    # Only what is written as a module can be linked, by the builder's own
+    # question. Under `Auto` a crate standing in a room is otherwise the
+    # nearest thing that room touches.
+    objs = [obj for obj in objs if not written_as_placed(obj)]
     if mode == "LIST":
+        names = {obj.name for obj in objs}
         pairs = {}
         for obj in objs:
             links = getattr(obj, "rif_module_links", ())
             for link in links:
                 name = (link.target_name or "").strip()
-                if name:
+                # The first name that is a module, as `_visibility_links`
+                # takes only those: a crate named first is not the parent.
+                if name in names and name != obj.name:
                     pairs[obj.name] = name
                     break
         return pairs or None
@@ -4130,7 +4142,9 @@ def _build_hierarchy(objs, mode):
                 pairs[name] = best
         return pairs or None
 
-    return {o.name: o.parent.name for o in objs if o.parent is not None} or None
+    return {o.name: o.parent.name for o in objs
+            if o.parent is not None
+            and not written_as_placed(o.parent)} or None
 
 
 def _report_layout(operator, context, objs, hierarchy, visibility=None):
