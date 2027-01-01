@@ -6,7 +6,7 @@ All notable changes to this project are documented in this file.
 
 ### Added
 
-- Added tests for the validator (`Refactor: Validator`).
+- Added tests for the validator.
 
 ### Changed
 
@@ -18,7 +18,7 @@ All notable changes to this project are documented in this file.
 - Fixed texture numbering: the exporter uses 1-based numbering, consistent with RIF files.
 - Fixed entry point export.
 - Fixed module linking.
-- Fixed handling of `SimpleObjects` and `Placeables` as targets for Auto-Linking.
+- Fixed handling of `Simple Objects` and `Placeables` as targets for Auto-Linking.
 
 ## [4.0.0] – 2026-12-23
 
