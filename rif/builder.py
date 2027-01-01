@@ -11,16 +11,16 @@ RIF's world (X right, Y up, Z forward) via blender_to_rif_axis. Vertices,
 normals and object transforms all go through the same rotation so the
 round-trip through the community importer is lossless.
 
-S6 F3 (OBJ_FLAGS milestone):
+OBJ_FLAGS:
     - OBJ_FLAGS corrected to 0x200 (MODULE_OBJECT only), verified against
       battle.rif.
 
-S6 F6 (H45 + H53):
+Spawn and texture override:
     - Safe Spawn places AVPSTART at AABB centre so AllNewModuleHandler
       creates DISPLAYBLOCKs for our modules.
     - texture_override forces bitmap_idx 0 pointing at a real .RIM.
 
-S6 F7 (prelight path):
+Prelight path:
     - Prelight via SHPVTINT is the ONLY way to light static geometry in
       AvP without a full placed-light-object system (see bh_light.c).
       VertexIntensity_Standard_Opt in Kshape.c reads SHPVTINT only when the
@@ -31,13 +31,13 @@ S6 F7 (prelight path):
     - StandardLightChunk defaults fixed: brightness = ONE_FIXED (65536),
       spread = 4096 (full circle).
 
-S6 F8 (re-diagnosis of the S6 F7 regression):
-    - The S6 F7 claim that 0x00000001 made the loader treat the shape as a
-      .3DS import and swap geometry axes is wrong: `ShapeFlag_3DS_AxisFlip`
-      is only defined in shape.h and no compiled source reads it.
+Shape flag and object header:
+    - Bit 0x00000001 does not make the loader treat the shape as a .3DS
+      import or swap geometry axes: `ShapeFlag_3DS_AxisFlip` is only
+      defined in shape.h and no compiled source reads it.
     - `build_rif_bytes` no longer writes a zero quaternion in OBJHEAD1.
 
-S6 F9 (ROOT CAUSE — "empty level with Include Prelight on"):
+Prelight flag collision ("empty level with Include Prelight on"):
     - shape.h:421 defines ShapeFlag_PreLit = 0x00001000 and
       SHPCHUNK.HPP:15 defines SHAPE_FLAG_EXTERNALFILE = 0x0001000: the SAME
       bit. Writing ShapeFlag_PreLit into SHPHEAD1.flags therefore made
@@ -132,7 +132,7 @@ from .chunks.track import conjugate
 #     0x00020000  ShapeFlag_UnrotatedPoints
 #     0x00040000  ShapeFlag_HasTextureAnimation
 #
-# S6 F9 — ROOT CAUSE of the "empty level with prelight on" bug:
+# ROOT CAUSE of the "empty level with prelight on" bug:
 #
 #   shape.h:421       #define ShapeFlag_PreLit        0x00001000
 #   SHPCHUNK.HPP:15   #define SHAPE_FLAG_EXTERNALFILE 0x0001000
@@ -437,7 +437,8 @@ def build_rif_level(objects, level_name, texture_paths=None, texture_sizes=None,
         loader then sets ShapeFlag_PreLit on the runtime shape by itself
         (Projload.cpp:1455/2067); the flag is deliberately NOT written into
         SHPHEAD1 (see the SHAPE_FLAG_EXTERNALFILE collision note at the top
-        of this module). Set False to reproduce the pre-S6-F7 unlit export.
+        of this module). Set False to omit SHPVTINT and reproduce the unlit
+        export.
 
     lights : optional list of light spec dicts written as STDLIGHT chunks.
         `location` is in RIF millimetres, ALREADY axis-converted (x, -z, y) --

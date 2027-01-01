@@ -10,69 +10,68 @@ in game-specific marker objects (currently only Player Start). Markers
 are plain Blender Empties tagged with the custom property
 `rif_marker_type`; the exporter scans for them in LEVEL mode.
 
-Fix history:
+Implementation notes:
 
-  S6 F6 — H45: Safe Spawn places AVPSTART at the AABB centre (inside
-    geometry). AllNewModuleHandler (Module.c) only creates DISPLAYBLOCKs
-    for modules reachable from the player's module; spawning outside all
-    modules means no geometry renders.
+  Safe Spawn places AVPSTART at the AABB centre (inside geometry).
+    AllNewModuleHandler (Module.c) only creates DISPLAYBLOCKs for modules
+    reachable from the player's module; spawning outside all modules means
+    no geometry renders.
 
-  S6 F6 — H53: Texture Override. chnkload.cpp::copy_to_shapeheader
-    degrades any textured polygon whose bitmap_idx does not resolve to
-    a loaded image into I_Polyline with iflag_nolight. Filling Texture
-    Override with an existing .RIM path forces all polygons to
-    reference bitmap_idx 0 → that entry.
+  Texture Override. chnkload.cpp::copy_to_shapeheader degrades any textured
+    polygon whose bitmap_idx does not resolve to a loaded image into
+    I_Polyline with iflag_nolight. Filling Texture Override with an existing
+    .RIM path forces all polygons to reference bitmap_idx 0 → that entry.
 
-  S6 F7 — Prelight via SHPVTINT (all white by default).
+  Prelight uses SHPVTINT (all white by default).
 
-  S6 F8 — the S6 F7 diagnosis was wrong: `ShapeFlag_3DS_AxisFlip` (0x01) is
-    only *defined* in shape.h and no game source ever reads it.
+  `ShapeFlag_3DS_AxisFlip` (0x01) is only *defined* in shape.h and no game
+    source ever reads it.
 
-  S6 F9 — ROOT CAUSE of "empty level with Include Prelight on":
+  Prelight flag collision ("empty level with Include Prelight on"):
     ShapeFlag_PreLit (shape.h:421) and SHAPE_FLAG_EXTERNALFILE
     (SHPCHUNK.HPP:15) are BOTH 0x00001000. Writing the prelight bit into
-    SHPHEAD1.flags made Projload.cpp:1974 classify our level shapes as
+    SHPHEAD1.flags makes Projload.cpp:1974 classify level shapes as
     imported/external shapes, which calls copy_to_mainshapelist() with a
     stale object pointer (line 1986) and routes objects to
     deal_with_placed_object() instead of copy_to_module(). No module is
     registered, so AllNewModuleHandler (MODULE.C:123) never creates a
     DISPLAYBLOCK and the level renders empty — while still validating and
-    loading without an error message. The exporter now leaves
-    SHPHEAD1.flags at 0 and relies on the loader to set ShapeFlag_PreLit
-    from SHPVTINT (Projload.cpp:1455/2067).
+    loading without an error message. The exporter leaves SHPHEAD1.flags at
+    0 and relies on the loader to set ShapeFlag_PreLit from SHPVTINT
+    (Projload.cpp:1455/2067).
 
-  S6 F11 — point lights. AvP has no dynamic per-object lighting for static
-    geometry: Kshape.c::VertexIntensity_Standard_Opt starts from the vertex
-    colour stored in SHPVTINT and adds runtime lights, but Empty_Module_Map
-    sets ObFlag3_PreLit (comp_map.c:457) and Avpview.c:170 skips every light
+  Point lights. AvP has no dynamic per-object lighting for static geometry:
+    Kshape.c::VertexIntensity_Standard_Opt starts from the vertex colour
+    stored in SHPVTINT and adds runtime lights, but Empty_Module_Map sets
+    ObFlag3_PreLit (comp_map.c:457) and Avpview.c:170 skips every light
     carrying LFlag_PreLitSource — which is exactly what setup_light_data
-    marks STDLIGHT chunks with (Objsetup.cpp:3367). So static geometry has to
-    be baked, while the same STDLIGHT chunks are what light the player and
-    NPCs, whose display blocks never carry ObFlag3_PreLit.
+    marks STDLIGHT chunks with (Objsetup.cpp:3367). So static geometry has
+    to be baked, while the same STDLIGHT chunks are what light the player
+    and NPCs, whose display blocks never carry ObFlag3_PreLit.
 
-  S6 F13 — the whole lighting configuration now comes from Blender: World
-    Color/Strength for ambient, the light objects themselves for Power and
-    Color. The exporter's own light fields are gone, and two real bugs went
-    with them:
+  Lighting configuration. The whole lighting configuration comes from
+    Blender: World Color/Strength for ambient, the light objects themselves
+    for Power and Color. The exporter's own light fields are gone, and two
+    real bugs went with them:
 
       * `_build_lightset` used to substitute a fabricated white light at the
         origin when a caller passed no lights. That light not only lit
         characters on its own, it also made every lighting test meaningless.
       * the falloff radius was read from Blender's `shadow_soft_size`, whose
         default is 0.25 m — so a default point light got a 250 mm radius and
-        left entire rooms unlit. It is now `Reach` in Object Properties >
+        left entire rooms unlit. It is `Reach` in Object Properties >
         RIF Light, otherwise 25 m.
 
-  S6 F14 — units and discoverability. Blender's Power is now converted with a
-    measured relation (see `rif/lighting.py`), Temperature is honoured, and
-    the two engine-only settings moved onto the light object as a real panel
-    instead of a hidden custom property.
+  Units and discoverability. Blender's Power is converted with a measured
+    relation (see `rif/lighting.py`), Temperature is honoured, and the two
+    engine-only settings live on the light object as a real panel instead of
+    a hidden custom property.
 
-  S6 F17 — textures. The library of game materials is built by
-    "Load Game Textures" in the add-on preferences, which unpacks `Tex*.FFL`,
-    converts every `.RIM` to a sibling `.png` and creates one material per
-    texture carrying its game-side name in `RIM_PATH`. The export reads those
-    names to build BMPNAMES, so the whole-level texture override is gone.
+  Textures. The library of game materials is built by "Load Game Textures"
+    in the add-on preferences, which unpacks `Tex*.FFL`, converts every
+    `.RIM` to a sibling `.png` and creates one material per texture carrying
+    its game-side name in `RIM_PATH`. The export reads those names to build
+    BMPNAMES, so the whole-level texture override is gone.
 """
 from pathlib import Path
 import math
@@ -98,9 +97,10 @@ from .rif.builder import written_as_placed
 from .rif.types import blender_to_rif_axis, meters_to_rif
 from .rif.texture_library import RIM_LIBRARY_PROP, rim_name_for_material
 
-# Validation rules live in validator.py and are re-exported here because the
-# export warning path and existing callers reach them through this module.
-# validator.py imports the shared collectors lazily inside each rule.
+# Validation rules live in the validator package and are re-exported here
+# because the export warning path and existing callers reach them through
+# this module. The validator uses its collector adapter for the remaining
+# shared collectors.
 from .validator import (
     RIF_OT_validate_level,
     _message_trigger_problems,
@@ -129,6 +129,12 @@ from .validator import (
     _module_layout_problems,
     _door_layout_problems,
     _budget_layout_problems,
+)
+
+from .validator.validator_functions_library import (
+    _is_module,
+    _module_meshes,
+    _world_box,
 )
 
 # The engine works in millimetres; Blender works in metres.
@@ -1455,34 +1461,6 @@ def _sub_type_for(settings, kind):
     return int(settings.sub_type)
 
 
-def _is_module(obj):
-    """Return True when the object is level geometry, not a placeable marker.
-
-    The two are told apart by `PLACEABLE_PROP`, not by `rif_object_type`:
-    a waypoint is a wireframe cube and a sound emitter is a sphere, and every
-    marker keeps the default `rif_object_type` of "MODULE" because nothing ever
-    changes it. Checking the type first let markers into the module scans twice,
-    in `Link Modules` and in the Links panel's Auto button, so the test lives here
-    now and both call it.
-    """
-    from .placeables import PLACEABLE_PROP
-
-    if not (obj is not None
-            and getattr(obj, "type", None) == "MESH"
-            and PLACEABLE_PROP not in obj
-            and getattr(obj, "rif_object_type", None) == "MODULE"):
-        return False
-    # A fragment piece is a mesh child of a fragmenting object. `_gather_meshes`
-    # keeps it out of the export, and the Links panel must not offer it either:
-    # it has the default `rif_object_type` of "MODULE", so the checks above let
-    # it through and Auto could link a module to a piece that never reaches the
-    # level.
-    parent = getattr(obj, "parent", None)
-    if parent is not None and getattr(parent, "rif_fragments", False):
-        return False
-    return True
-
-
 def _gather_meshes(context, selected_only=False):
     """Return the meshes to export, in a stable order.
 
@@ -1873,26 +1851,6 @@ def _collect_waypoints(context, objs):
             records.append((low, high, centre, flags, links[position]))
         specs[index] = records
     return specs, orphaned, rotated
-
-
-def _world_box(obj):
-    """Return ((min), (max)) of an object's bounds in world metres, or None.
-
-    Uses ound_box, the object's local box, transformed by matrix_world —
-    the same transform the exporter places geometry with, so the check matches
-    what actually lands in the file.
-    """
-    corners = getattr(obj, "bound_box", None)
-    if not corners:
-        return None
-    matrix = obj.matrix_world
-    xs, ys, zs = [], [], []
-    for corner in corners:
-        world = matrix @ Vector(corner)
-        xs.append(world.x)
-        ys.append(world.y)
-        zs.append(world.z)
-    return (min(xs), min(ys), min(zs)), (max(xs), max(ys), max(zs))
 
 
 def _collect_mission_objective(context, objs):
@@ -2536,18 +2494,6 @@ def _prune_stale_links(objs, valid_names):
                 links.remove(index)
                 removed += 1
     return removed
-
-
-def _module_meshes(objs):
-    """Return only the objects that are modules.
-
-    Same question the linking buttons ask, so the answer has to be the same: one
-    definition (`_is_module`) instead of two that drift. A placed object -- a
-    Simple Object, a pickup, a lamp -- and a fragment piece are both excluded: the
-    first has no MODULEDT, and the second is geometry that lives inside its
-    parent's SHPFRAGS and never becomes an object of its own.
-    """
-    return [obj for obj in objs if _is_module(obj)]
 
 
 def _visibility_links(objs, mode):

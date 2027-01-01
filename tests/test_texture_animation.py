@@ -10,7 +10,7 @@ from tests.tests_functions_library import (
     _read_i32,
     bpy,
     build_rif_bytes,
-    load_operators,
+    load_validator_module,
     load_package_module,
     test,
     uv_to_rif_pixels,
@@ -136,8 +136,8 @@ def test_texture_animation_reports_a_frame_outside_the_texture():
     obj, _material, track = _animated_cube([(0.0, 0.0)])
     layer = obj.data.uv_layers[track.frames[0].uv_layer]
     layer.data[0].uv = (1.5, 0.2)
-    operators = load_operators()
-    problems = operators._texture_anim_problems(bpy.context, [obj])
+    objects = load_validator_module("checks.objects")
+    problems = objects._texture_anim_problems(bpy.context, [obj])
     assert any("outside" in problem for problem in problems), problems
     print(f"    zgloszone: {problems[0][:64]}...")
 

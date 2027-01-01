@@ -13,6 +13,7 @@ from tests.tests_functions_library import (
     bpy,
     build_rif_level,
     load_operators,
+    load_validator_module,
     struct,
     test,
 )
@@ -29,14 +30,15 @@ def test_ai_cluster_master_is_a_name_and_a_dead_name_is_reported():
     _ensure_module_stub_properties()
     first, second = _cubes_at([(0.0, 0.0, 0.0), (1.0, 0.0, 0.0)])
     operators = load_operators()
+    modules = load_validator_module("checks.modules")
 
     second.rif_ai_master = first.name
     objs = operators._gather_meshes(bpy.context, False)
-    problems = operators._ai_cluster_problems(bpy.context, objs)
+    problems = modules._ai_cluster_problems(bpy.context, objs)
     assert not problems, f"a valid cluster reported problems: {problems}"
 
     second.rif_ai_master = "Module_That_Was_Deleted"
-    problems = operators._ai_cluster_problems(bpy.context, objs)
+    problems = modules._ai_cluster_problems(bpy.context, objs)
     assert any("Module_That_Was_Deleted" in problem for problem in problems), problems
     print(f"    martwa nazwa zgloszona: {problems[0][:60]}...")
 
@@ -140,7 +142,7 @@ def test_ai_cluster_refuses_a_slave_as_master():
         [(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (2.0, 0.0, 0.0)])
     second.rif_ai_master = first.name
     third.rif_ai_master = second.name     # second is already a slave
-    operators = load_operators()
-    problems = operators._ai_cluster_problems(bpy.context, [first, second, third])
+    modules = load_validator_module("checks.modules")
+    problems = modules._ai_cluster_problems(bpy.context, [first, second, third])
     assert any("itself a slave" in problem for problem in problems), problems
     print(f"    zgloszono: {problems[0][:60]}...")

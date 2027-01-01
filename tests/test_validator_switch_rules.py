@@ -9,6 +9,7 @@ from tests.tests_functions_library import (
     _set_placeable,
     bpy,
     load_operators,
+    load_validator_module,
     load_package_module,
     struct,
     test,
@@ -37,15 +38,15 @@ def test_virtual_switch_rules_are_reported():
         dead.rif_placeable.switch_rest_on = True
         doubled.rif_placed_switch = True
 
-        operators = load_operators()
-        problems = operators._virtual_switch_problems(bpy.context, [dead, doubled])
+        logic = load_validator_module("checks.logic")
+        problems = logic._virtual_switch_problems(bpy.context, [dead, doubled])
         text = " | ".join(problems)
         assert "starts on while in Wait mode" in text, text
         assert "exported twice" in text, text
 
         # Turning the rest state off clears the first one.
         dead.rif_placeable.switch_rest_on = False
-        rest = operators._virtual_switch_problems(bpy.context, [dead])
+        rest = logic._virtual_switch_problems(bpy.context, [dead])
         assert not rest, rest
         print("    dwie reguly: Wait + Starts On, oraz dwoja strategia")
 
@@ -94,6 +95,7 @@ def test_link_switch_links_come_from_the_switches_that_target_it():
         gate2.rif_placeable.switch_targets.add().target_name = "Gate"
 
         operators = load_operators()
+        logic = load_validator_module("checks.logic")
         trigger = load_package_module("rif.chunks.trigger")
         objs = operators._gather_meshes(bpy.context, False)
         names = [other.name for other, _kind in
@@ -140,7 +142,7 @@ def test_link_switch_links_come_from_the_switches_that_target_it():
 
         # A gate whose target is itself is reported, and so is the extra row.
         gate.rif_placeable.switch_targets[0].target_name = "Gate"
-        text = " ".join(operators._virtual_switch_problems(bpy.context))
+        text = " ".join(logic._virtual_switch_problems(bpy.context))
         assert "sends its target to itself" in text, text
         assert "one target only" in text, text
         print("    Link Switch: linki z obiektow celujacych w bramke; "

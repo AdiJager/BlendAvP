@@ -180,6 +180,31 @@ def load_operators():
     raise SkipTest("cannot import the add-on's operators module")
 
 
+def load_validator():
+    """Return this add-on's `validator` package.
+
+    The package is imported under the add-on's package name, so the rule
+    modules and the operator class are the same objects the add-on uses.
+    """
+    import importlib
+
+    wanted = f"{PACKAGE_NAME}.validator"
+    if wanted in sys.modules:
+        return sys.modules[wanted]
+    for directory in (_PARENT_DIR, _PACKAGE_DIR):
+        if directory not in sys.path:
+            sys.path.insert(0, directory)
+    return importlib.import_module(wanted)
+
+
+def load_validator_module(relative_name):
+    """Return one validator submodule, for example `"checks.objects"`."""
+    import importlib
+
+    validator = load_validator()
+    return importlib.import_module(f"{validator.__name__}.{relative_name}")
+
+
 # Modules are imported fresh from disk so the tests never measure stale code
 # left in `sys.modules` by a long-lived Blender session (see
 # `load_package_module`). This must come after that helper is defined.

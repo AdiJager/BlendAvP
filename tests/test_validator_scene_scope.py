@@ -5,8 +5,9 @@ from tests.tests_functions_library import (
     _clear_scene,
     _new_placeable_marker,
     _placeable_environment,
+    PACKAGE_NAME,
     bpy,
-    load_operators,
+    load_validator_module,
     load_package_module,
     test,
 )
@@ -24,7 +25,7 @@ def test_fmv_case_check_only_looks_at_the_open_scene():
     """
     from rif.texture_library import RIM_PATH_PROP
 
-    operators = load_operators()
+    messages = load_validator_module("checks.messages")
     _clear_scene()
 
     open_material = bpy.data.materials.new("OpenFmv")
@@ -43,7 +44,7 @@ def test_fmv_case_check_only_looks_at_the_open_scene():
     other_mesh.materials.append(other_material)
     bpy.context.view_layer.update()
     try:
-        problems = operators._fmv_case_problems(bpy.context)
+        problems = messages._fmv_case_problems(bpy.context)
         text = " ".join(problems)
         assert "open.RIM" in text, problems
         assert "other.RIM" not in text, problems
@@ -68,13 +69,14 @@ def test_message_and_switch_checks_only_look_at_the_open_scene():
     not be reported while another scene is open.
     """
     placeables = load_package_module("placeables")
-    operators = load_operators()
+    messages = load_validator_module("checks.messages")
+    logic = load_validator_module("checks.logic")
     import importlib
 
     # The validator's `from . import placeables` is the package copy, a
     # different module object from the top-level one loaded above.
     package_placeables = importlib.import_module(
-        operators.__package__ + ".placeables")
+        PACKAGE_NAME + ".placeables")
     saved_films = list(package_placeables.FILM_NUMBERS)
     package_placeables.FILM_NUMBERS[:] = [1, 2]
     _clear_scene()
@@ -102,12 +104,12 @@ def test_message_and_switch_checks_only_look_at_the_open_scene():
             other_switch.rif_placeable.switch_mode = "1"
             other_switch.rif_placeable.switch_rest_on = True
 
-            problems = operators._film_number_problems(bpy.context)
+            problems = messages._film_number_problems(bpy.context)
             text = " ".join(problems)
             assert "LevelMessage" in text and "film 7" in text, problems
             assert "OtherMessage" not in text, problems
 
-            switches = operators._virtual_switch_problems(bpy.context)
+            switches = logic._virtual_switch_problems(bpy.context)
             text = " ".join(switches)
             assert "LevelSwitch" in text, switches
             assert "OtherSwitch" not in text, switches
@@ -136,9 +138,9 @@ def test_message_text_only_does_not_need_a_film():
     import importlib
 
     placeables = load_package_module("placeables")
-    operators = load_operators()
+    messages = load_validator_module("checks.messages")
     package_placeables = importlib.import_module(
-        operators.__package__ + ".placeables")
+        PACKAGE_NAME + ".placeables")
     saved_films = list(package_placeables.FILM_NUMBERS)
     package_placeables.FILM_NUMBERS[:] = [25, 100]
     with _placeable_environment(placeables) as group:
@@ -148,16 +150,16 @@ def test_message_text_only_does_not_need_a_film():
                 "TextOnly", placeables.KIND_MESSAGE, placeables)
             message.rif_placeable.film = 0
             message.rif_placeable.message_string = 48
-            assert not operators._film_number_problems(bpy.context), \
+            assert not messages._film_number_problems(bpy.context), \
                 "a text-only message must not be checked against the film list"
 
             message.rif_placeable.film = 999
-            problems = operators._film_number_problems(bpy.context)
+            problems = messages._film_number_problems(bpy.context)
             assert problems and "film 999" in problems[0], problems
 
             message.rif_placeable.film = 0
             message.rif_placeable.message_string = 25   # this number also has a film
-            problems = operators._film_number_problems(bpy.context)
+            problems = messages._film_number_problems(bpy.context)
             assert problems and "Film Number None" in problems[0], problems
             print("    text-only bez filmu: brak warningu; numer tekstu z filmem ostrzega")
         finally:

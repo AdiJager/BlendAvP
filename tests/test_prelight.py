@@ -58,7 +58,7 @@ def test_prelight_off_clears_shape_flags():
 def test_exported_flags_never_set_the_external_file_bit():
     """No export path may raise SHAPE_FLAG_EXTERNALFILE (0x1000).
 
-    This is the regression test for the S6 F9 root cause: bit 0x1000 sends
+    This is the regression test for the flag collision: bit 0x1000 sends
     level shapes down Projload.cpp:1974 (imported shape), where the loader
     uses a stale object pointer and never calls copy_to_module().
     """

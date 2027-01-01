@@ -9,6 +9,8 @@ from tests.tests_functions_library import (
     _set_placeable,
     bpy,
     load_operators,
+    load_validator,
+    load_validator_module,
     load_package_module,
     test,
 )
@@ -24,7 +26,7 @@ def test_a_mesh_without_uvs_is_reported():
     draws a single texel.
     """
     _ensure_alt_properties()
-    operators = load_operators()
+    objects = load_validator_module("checks.objects")
 
     # A primitive cube ships with a UV map, so the unmapped one is built by hand.
     def quad(name):
@@ -42,7 +44,7 @@ def test_a_mesh_without_uvs_is_reported():
         entry.uv = (0.25 * (index % 3), 0.5 * (index % 2))
     bpy.context.view_layer.update()
 
-    problems = operators._uv_problems(bpy.context, [plain, mapped])
+    problems = objects._uv_problems(bpy.context, [plain, mapped])
     text = " ".join(problems)
     assert plain.name in text, problems
     assert mapped.name not in text, problems
@@ -56,7 +58,7 @@ def test_a_mesh_without_uvs_is_reported():
     _set_placeable(switch, placeables.KIND_AREA_SWITCH, placeables,
                    with_settings=False)
     bpy.context.view_layer.update()
-    problems = operators._uv_problems(bpy.context, [switch])
+    problems = objects._uv_problems(bpy.context, [switch])
     text = " ".join(problems)
     assert switch.name not in text, problems
     print("    znacznik (Area Switch) pominiety")
@@ -65,7 +67,7 @@ def test_a_mesh_without_uvs_is_reported():
     for entry in layer.data:
         entry.uv = (0.5, 0.5)
     bpy.context.view_layer.update()
-    problems = operators._uv_problems(bpy.context, [plain, mapped])
+    problems = objects._uv_problems(bpy.context, [plain, mapped])
     text = " ".join(problems)
     assert "one texel" in text, problems
     assert mapped.name in text, problems
@@ -80,7 +82,7 @@ def test_the_validator_reports_each_problem_separately():
     500 characters -- so in a long list the last problems were the ones lost.
     """
     _ensure_alt_properties()
-    operators = load_operators()
+    validator = load_validator()
 
     first, second = _cubes_at([(0.0, 0.0, 0.0), (4.0, 0.0, 0.0)])
     first.scale = (-1.0, 1.0, 1.0)
@@ -99,9 +101,9 @@ def test_the_validator_reports_each_problem_separately():
             """Record one report."""
             captured.append((tuple(levels), message))
 
-    # The class is imported by `load_operators` but not registered here, so the
-    # operator is driven directly, with a stand-in that collects its reports.
-    operators.RIF_OT_validate_level.execute(Stand_in(), bpy.context)
+    # The class is imported by `load_validator` but not registered here, so
+    # the operator is driven directly, with a stand-in that collects reports.
+    validator.RIF_OT_validate_level.execute(Stand_in(), bpy.context)
 
     warnings = [text for levels, text in captured if "WARNING" in levels]
     assert len(warnings) >= 2, captured
@@ -138,7 +140,7 @@ def test_two_markers_in_one_place_are_reported():
     """
     _ensure_alt_properties()
     placeables = load_package_module("placeables")
-    operators = load_operators()
+    simple_objects = load_validator_module("checks.simple_objects")
     owner = _cubes_at([(0.0, 0.0, 0.0)])[0]
     owner.rif_object_type = "SIMPLE_OBJECT"
 
@@ -148,7 +150,7 @@ def test_two_markers_in_one_place_are_reported():
         _alt_location_marker(owner, name, placeables, location=offset)
     bpy.context.view_layer.update()
 
-    problems = operators._alt_location_problems(bpy.context, [owner])
+    problems = simple_objects._alt_location_problems(bpy.context, [owner])
     duplicates = [text for text in problems if "same place" in text]
     assert len(duplicates) == 1, problems
     assert "'Alt 1'" in duplicates[0] and "'Alt 2'" in duplicates[0], duplicates[0]
@@ -157,6 +159,6 @@ def test_two_markers_in_one_place_are_reported():
     # Moving one of them apart clears the warning.
     bpy.data.objects["Alt 2"].location = (3.0, 0.0, 4.0)
     bpy.context.view_layer.update()
-    problems = operators._alt_location_problems(bpy.context, [owner])
+    problems = simple_objects._alt_location_problems(bpy.context, [owner])
     assert not [text for text in problems if "same place" in text], problems
     print("    po rozsunieciu: brak ostrzezenia")

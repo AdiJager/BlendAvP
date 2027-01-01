@@ -10,6 +10,7 @@ from tests.tests_functions_library import (
     bpy,
     build_rif_level,
     load_operators,
+    load_validator_module,
     load_package_module,
     test,
 )
@@ -171,6 +172,7 @@ def test_auto_and_link_modules_drop_rows_that_name_nothing():
     _ensure_alt_properties()
     placeables = load_package_module("placeables")
     operators = load_operators()
+    library = load_validator_module("validator_functions_library")
 
     module = _cubes_at([(0.0, 0.0, 0.0)])[0]
     neighbour = _cubes_at([(1.0, 0.0, 0.0)])[1] if False else None
@@ -203,7 +205,7 @@ def test_auto_and_link_modules_drop_rows_that_name_nothing():
 
     link = module.rif_module_links.add()
     link.target_name = piece.name
-    valid = {obj.name for obj in operators._module_meshes(bpy.context.scene.objects)}
+    valid = {obj.name for obj in library._module_meshes(bpy.context.scene.objects)}
     assert piece.name not in valid, "a fragment piece is not a module"
     removed = operators._prune_stale_links([module], valid)
     assert removed == 1, removed
@@ -222,7 +224,7 @@ def test_autolink_ignores_a_simple_object_and_a_fragment_piece():
     """
     _ensure_alt_properties()
     placeables = load_package_module("placeables")
-    operators = load_operators()
+    library = load_validator_module("validator_functions_library")
 
     module = _cubes_at([(0.0, 0.0, 0.0)])[0]
     neighbours = _cubes_at([(1.0, 0.0, 0.0)])[0] if False else None
@@ -243,7 +245,7 @@ def test_autolink_ignores_a_simple_object_and_a_fragment_piece():
     module.rif_fragments = True
     bpy.context.view_layer.update()
 
-    assert not operators._is_module(simple), "a Simple Object is not a module"
-    assert not operators._is_module(piece), "a fragment piece is not a module"
-    assert operators._is_module(second), "a plain mesh is a module"
+    assert not library._is_module(simple), "a Simple Object is not a module"
+    assert not library._is_module(piece), "a fragment piece is not a module"
+    assert library._is_module(second), "a plain mesh is a module"
     print("    Simple Object i kawalek pominiete, modul rozpoznany")

@@ -10,7 +10,7 @@ FIXED_POINT_ONE = 65536
 # Calibrated against desk1.rif: bounds ±808 int ↔ ±0.808 m.
 RIF_UNITS_PER_METER = 1000.0
 
-# UV pixel space for desk1-family shapes (no SHPTEXFN yet; see S3).
+# UV pixel space for desk1-family shapes (no SHPTEXFN yet).
 # Community importer uses uv_scale = 1/128 by default (UV_SCALES[0]).
 # RIF pixel origin is top-left (DirectX-style); Blender is bottom-left.
 DEFAULT_UV_PIXELS = 128.0

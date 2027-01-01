@@ -425,7 +425,7 @@ def check(path, catalogue=None):
             f.note(f"{tag}: SHPHEAD1.flags lacks ShapeFlag_PreLit; the loader "
                    "sets it from SHPVTINT (Projload.cpp:1455)")
 
-    # The S6 F9 root cause. Not every 0x1000 shape is broken: the flag is
+    # The prelight/external-file flag collision. Not every 0x1000 shape is
     # legitimate on imported shapes whose objects are PLACED_OBJECT (retail
     # Battle.RIF has 15 such shapes, all attached to placed objects). It is
     # fatal for MODULE objects, where Projload.cpp:2005 hits

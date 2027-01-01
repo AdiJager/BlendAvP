@@ -7,6 +7,7 @@ from tests.tests_functions_library import (
     _placeable_environment,
     bpy,
     load_operators,
+    load_validator_module,
     load_package_module,
     struct,
     test,
@@ -96,8 +97,8 @@ def test_mission_objective_possible_off_needs_a_makepossible_switch():
         goal = _new_placeable_marker(
             "Goal", placeables.KIND_MISSION_OBJECTIVE, placeables)
         goal.rif_placeable.objective_possible = False
-        operators = load_operators()
-        problems = operators._mission_objective_problems(bpy.context)
+        logic = load_validator_module("checks.logic")
+        problems = logic._mission_objective_problems(bpy.context)
         assert problems and "Goal" in problems[0] and "MakePossible" in problems[0], \
             problems
 
@@ -106,18 +107,18 @@ def test_mission_objective_possible_off_needs_a_makepossible_switch():
         row = switch.rif_placeable.switch_targets.add()
         row.target_name = "Goal"
         row.target_request = "1"
-        problems = operators._mission_objective_problems(bpy.context)
+        problems = logic._mission_objective_problems(bpy.context)
         assert problems, "a plain on cannot make the goal possible"
         row.target_request = "3"
-        assert operators._mission_objective_problems(bpy.context), \
+        assert logic._mission_objective_problems(bpy.context), \
             "MakeVisible alone does not make it possible"
         row.target_request = "12"
-        assert operators._mission_objective_problems(bpy.context), \
+        assert logic._mission_objective_problems(bpy.context), \
             "an off request is ignored by the objective"
         row.target_request = "13"
-        assert not operators._mission_objective_problems(bpy.context)
+        assert not logic._mission_objective_problems(bpy.context)
         row.target_request = "5"
-        assert not operators._mission_objective_problems(bpy.context)
+        assert not logic._mission_objective_problems(bpy.context)
 
         row.target_request = "1"
         lever = bpy.data.objects.new("Lever", None)
@@ -125,12 +126,12 @@ def test_mission_objective_possible_off_needs_a_makepossible_switch():
         lever.rif_placed_switch = True
         lever.rif_switch_target = goal
         lever.rif_switch_extra = 0
-        assert operators._mission_objective_problems(bpy.context)
+        assert logic._mission_objective_problems(bpy.context)
         lever.rif_switch_extra = 2
-        assert not operators._mission_objective_problems(bpy.context)
+        assert not logic._mission_objective_problems(bpy.context)
         lever.rif_switch_press_state = False
         lever.rif_switch_off_none = True
-        assert operators._mission_objective_problems(bpy.context), \
+        assert logic._mission_objective_problems(bpy.context), \
             "a lever that only ever sends off never makes the goal possible"
         print("    Possible off: only MakePossible (5, 13 or a lever) clears the warning")
 
@@ -145,6 +146,6 @@ def test_mission_objective_complete_text_is_not_reported():
         goal = _new_placeable_marker(
             "Goal", placeables.KIND_MISSION_OBJECTIVE, placeables)
         goal.rif_placeable.objective_complete = 48
-        operators = load_operators()
-        assert not operators._mission_objective_problems(bpy.context), \
+        logic = load_validator_module("checks.logic")
+        assert not logic._mission_objective_problems(bpy.context), \
             "Complete Text must no longer be reported"
