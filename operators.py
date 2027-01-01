@@ -77,6 +77,7 @@ Fix history:
 from pathlib import Path
 import math
 import sys
+import textwrap
 import traceback
 
 import pathlib
@@ -84,10 +85,11 @@ import pathlib
 import bpy
 from bpy.props import (
     StringProperty, FloatProperty, IntProperty, EnumProperty, BoolProperty,
+    CollectionProperty,
 )
 from bpy_extras.io_utils import ExportHelper, ImportHelper
 from mathutils import Vector
-from .hierarchy_export import bake_hierarchy
+from .hierarchy_export import bake_hierarchy, export_summary, name_notes
 from .rif.builder import (build_rif_bytes, build_rif_multi, build_rif_level,
                           build_rif_hierarchy, _texture_animations_for,
                           FIRST_BITMAP_INDEX)
@@ -560,8 +562,105 @@ class RIF_OT_export(bpy.types.Operator, ExportHelper):
             _restore_bitmap_indices(originals)
 
 
+class RIF_SequenceRow(bpy.types.PropertyGroup):
+    """One sequence the HUD export is about to write: a line of the list in
+    its window. Its name is the sequence's. Nothing reads these back."""
+
+    # The length that is written, in milliseconds. 0 leaves it to the game.
+    length_ms: IntProperty()
+    # 1 goes round and 0 holds its last pose, as the sequence's file had it.
+    # -1 is a sequence made in Blender, for which the Loop setting decides.
+    goes_round: IntProperty()
+
+
+class RIF_UL_export_sequences(bpy.types.UIList):
+    """The sequences of the model being exported, to look at."""
+
+    def draw_item(self, context, layout, _data, item, _icon, _active_data,
+                  _active_propname, _index):
+        # Three columns that fit the narrow panel: name, length, and whether
+        # it loops. "By game": the file leaves the length to the game.
+        split = layout.split(factor=0.4)
+        split.label(text=item.name, translate=False)
+        rest = split.split(factor=0.5)
+        if item.length_ms:
+            rest.label(text=f"{item.length_ms / 1000.0:.2f} s",
+                       translate=False)
+        else:
+            rest.label(text="By game")
+        # A sequence made in Blender has no answer of its own: the Loop
+        # setting below gives it. "Auto" is only known once it is played.
+        # The setting is the export's, which is the action its file window
+        # is open for. Should that action ever not be there, a row still
+        # draws, as for Auto.
+        export = getattr(context.space_data, "active_operator", None)
+        loop_mode = getattr(export, "loop_mode", "AUTO")
+        loops = item.goes_round
+        if loops < 0 and loop_mode == "AUTO":
+            rest.label(text="Auto")
+        elif loops > 0 or (loops < 0 and loop_mode == "ALWAYS"):
+            rest.label(text="Loops")
+        else:
+            rest.label(text="Holds")
+
+
+def _lines_that_fit(text, context):
+    """Split a message into lines that fit the panel it is drawn in.
+
+    Blender does not wrap a label. One that is too long for its panel is cut
+    in the middle, and a reason for refusing a model is a long sentence. The
+    letters a line holds are worked out from the panel's width, at about
+    6.5 pixels a letter of the interface font and room for the icon.
+    """
+    region = getattr(context, "region", None)
+    preferences = getattr(context, "preferences", None)
+    scale = preferences.system.ui_scale if preferences else 1.0
+    width = region.width if region else 240.0 * scale
+    letters = max(20, int((width / scale - 45.0) / 6.5))
+    return textwrap.wrap(text, letters)
+
+
+class RIF_ExportWindowLists(bpy.types.PropertyGroup):
+    """What the HUD export's window lists.
+
+    Kept on the window manager and not on the export itself. Whatever an
+    action carries, Blender prints after the action's name in the Info editor
+    when it has run, and thirty lines of a list do not belong there.
+
+    There is one of these for all windows, so a window that closes leaves
+    it alone: asked for a second time, the export opens its new window
+    before Blender closes the old one, and the old one would empty what the
+    new one has just filled. The lists are emptied when a window opens and
+    when an export starts, and Blender does not save them in a file.
+    """
+
+    track_sequences: CollectionProperty(type=RIF_SequenceRow)
+    scene_sequences: CollectionProperty(type=RIF_SequenceRow)
+    # The line that is picked in the list. Blender's lists need one.
+    shown: IntProperty()
+
+
+# Where the export window keeps the sequences each Animation Mode would write.
+_SEQUENCES_LISTED_IN = {"NLA_TRACKS": "track_sequences",
+                        "SCENE": "scene_sequences"}
+
+
+def _export_window_lists(context):
+    """Return the lists of the export window, or None when the add-on's
+    properties are not registered, as when the tests load it by path."""
+    return getattr(context.window_manager, "rif_hud_export_lists", None)
+
+
+def _forget_export_window_lists(context):
+    """Empty the lists of the export window, at the start of an export."""
+    lists = _export_window_lists(context)
+    if lists is not None:
+        for listed_in in _SEQUENCES_LISTED_IN.values():
+            getattr(lists, listed_in).clear()
+
+
 class RIF_OT_export_hierarchy(bpy.types.Operator, ExportHelper):
-    """Export the active collection as an animated model for avp_huds. The file keeps its name inside, so do not rename it."""
+    """Export the active collection as an animated model for avp_huds. The game asks for it by the file's name and by the collection's, which is the model's name. The file keeps its name inside, so do not rename it."""
 
     bl_idname = "export_scene.rif_hierarchy"
     bl_label = "Export RIF Hierarchy"
@@ -584,9 +683,15 @@ class RIF_OT_export_hierarchy(bpy.types.Operator, ExportHelper):
     loop_mode: EnumProperty(
         name="Loop",
         items=[
-            ("AUTO", "Auto", "Loop when the last pose is the first one"),
-            ("ALWAYS", "Always", "Every sequence loops"),
-            ("NEVER", "Never", "Every sequence holds its last pose"),
+            ("AUTO", "Auto",
+             "A new sequence loops when its last pose is the first one. One "
+             "opened from a game file loops or holds as that file had it"),
+            ("ALWAYS", "Always",
+             "Every new sequence loops. One opened from a game file loops or "
+             "holds as that file had it"),
+            ("NEVER", "Never",
+             "Every new sequence holds its last pose. One opened from a game "
+             "file loops or holds as that file had it"),
         ],
         default="AUTO",
     )
@@ -597,19 +702,96 @@ class RIF_OT_export_hierarchy(bpy.types.Operator, ExportHelper):
         default=True,
     )
 
+    def invoke(self, context, event):
+        """Note what will be written, then open the file window.
+
+        The panel shows it while a file is chosen. It is read once here and not
+        in `draw`, which Blender calls on every redraw.
+        """
+        self._read_summary(context)
+        return ExportHelper.invoke(self, context, event)
+
+    def _read_summary(self, context):
+        """Fill what the panel shows, for each Animation Mode: the model and
+        its sequences, or the reason they cannot be listed.
+
+        The sequences each mode would write are both kept, so the list follows
+        that setting. They are emptied and filled when the window opens; none
+        is a setting. See `RIF_ExportWindowLists` for why a window that closes
+        does not empty them.
+        """
+        self._summary = {}
+        lists = _export_window_lists(context)
+        for mode, listed_in in _SEQUENCES_LISTED_IN.items():
+            listed = getattr(lists, listed_in)
+            listed.clear()
+            try:
+                name, parts, rows = export_summary(context, context.collection,
+                                                   mode)
+            except ValueError as exc:
+                self._summary[mode] = str(exc)
+                continue
+            except Exception as exc:  # noqa: BLE001
+                # The panel only shows. A fault in reading the scene for it
+                # must not keep the window shut: it is said here in words, and
+                # the export then refuses or writes by its own checks.
+                traceback.print_exc()
+                self._summary[mode] = (
+                    f"The sequences could not be listed: "
+                    f"{type(exc).__name__}: {exc}")
+                continue
+            self._summary[mode] = (name, parts)
+            for sequence, length, goes_round in rows:
+                row = listed.add()
+                row.name = sequence
+                row.length_ms = length
+                row.goes_round = -1 if goes_round is None else int(goes_round)
+
     def draw(self, context):
         """Show what is exported, then the three settings."""
         layout = self.layout
         layout.use_property_split = True
         layout.use_property_decorate = False
-        layout.label(text=context.collection.name, icon="OUTLINER_COLLECTION",
-                     translate=False)
+        self._draw_summary(layout, context)
         layout.prop(self, "animation_mode")
         layout.prop(self, "loop_mode")
         layout.prop(self, "optimize")
 
+    def _draw_summary(self, layout, context):
+        """Show the model, its parts and its sequences. Nothing here is a
+        setting: it tells what the export is about to write."""
+        summary = getattr(self, "_summary", {}).get(self.animation_mode)
+        if summary is None or isinstance(summary, str):
+            layout.label(text=context.collection.name,
+                         icon="OUTLINER_COLLECTION", translate=False)
+            if summary:
+                # The reason the export would refuse this collection, on as
+                # many lines as it needs.
+                column = layout.column(align=True)
+                for index, line in enumerate(
+                        _lines_that_fit(summary, context)):
+                    column.label(text=line, translate=False,
+                                 icon="BLANK1" if index else "ERROR")
+            return
+        name, parts = summary
+        lists = _export_window_lists(context)
+        listed_in = _SEQUENCES_LISTED_IN[self.animation_mode]
+        column = layout.column(align=True)
+        column.label(text=name, icon="OUTLINER_COLLECTION", translate=False)
+        split = column.split(factor=0.5)
+        split.label(text="Parts")
+        split.label(text=str(parts), translate=False)
+        split = column.split(factor=0.5)
+        split.label(text="Sequences")
+        split.label(text=str(len(getattr(lists, listed_in))), translate=False)
+        # A list that scrolls, as Blender's own do: a model can have thirty
+        # sequences and the panel is narrow.
+        layout.template_list("RIF_UL_export_sequences", "", lists, listed_in,
+                             lists, "shown", rows=4, maxrows=8)
+
     def execute(self, context):
         """Bake the active collection and write it to self.filepath."""
+        _forget_export_window_lists(context)
         collection = context.collection
         try:
             parts, sequences, notes, problems = bake_hierarchy(
@@ -630,12 +812,17 @@ class RIF_OT_export_hierarchy(bpy.types.Operator, ExportHelper):
         if unknown_sizes:
             problems.append("No image size, written as 128x128: "
                             + ", ".join(unknown_sizes[:4]))
+        named, same_as_file = name_notes(collection.name,
+                                         Path(self.filepath).stem)
+        if same_as_file:
+            problems.append(same_as_file)
         with open(self.filepath, "wb") as handle:
             handle.write(data)
         for problem in problems:
             _report(self, {"WARNING"}, problem)
         for note in notes:
             _report(self, {"INFO"}, note)
+        _report(self, {"INFO"}, named)
         _report(self, {"INFO"},
                 f"Wrote {len(data)} bytes to {self.filepath}: {len(parts)} "
                 f"parts, {len(sequences)} sequences")
@@ -5042,6 +5229,9 @@ _CLASSES = (
     RIF_OT_load_shapes,
     RIF_PT_light,
     RIF_OT_export,
+    RIF_SequenceRow,
+    RIF_ExportWindowLists,
+    RIF_UL_export_sequences,
     RIF_OT_export_hierarchy,
     RIF_OT_load_game_textures,
     RIF_OT_build_texture_gallery,
@@ -5064,6 +5254,8 @@ def register():
     placeables.register_placeables()
     bpy.types.Object.rif_light = bpy.props.PointerProperty(
         type=RIF_LightSettings)
+    bpy.types.WindowManager.rif_hud_export_lists = bpy.props.PointerProperty(
+        type=RIF_ExportWindowLists)
     bpy.types.TOPBAR_MT_file_export.append(_menu_func_export)
     bpy.types.VIEW3D_MT_add.append(_menu_func_add)
     bpy.types.IMAGE_MT_image.append(_menu_func_image_rim)
@@ -5084,6 +5276,7 @@ def unregister():
     bpy.types.IMAGE_MT_image.remove(_menu_func_image_rim)
     bpy.types.VIEW3D_MT_add.remove(_menu_func_add)
     bpy.types.TOPBAR_MT_file_export.remove(_menu_func_export)
+    del bpy.types.WindowManager.rif_hud_export_lists
     del bpy.types.Object.rif_light
     placeables.unregister_placeables()
     for cls in reversed(_CLASSES):

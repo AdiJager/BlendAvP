@@ -105,6 +105,12 @@ def returns_to_start(samples):
     return _miss(samples[-1], samples[0], samples[0]) <= 1.0
 
 
+def stands_still(samples):
+    """True when every sample is the first pose, so the part never moves."""
+    return all(_miss(sample, samples[0], samples[0]) <= 1.0
+               for sample in samples)
+
+
 def frames_from_samples(samples, goes_round, optimize=True, marks=None):
     """Return the frames of one part for one movement.
 
