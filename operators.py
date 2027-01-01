@@ -97,40 +97,12 @@ from .rif.builder import written_as_placed
 from .rif.types import blender_to_rif_axis, meters_to_rif
 from .rif.texture_library import RIM_LIBRARY_PROP, rim_name_for_material
 
-# Validation rules live in the validator package and are re-exported here
-# because the export warning path and existing callers reach them through
-# this module. The validator uses its collector adapter for the remaining
-# shared collectors.
-from .validator import (
-    RIF_OT_validate_level,
-    _message_trigger_problems,
-    _film_number_problems,
-    _scene_materials,
-    _fmv_case_problems,
-    _fmv_screen_problems,
-    _sound_layout_problems,
-    _waypoint_layout_problems,
-    _path_layout_problems,
-    _ai_cluster_problems,
-    _fragment_sound_problems,
-    _fan_problems,
-    _track_sound_problems,
-    _track_destruct_problems,
-    _uv_problems,
-    _origin_problems,
-    _negative_scale_problems,
-    _alt_location_problems,
-    _duplicate_location_problems,
-    _virtual_switch_problems,
-    _mission_objective_problems,
-    _integrity_problems,
-    _texture_anim_problems,
-    _visibility_link_problems,
-    _module_layout_problems,
-    _door_layout_problems,
-    _budget_layout_problems,
-)
+# The export warning path and the Validate Level command call the validator
+# through its public API; the rules live in the validator package.
+from .validator import collect_layout_issues, run_validate_level
 
+# Geometry helpers shared by the export path and the validator live in the
+# validator's function library.
 from .validator.validator_functions_library import (
     _is_module,
     _module_meshes,
@@ -2595,26 +2567,8 @@ def _build_hierarchy(objs, mode):
 
 
 def _report_layout(operator, context, objs, hierarchy, visibility=None):
-    """Warn about every layout problem the engine will not tolerate.
-
-    Covers modules and sound emitters both, from the same rule sets the Debug
-    command reads, so the two can never disagree about what is wrong.
-    """
-    for problem in _module_layout_problems(context, objs, hierarchy,
-                                          visibility):
-        _report(operator, {"WARNING"}, problem)
-    for problem in _sound_layout_problems(context):
-        _report(operator, {"WARNING"}, problem)
-    for problem in _waypoint_layout_problems(context):
-        _report(operator, {"WARNING"}, problem)
-    for problem in _path_layout_problems(context, objs):
-        _report(operator, {"WARNING"}, problem)
-    # The budget rule was in the Debug command alone, so the export warned
-    # about everything except the fault that stops a level spawning at all.
-    spawns, _skipped = _collect_spawns(context, objs)
-    for problem in _budget_layout_problems(context, spawns):
-        _report(operator, {"WARNING"}, problem)
-    for problem in _door_layout_problems(context):
+    """Warn about every layout problem the engine will not tolerate."""
+    for problem in collect_layout_issues(context, objs, hierarchy, visibility):
         _report(operator, {"WARNING"}, problem)
 
 
@@ -3513,6 +3467,18 @@ class RIF_OT_save_rim_image(bpy.types.Operator, ExportHelper):
                     f"Saved {os.path.basename(path)}: "
                     f"{width} x {height}, {len(data)} bytes")
         return {"FINISHED"}
+
+
+class RIF_OT_validate_level(bpy.types.Operator):
+    """Check the scene is fit to export, and say what to fix if it is not."""
+
+    bl_idname = "object.rif_validate_level"
+    bl_label = "Validate Level"
+    bl_options = {"REGISTER"}
+
+    def execute(self, context):
+        """Run the validator via the package API."""
+        return run_validate_level(self, context)
 
 
 class RIF_MT_add_avp(bpy.types.Menu):

@@ -9,7 +9,6 @@ from tests.tests_functions_library import (
     _set_placeable,
     bpy,
     load_operators,
-    load_validator,
     load_validator_module,
     load_package_module,
     test,
@@ -82,7 +81,7 @@ def test_the_validator_reports_each_problem_separately():
     500 characters -- so in a long list the last problems were the ones lost.
     """
     _ensure_alt_properties()
-    validator = load_validator()
+    operators = load_operators()
 
     first, second = _cubes_at([(0.0, 0.0, 0.0), (4.0, 0.0, 0.0)])
     first.scale = (-1.0, 1.0, 1.0)
@@ -101,9 +100,9 @@ def test_the_validator_reports_each_problem_separately():
             """Record one report."""
             captured.append((tuple(levels), message))
 
-    # The class is imported by `load_validator` but not registered here, so
+    # The class is imported by `load_operators` but not registered here, so
     # the operator is driven directly, with a stand-in that collects reports.
-    validator.RIF_OT_validate_level.execute(Stand_in(), bpy.context)
+    operators.RIF_OT_validate_level.execute(Stand_in(), bpy.context)
 
     warnings = [text for levels, text in captured if "WARNING" in levels]
     assert len(warnings) >= 2, captured

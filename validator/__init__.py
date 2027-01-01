@@ -1,9 +1,8 @@
 """Level validation package.
 
-Rules live in checks/; orchestrator.py owns the registry and public API, and
-operator.py is only the Blender UI adapter.
+Rules live in checks/; orchestrator.py owns the registry and public API.
+The Blender operator is the UI adapter in operators.py.
 """
-from .operator import RIF_OT_validate_level
 from .orchestrator import (
     collect_layout_issues,
     run_validate_level,
@@ -56,7 +55,6 @@ from .checks.simple_objects import (
 )
 
 __all__ = [
-    "RIF_OT_validate_level",
     "ValidationContext",
     "ValidationReport",
     "collect_layout_issues",

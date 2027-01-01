@@ -380,13 +380,13 @@ def test_a_door_flag_on_the_leaf_instead_of_the_module_is_reported():
 def test_validate_level_reports_a_bad_door():
     """Validate Level reaches the door rule, not only export warnings."""
     _ensure_module_stub_properties()
-    validator = load_validator()
+    operators = load_operators()
     door = _make_cube("Door")
     door.rif_module_door = True
     bpy.context.view_layer.update()
 
     recorder = _ReportRecorder()
-    result = validator.RIF_OT_validate_level.execute(recorder, bpy.context)
+    result = operators.RIF_OT_validate_level.execute(recorder, bpy.context)
     assert result == {"FINISHED"}, result
     warnings = recorder.warnings()
     assert any(
@@ -402,9 +402,10 @@ def test_validator_tests_do_not_use_operator_rule_aliases():
     from pathlib import Path
 
     validator = load_validator()
+    assert "RIF_OT_validate_level" not in validator.__all__
+    assert not hasattr(validator, "RIF_OT_validate_level")
     aliases = {name for name in validator.__all__ if name.startswith("_")}
     aliases.update({
-        "RIF_OT_validate_level",
         "_is_module",
         "_module_meshes",
         "_world_box",
@@ -422,3 +423,16 @@ def test_validator_tests_do_not_use_operator_rule_aliases():
                 offenders.append(f"{path.name}:{node.lineno}: {node.attr}")
     assert not offenders, offenders
     print("    testy reguł importują pakiet; brak aliasów z operators.py")
+
+
+@test(order=215)
+def test_validator_operator_is_a_thin_ui_adapter():
+    """The Blender command lives in operators; rules stay in the validator."""
+    operators = load_operators()
+    validator = load_validator()
+    assert operators.RIF_OT_validate_level.__module__ == operators.__name__
+    assert not hasattr(validator, "RIF_OT_validate_level")
+    rules = {name for name in validator.__all__ if name.startswith("_")}
+    leaked = sorted(name for name in rules if hasattr(operators, name))
+    assert not leaked, leaked
+    print("    operator Validate w operators.py; reguły poza operators.py")
