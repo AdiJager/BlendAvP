@@ -5,8 +5,8 @@ from tests.tests_functions_library import (
     _cubes_at,
     _ensure_alt_properties,
     _ensure_surface_properties,
-    _register_test_classes,
-    _unregister_test_classes,
+    _placeable_environment,
+    _set_placeable,
     bpy,
     load_operators,
     load_package_module,
@@ -26,16 +26,13 @@ def test_virtual_switch_rules_are_reported():
     _ensure_surface_properties()
     placeables = load_package_module("placeables")
     group = placeables.RIF_PlaceableSettings
-    registered = _register_test_classes(placeables.RIF_SwitchTarget, group)
-    bpy.types.Object.rif_placeable = bpy.props.PointerProperty(type=group)
-    try:
+    with _placeable_environment(placeables) as group:
         dead, doubled = _cubes_at([(0.0, 0.0, 0.0), (2.0, 0.0, 0.0)])
         dead.name = "DeadVolume"
         doubled.name = "DoubledSwitch"
         for obj, kind in ((dead, placeables.KIND_AREA_SWITCH),
                           (doubled, placeables.KIND_MULTI_SWITCH)):
-            obj[placeables.PLACEABLE_PROP] = kind
-            obj.rif_placeable.kind = kind
+            obj = _set_placeable(obj, kind, placeables)
         dead.rif_placeable.switch_mode = "1"
         dead.rif_placeable.switch_rest_on = True
         doubled.rif_placed_switch = True
@@ -51,9 +48,6 @@ def test_virtual_switch_rules_are_reported():
         rest = operators._virtual_switch_problems(bpy.context, [dead])
         assert not rest, rest
         print("    dwie reguly: Wait + Starts On, oraz dwoja strategia")
-    finally:
-        del bpy.types.Object.rif_placeable
-        _unregister_test_classes(registered)
 
 
 @test(order=201)
@@ -72,12 +66,10 @@ def test_link_switch_links_come_from_the_switches_that_target_it():
     _ensure_alt_properties()
     placeables = load_package_module("placeables")
     group = placeables.RIF_PlaceableSettings
-    registered = _register_test_classes(placeables.RIF_SwitchTarget, group)
     if not hasattr(bpy.types.Object, "rif_switch_target"):
         bpy.types.Object.rif_switch_target = bpy.props.PointerProperty(
             type=bpy.types.Object)
-    bpy.types.Object.rif_placeable = bpy.props.PointerProperty(type=group)
-    try:
+    with _placeable_environment(placeables) as group:
         gate, gate2, sensor, multi, lever, lamp = _cubes_at([
             (0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (2.0, 0.0, 0.0),
             (3.0, 0.0, 0.0), (4.0, 0.0, 0.0), (5.0, 0.0, 0.0)])
@@ -89,8 +81,7 @@ def test_link_switch_links_come_from_the_switches_that_target_it():
                           (gate2, placeables.KIND_LINK_SWITCH),
                           (sensor, placeables.KIND_AREA_SWITCH),
                           (multi, placeables.KIND_MULTI_SWITCH)):
-            obj[placeables.PLACEABLE_PROP] = kind
-            obj.rif_placeable.kind = kind
+            obj = _set_placeable(obj, kind, placeables)
         lever.rif_placed_switch = True
         lever.rif_switch_target = gate
         gate.rif_placeable.switch_targets.add().target_name = "Lamp"
@@ -154,6 +145,3 @@ def test_link_switch_links_come_from_the_switches_that_target_it():
         assert "one target only" in text, text
         print("    Link Switch: linki z obiektow celujacych w bramke; "
               "rename dziala; walidator")
-    finally:
-        del bpy.types.Object.rif_placeable
-        _unregister_test_classes(registered)

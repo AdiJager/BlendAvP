@@ -8,6 +8,7 @@ from tests.tests_functions_library import (
     _ensure_link_properties,
     _make_cube,
     _new_cube_mesh,
+    _set_placeable,
     bpy,
     load_operators,
     load_package_module,
@@ -150,7 +151,8 @@ def test_validator_reports_single_module_with_a_generator():
     # The marker is what `_has_generators` looks for; setting it directly keeps
     # the test about the validator rather than about a menu entry's name.
     placeables = load_package_module("placeables")
-    bpy.data.objects["Only"][placeables.PLACEABLE_PROP] = placeables.KIND_NPC
+    _set_placeable(bpy.data.objects["Only"], placeables.KIND_NPC, placeables,
+                   with_settings=False)
 
     problems = operators._module_layout_problems(
         bpy.context, list(bpy.context.scene.objects), None)

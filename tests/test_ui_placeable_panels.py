@@ -4,6 +4,7 @@
 from tests.tests_functions_library import (
     _PanelHost,
     _RecordingLayout,
+    _placeable_environment,
     bpy,
     load_package_module,
     test,
@@ -81,34 +82,29 @@ def test_placeable_properties_register_in_blender():
 
     # The group carries a collection of switch targets, and Blender will not
     # build it unless the target group is registered first.
-    bpy.utils.register_class(placeables.RIF_SwitchTarget)
-    bpy.utils.register_class(group)
-    bpy.types.Object.rif_placeable = bpy.props.PointerProperty(type=group)
     holder = None
-    try:
-        holder = bpy.data.objects.new("PropTest", None)
-        bpy.context.collection.objects.link(holder)
-        settings = holder.rif_placeable
-        assert settings.race_marine is True, "race_marine default is wrong"
-        assert settings.race_alien is True, "race_alien default is wrong"
-        assert settings.race_predator is True, "race_predator default is wrong"
-        # An enum identifier is a string, not a number. The list is built by a
-        # callback so it can follow the object's kind, and a callback enum has no
-        # default to resolve -- Blender lands on the first item. Every entry that
-        # needs a creature sets it explicitly, so this is the bare-object value.
-        assert settings.npc_type == "0", "npc_type default is wrong"
-        # Zero like the other fourteen, so a fresh generator is weightless and
-        # falls back to the level default instead of silently rolling drones.
-        assert settings.mix_drone == 0, "mix_drone default is wrong"
-        # The fields must be writable, not read-only placeholders.
-        settings.npc_type = "8"
-        assert holder.rif_placeable.npc_type == "8", "npc_type is not writable"
-    finally:
-        if holder is not None:
-            bpy.data.objects.remove(holder, do_unlink=True)
-        del bpy.types.Object.rif_placeable
-        bpy.utils.unregister_class(group)
-        bpy.utils.unregister_class(placeables.RIF_SwitchTarget)
+    with _placeable_environment(placeables) as group:
+        try:
+            holder = bpy.data.objects.new("PropTest", None)
+            bpy.context.collection.objects.link(holder)
+            settings = holder.rif_placeable
+            assert settings.race_marine is True, "race_marine default is wrong"
+            assert settings.race_alien is True, "race_alien default is wrong"
+            assert settings.race_predator is True, "race_predator default is wrong"
+            # An enum identifier is a string, not a number. The list is built by a
+            # callback so it can follow the object's kind, and a callback enum has no
+            # default to resolve -- Blender lands on the first item. Every entry that
+            # needs a creature sets it explicitly, so this is the bare-object value.
+            assert settings.npc_type == "0", "npc_type default is wrong"
+            # Zero like the other fourteen, so a fresh generator is weightless and
+            # falls back to the level default instead of silently rolling drones.
+            assert settings.mix_drone == 0, "mix_drone default is wrong"
+            # The fields must be writable, not read-only placeholders.
+            settings.npc_type = "8"
+            assert holder.rif_placeable.npc_type == "8", "npc_type is not writable"
+        finally:
+            if holder is not None:
+                bpy.data.objects.remove(holder, do_unlink=True)
 
 
 @test(order=81)
@@ -130,35 +126,30 @@ def test_placeable_panel_draws_for_every_kind():
 
     # The group carries a collection of switch targets, and Blender will not
     # build it unless the target group is registered first.
-    bpy.utils.register_class(placeables.RIF_SwitchTarget)
-    bpy.utils.register_class(group)
-    bpy.types.Object.rif_placeable = bpy.props.PointerProperty(type=group)
     holder = None
-    try:
-        holder = bpy.data.objects.new("PanelTest", None)
-        bpy.context.collection.objects.link(holder)
-        # Blender's panel draw reads the active object off the context.
-        bpy.context.view_layer.objects.active = holder
-        holder.select_set(True)
+    with _placeable_environment(placeables) as group:
+        try:
+            holder = bpy.data.objects.new("PanelTest", None)
+            bpy.context.collection.objects.link(holder)
+            # Blender's panel draw reads the active object off the context.
+            bpy.context.view_layer.objects.active = holder
+            holder.select_set(True)
 
-        layout = _RecordingLayout(record_icons=True)
-        for kind in sorted({
-                placeables.KIND_PLAYER_START_SP,
-                placeables.KIND_PLAYER_START_MP,
-                placeables.KIND_NPC,
-                placeables.KIND_DEFAULT_ENEMY,
-                placeables.KIND_WEIGHTED,
-                placeables.KIND_WAYPOINT,
-                placeables.KIND_PATROL_PATH,
-                placeables.KIND_GLOBAL_GENERATOR}):
-            holder.rif_placeable.kind = kind
-            layout.reset()
-            # Unbound call: the panel only needs a `self` carrying `.layout`.
-            panel.draw(_PanelHost(layout), bpy.context)
-            assert layout.calls, f"draw() did nothing for kind {kind}"
-    finally:
-        if holder is not None:
-            bpy.data.objects.remove(holder, do_unlink=True)
-        del bpy.types.Object.rif_placeable
-        bpy.utils.unregister_class(group)
-        bpy.utils.unregister_class(placeables.RIF_SwitchTarget)
+            layout = _RecordingLayout(record_icons=True)
+            for kind in sorted({
+                    placeables.KIND_PLAYER_START_SP,
+                    placeables.KIND_PLAYER_START_MP,
+                    placeables.KIND_NPC,
+                    placeables.KIND_DEFAULT_ENEMY,
+                    placeables.KIND_WEIGHTED,
+                    placeables.KIND_WAYPOINT,
+                    placeables.KIND_PATROL_PATH,
+                    placeables.KIND_GLOBAL_GENERATOR}):
+                holder.rif_placeable.kind = kind
+                layout.reset()
+                # Unbound call: the panel only needs a `self` carrying `.layout`.
+                panel.draw(_PanelHost(layout), bpy.context)
+                assert layout.calls, f"draw() did nothing for kind {kind}"
+        finally:
+            if holder is not None:
+                bpy.data.objects.remove(holder, do_unlink=True)

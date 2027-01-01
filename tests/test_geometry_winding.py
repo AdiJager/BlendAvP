@@ -5,6 +5,7 @@ from tests.tests_functions_library import (
     _clear_scene,
     _cubes_at,
     _ensure_alt_properties,
+    _new_quad_mesh,
     _walk_chunks,
     blender_to_rif_axis,
     bpy,
@@ -206,10 +207,9 @@ def test_a_scaled_placed_object_exports_its_scale():
     """
     _ensure_alt_properties()
     _clear_scene()
-    mesh = bpy.data.meshes.new("Glass")
-    mesh.from_pydata([(0.0, 0.0, 0.0), (1.0, 0.0, 0.0),
-                      (1.0, 0.0, 1.0), (0.0, 0.0, 1.0)], [], [(0, 1, 2, 3)])
-    mesh.update()
+    mesh = _new_quad_mesh("Glass", corners=(
+        (0.0, 0.0, 0.0), (1.0, 0.0, 0.0),
+        (1.0, 0.0, 1.0), (0.0, 0.0, 1.0)))
     glass = bpy.data.objects.new("Glass", mesh)
     bpy.context.collection.objects.link(glass)
     glass.rif_object_type = "SIMPLE_OBJECT"

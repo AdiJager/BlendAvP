@@ -6,6 +6,7 @@ from tests.tests_functions_library import (
     _ensure_module_stub_properties,
     _ensure_track_properties,
     _fan_wind_direction,
+    _stand_in,
     bpy,
     load_operators,
     load_package_module,
@@ -122,22 +123,19 @@ def test_turning_a_fan_on_gives_it_the_track_it_requires():
     """
     placeables = load_package_module("placeables")
 
-    class Stand_in:
-        pass
-
-    fan = Stand_in()
+    fan = _stand_in()
     fan.rif_module_fan = True
     fan.rif_track_enabled = False
     placeables._fan_enables_its_track(fan, None)
     assert fan.rif_track_enabled is True
 
-    tracking = Stand_in()
+    tracking = _stand_in()
     tracking.rif_module_fan = True
     tracking.rif_track_enabled = True
     placeables._fan_enables_its_track(tracking, None)
     assert tracking.rif_track_enabled is True
 
-    plain = Stand_in()
+    plain = _stand_in()
     plain.rif_module_fan = False
     plain.rif_track_enabled = False
     placeables._fan_enables_its_track(plain, None)

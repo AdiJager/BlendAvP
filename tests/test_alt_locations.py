@@ -2,6 +2,7 @@
 
 
 from tests.tests_functions_library import (
+    _alt_location_marker,
     _chunk_payload,
     _cubes_at,
     _ensure_alt_properties,
@@ -62,12 +63,8 @@ def test_two_markers_write_altlocat_under_the_placed_object():
     # plain string sort would put it before "Alt 2" and the roll would index a
     # list the author did not see in that order.
     for x, name in ((4.0, "Alt 2"), (-6.0, "Alt 10")):
-        marker = bpy.data.objects.new(name, None)
-        marker[placeables.PLACEABLE_PROP] = placeables.KIND_ALT_LOCATION
-        bpy.context.collection.objects.link(marker)
-        marker.parent = owner
-        marker.matrix_parent_inverse.identity()
-        marker.location = (x, 1.0, 0.5)
+        _alt_location_marker(
+            owner, name, placeables, location=(x, 1.0, 0.5))
     bpy.context.view_layer.update()
 
     data = build_rif_level([owner], "lvl")

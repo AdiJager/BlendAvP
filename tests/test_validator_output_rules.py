@@ -2,8 +2,11 @@
 
 
 from tests.tests_functions_library import (
+    _alt_location_marker,
     _cubes_at,
     _ensure_alt_properties,
+    _new_quad_mesh,
+    _set_placeable,
     bpy,
     load_operators,
     load_package_module,
@@ -26,10 +29,7 @@ def test_a_mesh_without_uvs_is_reported():
     # A primitive cube ships with a UV map, so the unmapped one is built by hand.
     def quad(name):
         """Return a one-quad object with no UV layer at all."""
-        mesh = bpy.data.meshes.new(name)
-        mesh.from_pydata([(0.0, 0.0, 0.0), (1.0, 0.0, 0.0),
-                          (1.0, 1.0, 0.0), (0.0, 1.0, 0.0)], [], [(0, 1, 2, 3)])
-        mesh.update()
+        mesh = _new_quad_mesh(name)
         created = bpy.data.objects.new(name, mesh)
         bpy.context.collection.objects.link(created)
         return created
@@ -53,7 +53,8 @@ def test_a_mesh_without_uvs_is_reported():
     placeables = load_package_module("placeables")
     switch = quad("Area Switch")
     _ensure_alt_properties()
-    switch[placeables.PLACEABLE_PROP] = placeables.KIND_AREA_SWITCH
+    _set_placeable(switch, placeables.KIND_AREA_SWITCH, placeables,
+                   with_settings=False)
     bpy.context.view_layer.update()
     problems = operators._uv_problems(bpy.context, [switch])
     text = " ".join(problems)
@@ -144,12 +145,7 @@ def test_two_markers_in_one_place_are_reported():
     for name, offset in (("Alt 1", (3.0, 0.0, 0.0)),
                          ("Alt 2", (3.0, 0.0, 0.0)),
                          ("Alt 3", (9.0, 0.0, 0.0))):
-        marker = bpy.data.objects.new(name, None)
-        marker[placeables.PLACEABLE_PROP] = placeables.KIND_ALT_LOCATION
-        bpy.context.collection.objects.link(marker)
-        marker.parent = owner
-        marker.matrix_parent_inverse.identity()
-        marker.location = offset
+        _alt_location_marker(owner, name, placeables, location=offset)
     bpy.context.view_layer.update()
 
     problems = operators._alt_location_problems(bpy.context, [owner])

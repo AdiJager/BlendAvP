@@ -4,9 +4,9 @@
 from tests.tests_functions_library import (
     SkipTest,
     _clear_scene,
-    _cubes_at,
     _ensure_fragment_sound_property,
     _ensure_module_stub_properties,
+    _make_fragment_pair,
     _new_cube_mesh,
     _shape_rifs_folder,
     bpy,
@@ -27,10 +27,7 @@ def test_fragment_pieces_still_build_after_the_animated_split():
     polygon list: the engine cuts them up itself, and an animated material on a piece has
     nowhere to play.
     """
-    _ensure_module_stub_properties()
-    parent, piece = _cubes_at([(0.0, 0.0, 0.0), (1.0, 0.0, 0.0)])
-    parent.rif_fragments = True
-    piece.parent = parent
+    parent, piece = _make_fragment_pair()
 
     builder = load_package_module("rif.builder")
     chunk = builder._fragments_for(parent)

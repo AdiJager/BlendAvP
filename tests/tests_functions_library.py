@@ -9,7 +9,9 @@ import struct
 import sys
 import time
 import traceback
+from contextlib import contextmanager
 from pathlib import Path
+from types import SimpleNamespace
 
 
 def _locate_rif_package():
@@ -296,6 +298,17 @@ def _new_cube_mesh(name="CubeMesh"):
     mesh = created.data
     mesh.name = name
     bpy.data.objects.remove(created, do_unlink=True)
+    return mesh
+
+
+def _new_quad_mesh(name, corners=None):
+    """Return a one-quad mesh; default is the unit square in the XY plane."""
+    if corners is None:
+        corners = ((0.0, 0.0, 0.0), (1.0, 0.0, 0.0),
+                   (1.0, 1.0, 0.0), (0.0, 1.0, 0.0))
+    mesh = bpy.data.meshes.new(name)
+    mesh.from_pydata(corners, [], [(0, 1, 2, 3)])
+    mesh.update()
     return mesh
 
 
@@ -888,6 +901,58 @@ def _unregister_test_classes(registered):
             bpy.utils.unregister_class(cls)
 
 
+@contextmanager
+def _placeable_environment(placeables):
+    """Yield RIF_PlaceableSettings with its classes and pointer installed."""
+    missing = object()
+    previous = getattr(bpy.types.Object, "rif_placeable", missing)
+    group = placeables.RIF_PlaceableSettings
+    registered = _register_test_classes(placeables.RIF_SwitchTarget, group)
+    try:
+        bpy.types.Object.rif_placeable = bpy.props.PointerProperty(type=group)
+        yield group
+    finally:
+        if previous is missing:
+            if hasattr(bpy.types.Object, "rif_placeable"):
+                del bpy.types.Object.rif_placeable
+        else:
+            bpy.types.Object.rif_placeable = previous
+        _unregister_test_classes(registered)
+
+
+def _set_placeable(obj, kind, placeables, *, with_settings=True):
+    """Set the marker property, and by default the settings kind too."""
+    obj[placeables.PLACEABLE_PROP] = kind
+    if with_settings:
+        obj.rif_placeable.kind = kind
+    return obj
+
+
+def _new_placeable_marker(name, kind, placeables, *, collection=None,
+                          with_settings=True):
+    """Create and link an empty placeable marker and return it."""
+    obj = bpy.data.objects.new(name, None)
+    target = bpy.context.collection if collection is None else collection
+    target.objects.link(obj)
+    return _set_placeable(obj, kind, placeables, with_settings=with_settings)
+
+
+def _alt_location_marker(owner, name, placeables,
+                         location=(0.0, 0.0, 0.0)):
+    """Create a parented Alternate Location marker under owner."""
+    marker = _new_placeable_marker(
+        name, placeables.KIND_ALT_LOCATION, placeables, with_settings=False)
+    marker.parent = owner
+    marker.matrix_parent_inverse.identity()
+    marker.location = location
+    return marker
+
+
+def _stand_in(**attributes):
+    """Return a mutable attribute bag for tests that only set fields."""
+    return SimpleNamespace(**attributes)
+
+
 def _waypoint_marker(name, location, size=0.4):
     """Return a mesh object marked as an AvP waypoint marker.
 
@@ -925,6 +990,15 @@ def _cubes_at(locations):
         obj.location = location
     bpy.context.view_layer.update()
     return objs
+
+
+def _make_fragment_pair():
+    """Return (parent, piece) ready for the fragment export path."""
+    _ensure_module_stub_properties()
+    parent, piece = _cubes_at([(0.0, 0.0, 0.0), (1.0, 0.0, 0.0)])
+    parent.rif_fragments = True
+    piece.parent = parent
+    return parent, piece
 
 
 def _module_world_boxes(data):

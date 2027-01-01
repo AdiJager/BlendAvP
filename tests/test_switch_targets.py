@@ -5,8 +5,8 @@ from tests.tests_functions_library import (
     _cubes_at,
     _ensure_surface_properties,
     _make_cube,
-    _register_test_classes,
-    _unregister_test_classes,
+    _placeable_environment,
+    _set_placeable,
     bpy,
     load_operators,
     load_package_module,
@@ -44,14 +44,11 @@ def test_area_switch_can_target_a_lamp():
     """
     placeables = load_package_module("placeables")
     group = placeables.RIF_PlaceableSettings
-    registered = _register_test_classes(placeables.RIF_SwitchTarget, group)
-    bpy.types.Object.rif_placeable = bpy.props.PointerProperty(type=group)
-    try:
+    with _placeable_environment(placeables) as group:
         switch, lamp = _cubes_at([(0.0, 0.0, 0.0), (2.0, 0.0, 0.0)])
         switch.name = "AreaSwitch"
         lamp.name = "Lamp"
-        switch[placeables.PLACEABLE_PROP] = placeables.KIND_AREA_SWITCH
-        switch.rif_placeable.kind = placeables.KIND_AREA_SWITCH
+        switch = _set_placeable(switch, placeables.KIND_AREA_SWITCH, placeables)
         entry = switch.rif_placeable.switch_targets.add()
         entry.target_name = "Lamp"
         entry.target_request = "1"
@@ -66,9 +63,6 @@ def test_area_switch_can_target_a_lamp():
         stored = switches[0].targets[0].target_id
         assert stored == trigger.object_id("Bugout", "Lamp"), stored.hex()
         print(f"    cel = {stored.hex()}")
-    finally:
-        del bpy.types.Object.rif_placeable
-        _unregister_test_classes(registered)
 
 
 @test(order=101)
@@ -101,9 +95,7 @@ def test_both_switch_collectors_resolve_their_targets():
     """
     placeables = load_package_module("placeables")
     group = placeables.RIF_PlaceableSettings
-    registered = _register_test_classes(placeables.RIF_SwitchTarget, group)
-    bpy.types.Object.rif_placeable = bpy.props.PointerProperty(type=group)
-    try:
+    with _placeable_environment(placeables) as group:
         lamp, area, multi, message = _cubes_at([
             (0.0, 0.0, 0.0), (2.0, 0.0, 0.0), (4.0, 0.0, 0.0), (6.0, 0.0, 0.0)])
         lamp.name = "Lamp"
@@ -114,12 +106,12 @@ def test_both_switch_collectors_resolve_their_targets():
                                   (multi, placeables.KIND_MULTI_SWITCH, "Lamp"),
                                   (multi, placeables.KIND_MULTI_SWITCH,
                                    "Play_FMV")):
-            obj[placeables.PLACEABLE_PROP] = kind
-            obj.rif_placeable.kind = kind
+            obj = _set_placeable(obj, kind, placeables)
             entry = obj.rif_placeable.switch_targets.add()
             entry.target_name = target
             entry.target_request = "1"
-        message[placeables.PLACEABLE_PROP] = placeables.KIND_MESSAGE
+        _set_placeable(message, placeables.KIND_MESSAGE, placeables,
+                       with_settings=False)
 
         operators = load_operators()
         trigger = load_package_module("rif.chunks.trigger")
@@ -136,9 +128,6 @@ def test_both_switch_collectors_resolve_their_targets():
         assert ids[0] == trigger.object_id("Bugout", "Lamp"), ids[0].hex()
         assert ids[1] == trigger.virtual_object_id("Play_FMV"), ids[1].hex()
         print("    przelaczniki: lampa po obiektowym, wiadomosc po wirtualnym")
-    finally:
-        del bpy.types.Object.rif_placeable
-        _unregister_test_classes(registered)
 
 
 @test(order=115)

@@ -7,9 +7,11 @@ from tests.tests_functions_library import (
     _ensure_module_stub_properties,
     _ensure_track_properties,
     _ensure_trigger_properties,
+    _make_fragment_pair,
+    _placeable_environment,
     _read_i32,
-    _register_test_classes,
-    _unregister_test_classes,
+    _set_placeable,
+    _stand_in,
     bpy,
     build_rif_level,
     load_operators,
@@ -27,11 +29,8 @@ def test_a_level_with_no_sound_choice_keeps_the_engine_explosion():
     fragment sound, and plays nothing when a chunk names a file it cannot load.
     """
     _ensure_trigger_properties()
-    _ensure_module_stub_properties()
     sounds = load_package_module("sounds")
-    parent, piece = _cubes_at([(0.0, 0.0, 0.0), (1.0, 0.0, 0.0)])
-    parent.rif_fragments = True
-    piece.parent = parent
+    parent, piece = _make_fragment_pair()
     if hasattr(parent, "rif_fragment_sound"):
         parent.rif_fragment_sound = sounds.NONE_CHOICE
 
@@ -89,11 +88,8 @@ def test_the_empty_sound_choice_writes_nothing():
     fail to load it, and play nothing at all instead of its own explosion.
     """
     _ensure_trigger_properties()
-    _ensure_module_stub_properties()
     sounds = load_package_module("sounds")
-    parent, piece = _cubes_at([(0.0, 0.0, 0.0), (1.0, 0.0, 0.0)])
-    parent.rif_fragments = True
-    piece.parent = parent
+    parent, piece = _make_fragment_pair()
 
     builder = load_package_module("rif.builder")
     if hasattr(parent, "rif_fragment_sound"):
@@ -132,10 +128,7 @@ def test_fragment_sound_falls_back_to_the_chosen_one():
     """
     builder = load_package_module("rif.builder")
 
-    class Stand_in:
-        pass
-
-    parent = Stand_in()
+    parent = _stand_in()
     parent.rif_fragment_sound = "MedpackDestruct.wav"
     parent.rif_fragment_sound_wav = ""
     chunk = builder._fragment_sound_for(parent)
@@ -209,10 +202,7 @@ def test_particle_presets_carry_the_retail_sound():
     # The slot names are enum properties, and their items come from the game's
     # sound library, which a factory-startup run does not have. The builder only
     # reads attributes, so a stand-in carries them just as well.
-    class Stand_in:
-        pass
-
-    fan = Stand_in()
+    fan = _stand_in()
     fan.rif_track_enabled = True
     fan.rif_track_sound_start = "lift_start.wav"
     fan.rif_track_sound_loop = "FAN1.WAV"
@@ -290,10 +280,7 @@ def test_particle_inner_is_a_fraction_of_outer():
     """
     operators = load_operators()
 
-    class Settings:
-        pass
-
-    settings = Settings()
+    settings = _stand_in()
     settings.particle_sound_outer = 20.0
     settings.particle_sound_inner = 0.25
     assert operators._particle_sound_mm(settings) == (5000, 20000)
@@ -331,15 +318,13 @@ def test_switch_target_to_a_sound_uses_md5_of_its_name():
 
     placeables = load_package_module("placeables")
     group = placeables.RIF_PlaceableSettings
-    registered = _register_test_classes(placeables.RIF_SwitchTarget, group)
-    bpy.types.Object.rif_placeable = bpy.props.PointerProperty(type=group)
-    try:
+    with _placeable_environment(placeables) as group:
         multi, sound = _cubes_at([(0.0, 0.0, 0.0), (2.0, 0.0, 0.0)])
         multi.name = "Multi Switch.Fan.001"
         sound.name = "Sound.Fan1"
-        multi[placeables.PLACEABLE_PROP] = placeables.KIND_MULTI_SWITCH
-        multi.rif_placeable.kind = placeables.KIND_MULTI_SWITCH
-        sound[placeables.PLACEABLE_PROP] = placeables.KIND_SOUND
+        multi = _set_placeable(multi, placeables.KIND_MULTI_SWITCH, placeables)
+        _set_placeable(sound, placeables.KIND_SOUND, placeables,
+                       with_settings=False)
         entry = multi.rif_placeable.switch_targets.add()
         entry.target_name = "Sound.Fan1"
         entry.target_request = "0"
@@ -364,6 +349,3 @@ def test_switch_target_to_a_sound_uses_md5_of_its_name():
             spec.targets[0].target_id.hex()
         assert spec.targets[0].request == 0
         print("    cel dzwieku = md5(snd_name), nie md5(poziom+nazwa)")
-    finally:
-        del bpy.types.Object.rif_placeable
-        _unregister_test_classes(registered)

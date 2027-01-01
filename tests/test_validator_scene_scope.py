@@ -3,8 +3,8 @@
 
 from tests.tests_functions_library import (
     _clear_scene,
-    _register_test_classes,
-    _unregister_test_classes,
+    _new_placeable_marker,
+    _placeable_environment,
     bpy,
     load_operators,
     load_package_module,
@@ -69,10 +69,6 @@ def test_message_and_switch_checks_only_look_at_the_open_scene():
     """
     placeables = load_package_module("placeables")
     operators = load_operators()
-    registered = _register_test_classes(
-        placeables.RIF_SwitchTarget, placeables.RIF_PlaceableSettings)
-    bpy.types.Object.rif_placeable = bpy.props.PointerProperty(
-        type=placeables.RIF_PlaceableSettings)
     import importlib
 
     # The validator's `from . import placeables` is the package copy, a
@@ -87,46 +83,42 @@ def test_message_and_switch_checks_only_look_at_the_open_scene():
 
     def placeable(name, kind, parent_scene):
         """Create one empty of `kind` in `parent_scene` and return it."""
-        obj = bpy.data.objects.new(name, None)
-        parent_scene.collection.objects.link(obj)
-        obj[placeables.PLACEABLE_PROP] = kind
-        obj.rif_placeable.kind = kind
-        return obj
+        return _new_placeable_marker(
+            name, kind, placeables, collection=parent_scene.collection)
 
-    try:
-        level_message = placeable("LevelMessage", placeables.KIND_MESSAGE, scene)
-        level_message.rif_placeable.film = 7
-        other_message = placeable("OtherMessage", placeables.KIND_MESSAGE,
-                                  other_scene)
-        other_message.rif_placeable.film = 9
+    with _placeable_environment(placeables) as group:
+        try:
+            level_message = placeable("LevelMessage", placeables.KIND_MESSAGE, scene)
+            level_message.rif_placeable.film = 7
+            other_message = placeable("OtherMessage", placeables.KIND_MESSAGE,
+                                      other_scene)
+            other_message.rif_placeable.film = 9
 
-        level_switch = placeable("LevelSwitch", placeables.KIND_AREA_SWITCH, scene)
-        level_switch.rif_placeable.switch_mode = "1"
-        level_switch.rif_placeable.switch_rest_on = True
-        other_switch = placeable("OtherSwitch", placeables.KIND_AREA_SWITCH,
-                                 other_scene)
-        other_switch.rif_placeable.switch_mode = "1"
-        other_switch.rif_placeable.switch_rest_on = True
+            level_switch = placeable("LevelSwitch", placeables.KIND_AREA_SWITCH, scene)
+            level_switch.rif_placeable.switch_mode = "1"
+            level_switch.rif_placeable.switch_rest_on = True
+            other_switch = placeable("OtherSwitch", placeables.KIND_AREA_SWITCH,
+                                     other_scene)
+            other_switch.rif_placeable.switch_mode = "1"
+            other_switch.rif_placeable.switch_rest_on = True
 
-        problems = operators._film_number_problems(bpy.context)
-        text = " ".join(problems)
-        assert "LevelMessage" in text and "film 7" in text, problems
-        assert "OtherMessage" not in text, problems
+            problems = operators._film_number_problems(bpy.context)
+            text = " ".join(problems)
+            assert "LevelMessage" in text and "film 7" in text, problems
+            assert "OtherMessage" not in text, problems
 
-        switches = operators._virtual_switch_problems(bpy.context)
-        text = " ".join(switches)
-        assert "LevelSwitch" in text, switches
-        assert "OtherSwitch" not in text, switches
-    finally:
-        package_placeables.FILM_NUMBERS[:] = saved_films
-        for obj in list(scene.objects):
-            if obj.name in ("LevelMessage", "LevelSwitch"):
+            switches = operators._virtual_switch_problems(bpy.context)
+            text = " ".join(switches)
+            assert "LevelSwitch" in text, switches
+            assert "OtherSwitch" not in text, switches
+        finally:
+            package_placeables.FILM_NUMBERS[:] = saved_films
+            for obj in list(scene.objects):
+                if obj.name in ("LevelMessage", "LevelSwitch"):
+                    bpy.data.objects.remove(obj, do_unlink=True)
+            for obj in list(other_scene.objects):
                 bpy.data.objects.remove(obj, do_unlink=True)
-        for obj in list(other_scene.objects):
-            bpy.data.objects.remove(obj, do_unlink=True)
-        bpy.data.scenes.remove(other_scene)
-        del bpy.types.Object.rif_placeable
-        _unregister_test_classes(registered)
+            bpy.data.scenes.remove(other_scene)
     print("    film i virtual switch: tylko otwarta scena")
 
 
@@ -145,38 +137,31 @@ def test_message_text_only_does_not_need_a_film():
 
     placeables = load_package_module("placeables")
     operators = load_operators()
-    registered = _register_test_classes(
-        placeables.RIF_SwitchTarget, placeables.RIF_PlaceableSettings)
-    bpy.types.Object.rif_placeable = bpy.props.PointerProperty(
-        type=placeables.RIF_PlaceableSettings)
     package_placeables = importlib.import_module(
         operators.__package__ + ".placeables")
     saved_films = list(package_placeables.FILM_NUMBERS)
     package_placeables.FILM_NUMBERS[:] = [25, 100]
-    try:
-        _clear_scene()
-        message = bpy.data.objects.new("TextOnly", None)
-        bpy.context.collection.objects.link(message)
-        message[placeables.PLACEABLE_PROP] = placeables.KIND_MESSAGE
-        message.rif_placeable.kind = placeables.KIND_MESSAGE
-        message.rif_placeable.film = 0
-        message.rif_placeable.message_string = 48
-        assert not operators._film_number_problems(bpy.context), \
-            "a text-only message must not be checked against the film list"
+    with _placeable_environment(placeables) as group:
+        try:
+            _clear_scene()
+            message = _new_placeable_marker(
+                "TextOnly", placeables.KIND_MESSAGE, placeables)
+            message.rif_placeable.film = 0
+            message.rif_placeable.message_string = 48
+            assert not operators._film_number_problems(bpy.context), \
+                "a text-only message must not be checked against the film list"
 
-        message.rif_placeable.film = 999
-        problems = operators._film_number_problems(bpy.context)
-        assert problems and "film 999" in problems[0], problems
+            message.rif_placeable.film = 999
+            problems = operators._film_number_problems(bpy.context)
+            assert problems and "film 999" in problems[0], problems
 
-        message.rif_placeable.film = 0
-        message.rif_placeable.message_string = 25   # this number also has a film
-        problems = operators._film_number_problems(bpy.context)
-        assert problems and "Film Number None" in problems[0], problems
-        print("    text-only bez filmu: brak warningu; numer tekstu z filmem ostrzega")
-    finally:
-        package_placeables.FILM_NUMBERS[:] = saved_films
-        del bpy.types.Object.rif_placeable
-        _unregister_test_classes(registered)
+            message.rif_placeable.film = 0
+            message.rif_placeable.message_string = 25   # this number also has a film
+            problems = operators._film_number_problems(bpy.context)
+            assert problems and "Film Number None" in problems[0], problems
+            print("    text-only bez filmu: brak warningu; numer tekstu z filmem ostrzega")
+        finally:
+            package_placeables.FILM_NUMBERS[:] = saved_films
 
 
 @test(order=200)

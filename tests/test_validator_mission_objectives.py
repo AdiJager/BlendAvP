@@ -3,8 +3,8 @@
 
 from tests.tests_functions_library import (
     _clear_scene,
-    _register_test_classes,
-    _unregister_test_classes,
+    _new_placeable_marker,
+    _placeable_environment,
     bpy,
     load_operators,
     load_package_module,
@@ -55,14 +55,10 @@ def test_mission_objective_collector_reads_objective_possible():
     """
     placeables = load_package_module("placeables")
     group = placeables.RIF_PlaceableSettings
-    registered = _register_test_classes(placeables.RIF_SwitchTarget, group)
-    bpy.types.Object.rif_placeable = bpy.props.PointerProperty(type=group)
-    try:
+    with _placeable_environment(placeables) as group:
         _clear_scene()
-        goal = bpy.data.objects.new("Goal", None)
-        bpy.context.collection.objects.link(goal)
-        goal[placeables.PLACEABLE_PROP] = placeables.KIND_MISSION_OBJECTIVE
-        goal.rif_placeable.kind = placeables.KIND_MISSION_OBJECTIVE
+        goal = _new_placeable_marker(
+            "Goal", placeables.KIND_MISSION_OBJECTIVE, placeables)
         assert goal.rif_placeable.objective_possible is True
 
         operators = load_operators()
@@ -83,9 +79,6 @@ def test_mission_objective_collector_reads_objective_possible():
         payload = objective.chunk().children[1].payload()
         assert struct.unpack_from("<i", payload, 32)[0] == 1
         print("    collector: Possible on -> 3, off -> 1")
-    finally:
-        del bpy.types.Object.rif_placeable
-        _unregister_test_classes(registered)
 
 
 @test(order=205)
@@ -98,24 +91,18 @@ def test_mission_objective_possible_off_needs_a_makepossible_switch():
     """
     placeables = load_package_module("placeables")
     group = placeables.RIF_PlaceableSettings
-    registered = _register_test_classes(placeables.RIF_SwitchTarget, group)
-    bpy.types.Object.rif_placeable = bpy.props.PointerProperty(type=group)
-    try:
+    with _placeable_environment(placeables) as group:
         _clear_scene()
-        goal = bpy.data.objects.new("Goal", None)
-        bpy.context.collection.objects.link(goal)
-        goal[placeables.PLACEABLE_PROP] = placeables.KIND_MISSION_OBJECTIVE
-        goal.rif_placeable.kind = placeables.KIND_MISSION_OBJECTIVE
+        goal = _new_placeable_marker(
+            "Goal", placeables.KIND_MISSION_OBJECTIVE, placeables)
         goal.rif_placeable.objective_possible = False
         operators = load_operators()
         problems = operators._mission_objective_problems(bpy.context)
         assert problems and "Goal" in problems[0] and "MakePossible" in problems[0], \
             problems
 
-        switch = bpy.data.objects.new("Gate", None)
-        bpy.context.collection.objects.link(switch)
-        switch[placeables.PLACEABLE_PROP] = placeables.KIND_MULTI_SWITCH
-        switch.rif_placeable.kind = placeables.KIND_MULTI_SWITCH
+        switch = _new_placeable_marker(
+            "Gate", placeables.KIND_MULTI_SWITCH, placeables)
         row = switch.rif_placeable.switch_targets.add()
         row.target_name = "Goal"
         row.target_request = "1"
@@ -146,9 +133,6 @@ def test_mission_objective_possible_off_needs_a_makepossible_switch():
         assert operators._mission_objective_problems(bpy.context), \
             "a lever that only ever sends off never makes the goal possible"
         print("    Possible off: only MakePossible (5, 13 or a lever) clears the warning")
-    finally:
-        del bpy.types.Object.rif_placeable
-        _unregister_test_classes(registered)
 
 
 @test(order=206)
@@ -156,18 +140,11 @@ def test_mission_objective_complete_text_is_not_reported():
     """Complete Text is valid now; the old statistics-screen warning is gone."""
     placeables = load_package_module("placeables")
     group = placeables.RIF_PlaceableSettings
-    registered = _register_test_classes(placeables.RIF_SwitchTarget, group)
-    bpy.types.Object.rif_placeable = bpy.props.PointerProperty(type=group)
-    try:
+    with _placeable_environment(placeables) as group:
         _clear_scene()
-        goal = bpy.data.objects.new("Goal", None)
-        bpy.context.collection.objects.link(goal)
-        goal[placeables.PLACEABLE_PROP] = placeables.KIND_MISSION_OBJECTIVE
-        goal.rif_placeable.kind = placeables.KIND_MISSION_OBJECTIVE
+        goal = _new_placeable_marker(
+            "Goal", placeables.KIND_MISSION_OBJECTIVE, placeables)
         goal.rif_placeable.objective_complete = 48
         operators = load_operators()
         assert not operators._mission_objective_problems(bpy.context), \
             "Complete Text must no longer be reported"
-    finally:
-        del bpy.types.Object.rif_placeable
-        _unregister_test_classes(registered)

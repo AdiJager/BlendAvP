@@ -6,6 +6,7 @@ from tests.tests_functions_library import (
     _ensure_alt_properties,
     _ensure_surface_properties,
     _make_cube,
+    _new_quad_mesh,
     bpy,
     load_package_module,
     test,
@@ -84,10 +85,7 @@ def test_a_fragment_piece_keeps_its_own_texture():
 
     def textured_mesh(name, rim_path):
         """Return a one-quad mesh whose material names one RIM file."""
-        mesh = bpy.data.meshes.new(name)
-        mesh.from_pydata([(0.0, 0.0, 0.0), (1.0, 0.0, 0.0),
-                          (1.0, 1.0, 0.0), (0.0, 1.0, 0.0)], [], [(0, 1, 2, 3)])
-        mesh.update()
+        mesh = _new_quad_mesh(name)
         material = bpy.data.materials.new(name)
         material["RIM_PATH"] = rim_path
         mesh.materials.append(material)
