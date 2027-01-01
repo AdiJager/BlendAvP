@@ -197,6 +197,11 @@ OBJ_FLAGS = 0x00000200
 # at all. All three race bits are set because a pickup is not race-specific in
 # the shipping data.
 PLACED_OBJECT_FLAGS = 0x0000FC00
+# The one flag the game asks for to tell a placed object from a module.
+OBJECT_FLAG_PLACED = 0x00000400
+
+# The flags an object had in the file it was opened from, as a Custom Property.
+OBJECT_FLAGS_PROP = "rif_object_flags"
 OBJ_VERSION_NO = 1
 
 # `shape.h:625` -- the polygon marks where a light flare goes: the engine
@@ -739,8 +744,11 @@ def build_rif_level(objects, level_name, texture_paths=None, texture_sizes=None,
             # and collided with from the wrong side the moment it swings open.
             # The engine rejects a polygon whose normal points along the direction
             # of travel (`Dynamics.c:4449-4450`), so a floor wound downward is a
-            # floor the player falls through.
+            # floor the player falls through. A room from a file is left as it
+            # is: some have a lowest face that looks down on purpose, with
+            # another in the same place looking up.
             flip_floors=(not as_placed
+                         and obj.get(OBJECT_FLAGS_PROP) is None
                          and not getattr(obj, "rif_module_door", False)),
             slot_sizes=_slot_sizes_for(slot_bitmaps, texture_paths,
                                        texture_sizes),
@@ -794,9 +802,8 @@ def build_rif_level(objects, level_name, texture_paths=None, texture_sizes=None,
             # ADJMDLEP is the separate AI graph, built from which module boxes
             # actually meet. Without it NPCs have no path anywhere.
             module_data = {
-                "vmdarray": modules.build_vmdarray(
-                    i, _visibility_peers(obj, visibility, name_to_index, i,
-                                         parents, door_peers), door_peers),
+                "vmdarray": _visibility_entries(
+                    obj, visibility, name_to_index, i, parents, door_peers),
                 "adjmdlep": modules.build_adjmdlep(
                     module_neighbours.get(i, [])),
                 "modacous": (-1, -1.0, 0),
@@ -846,6 +853,7 @@ def build_rif_level(objects, level_name, texture_paths=None, texture_sizes=None,
             prelight_intensities=prelight,
             # Placed even without a strategy: a fragmenting object has none.
             placed=as_placed,
+            own_flags=obj.get(OBJECT_FLAGS_PROP),
             # A lamp, a lift, a fan and a track have no module data, so their
             # strategy comes straight from the object. Written as an if-chain
             # rather than an `or` chain of conditionals: `A or B if C else D`
@@ -907,6 +915,8 @@ def build_rif_level(objects, level_name, texture_paths=None, texture_sizes=None,
             # A pickup is a plain inanimate object, which is exactly the
             # behaviour that reads ALTLOCAT (`Objsetup.cpp:2183`).
             alt_locations=_alt_locations_for(entry.get("object")),
+            own_flags=(entry["object"].get(OBJECT_FLAGS_PROP)
+                       if entry.get("object") is not None else None),
         ))
 
     # ---- environment skeleton (REBENVDT) ----
@@ -1154,7 +1164,12 @@ def _convert_orientation(quat):
 
 
 def _convert_orientation_matrix(quat):
-    """Convert a Blender quaternion to a RIF 3x3 fixed-point matrix (16.16)."""
+    """Convert a Blender quaternion to a RIF 3x3 fixed-point matrix (16.16).
+
+    Written as the game reads it: each row is where one axis of the object
+    points, and the third is forward (`bh_agun.cpp:100-102`). Blender has those
+    in the columns, so without the swap every turn comes out the other way.
+    """
     from mathutils import Matrix
     M = Matrix((
         (1.0, 0.0, 0.0),
@@ -1163,7 +1178,7 @@ def _convert_orientation_matrix(quat):
     ))
     m_rif = M @ quat.to_matrix() @ M.inverted()
     return tuple(
-        int(round(m_rif[row][col] * MATRIX_ONE))
+        int(round(m_rif[col][row] * MATRIX_ONE))
         for row in range(3) for col in range(3)
     )
 
@@ -1999,7 +2014,8 @@ def _build_object_chunk(name, location_rif, orientation_rif,
                         index_num, shape_id_no, num_vertices=0,
                         module_data=None, prelight_intensities=None,
                         strategy=None, track=None, placed=None,
-                        light=None, sounds=None, alt_locations=None):
+                        light=None, sounds=None, alt_locations=None,
+                        own_flags=None):
     """Return a fully assembled RBOBJECT chunk.
 
     Children order matches battle.rif:
@@ -2029,6 +2045,8 @@ def _build_object_chunk(name, location_rif, orientation_rif,
     alt_locations : AlternateLocationsChunk or None. When provided, an ALTLOCAT
         child is emitted and the engine may start the object at one of its
         entries instead of at `location_rif` (`Objsetup.cpp:355-481`).
+
+    own_flags : int or None. The flags the object had in the file it came from.
     """
     # PLACED_OBJECT_FLAGS is what makes the engine treat an object as a placed
     # object instead of a module (Projload.cpp: the header flag decides which
@@ -2036,11 +2054,19 @@ def _build_object_chunk(name, location_rif, orientation_rif,
     # flag must follow module_data, not strategy: keying it on the strategy
     # exported every door as a placed object, and the engine then never
     # registered it as a module -- no geometry, no collision, no navigation.
+    flags = (PLACED_OBJECT_FLAGS if placed
+             else OBJ_FLAGS if module_data is not None
+             else PLACED_OBJECT_FLAGS if strategy is not None
+             else OBJ_FLAGS)
+    # The flags also say who gets the object: which species
+    # (`Objsetup.cpp:2278-2280`) and at which difficulty (`:592-594`), so an
+    # object from a file keeps its own. They no longer fit once the user has
+    # made a module of an object, or the reverse.
+    if (own_flags is not None
+            and (int(own_flags) ^ flags) & OBJECT_FLAG_PLACED == 0):
+        flags = int(own_flags)
     obj_header = ObjectHeaderChunk(
-        flags=(PLACED_OBJECT_FLAGS if placed
-               else OBJ_FLAGS if module_data is not None
-               else PLACED_OBJECT_FLAGS if strategy is not None
-               else OBJ_FLAGS),
+        flags=flags,
         lock_user=DEFAULT_LOCK_USER,
         location=location_rif,
         orientation=orientation_rif,
@@ -2089,6 +2115,26 @@ def _build_object_chunk(name, location_rif, orientation_rif,
             intensities=prelight_intensities,
         ))
     return ObjectChunk(children)
+
+
+def _visibility_entries(obj, visibility, name_to_index, index, parents,
+                        door_peers):
+    """Return the VMDARRAY entries of one module, or None for no list at all."""
+    if not getattr(obj, "rif_links_as_listed", False):
+        return modules.build_vmdarray(
+            index, _visibility_peers(obj, visibility, name_to_index, index,
+                                     parents, door_peers), door_peers)
+    # A name typed by hand may have a space too many. A name from a file may
+    # end in one that belongs to it, so the name as it is comes first.
+    rows = [(name_to_index.get(link.target_name or "", name_to_index.get(
+        (link.target_name or "").strip())), link.hidden_rows)
+            for link in obj.rif_module_links]
+    # A module that is not As Listed can link to this one, and goes last.
+    listed = {peer for peer, _hidden in rows}
+    rows.extend((peer, -1) for peer in sorted(
+        name_to_index[name] for name in (visibility or {}).get(obj.name, ())
+        if name in name_to_index) if peer not in listed)
+    return modules.build_listed_vmdarray(index, rows, door_peers) or None
 
 
 def _visibility_peers(obj, visibility, name_to_index, index, parents,
@@ -2212,8 +2258,10 @@ def _build_module_data(spec):
     children = [
         AdjacentModuleEntryPointsChunk(spec.get("adjmdlep", [])),
         ModuleAcousticsChunk(*spec.get("modacous", (-1, -1.0, 0))),
-        VModuleArrayChunk(spec.get("vmdarray", [])),
     ]
+    # Without the chunk the loader gives a module a list with only itself.
+    if spec.get("vmdarray", []) is not None:
+        children.append(VModuleArrayChunk(spec.get("vmdarray", [])))
     cluster = spec.get("ai_cluster")
     if cluster == "master":
         children.append(AIModuleMasterChunk())
@@ -2458,10 +2506,12 @@ def _make_stdlight(index, spec, runtime_flags=False):
         location   : RIF millimetres, already axis-converted
 
     runtime_flags : when True, OR LOFlag_Runtime into local_light_flags so
-        SetUpRunTimeLights (Objsetup.cpp:3502) adopts the light.
+        SetUpRunTimeLights (Objsetup.cpp:3502) adopts the light. A light that
+        brings its own flags from a file keeps them: some have it off on
+        purpose, and only shade the walls.
     """
     local_flags = spec.get("local_flags", 0)
-    if runtime_flags:
+    if runtime_flags and "local_flags" not in spec:
         local_flags |= LIGHT_LOCAL_FLAG_RUNTIME
     # The record stores i32, so round rather than trusting a caller that passed
     # floats; a float would otherwise raise deep inside struct.pack.

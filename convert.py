@@ -1,0 +1,338 @@
+"""Turn a level opened with BlendRIF into objects this add-on can export.
+
+BlendRIF leaves what it read from the file on each object, in Custom Properties
+whose names start with `avp_`. The settings here are Blender properties whose
+names start with `rif_`. Convert to AvP Objects fills in the second from the
+first.
+
+Only the Custom Properties are read, so a scene saved earlier converts too, and
+BlendRIF does not have to be installed.
+
+Materials need nothing: BlendRIF already writes the texture's name into
+`RIM_PATH`, the property the export reads (`rif/texture_library.py`).
+"""
+from collections import Counter
+
+import bpy
+from mathutils import Matrix
+
+from .placeables import (MARKER_PROP, OBJECT_TYPE_MODULE, OBJECT_TYPE_NONE,
+                         OBJECT_TYPE_SIMPLE, PLAYER_START_MARKER)
+from .rif import lighting as rif_lighting
+from .rif.builder import OBJECT_FLAGS_PROP
+from .rif.chunks.module import (MODULE_FLAG_AIRDUCT, MODULE_FLAG_FOG,
+                                MODULE_FLAG_SKY, MODULE_FLAG_STAIRS)
+from .rif.types import meters_to_rif
+
+# What has been converted on an object, as words with a space between. An object
+# is converted once: after that its settings are the user's, and pressing the
+# button again must not put the file's values back over them.
+CONVERTED_PROP = "rif_converted"
+
+# OBJHEAD1's flag for a placed object. Any other mesh in the file is a module:
+# the game asks for this flag alone (`Projload.cpp`, where it counts the
+# modules), and 170 modules of the shipped levels have no flag at all.
+OBJECT_FLAG_PLACED = 0x00000400
+
+MODULE_SWITCHES = (
+    (MODULE_FLAG_AIRDUCT, "rif_module_airduct"),
+    (MODULE_FLAG_STAIRS, "rif_module_stairs"),
+    (MODULE_FLAG_SKY, "rif_module_sky"),
+    (MODULE_FLAG_FOG, "rif_module_fog"),
+)
+
+# The Power BlendRIF gives a light of full brightness.
+IMPORTED_FULL_POWER_W = 100.0
+
+# Meshes BlendRIF makes from a shape that has no place of its own in the level:
+# the pieces of something that breaks, the shut shape of a door, and shapes the
+# file only names. Exported as they are, each would stand in the level as a room.
+SHAPES_WITHOUT_A_PLACE = ("fragment", "morph", "named_resource")
+
+# What BlendRIF opens only when its box is ticked: the box, in the order they
+# have in its window, and the names it gives to what the box lets in.
+BOXES_OFF_BY_DEFAULT = (
+    ("Import Waypoints", ("waypoint",)),
+    ("Import Morph", ("morph",)),
+    ("Import Fragments", ("fragment",)),
+    ("Import Switches", ("switch",)),
+    ("Import Kill Zones", ("kill_zone",)),
+    ("Import Objectives", ("message", "mission_objective", "self_destruct")),
+    ("Import Alt. Locations", ("alt_location",)),
+    ("Import Particle Generators", ("particle_generator",)),
+)
+
+
+def convert_objects(objects):
+    """Convert `objects`; return `(done, names_kept, waiting)`.
+
+    `done` counts meshes by the type they got, and the rest by what they are.
+    `names_kept` lists the objects that could not have their own name back.
+    `waiting` counts what the file had that is not converted yet, by the name
+    BlendRIF gives it.
+    """
+    done = Counter()
+    names_kept = []
+    waiting = Counter()
+    for obj in objects:
+        kind = obj.get("avp_type")
+        if obj.type == "MESH" and ("avp_obj_flags" in obj
+                                   or kind in SHAPES_WITHOUT_A_PLACE):
+            if _first_time(obj, "type"):
+                done[_convert_type(obj, kind)] += 1
+                if not _give_name_back(obj):
+                    names_kept.append(obj.name)
+            if "avp_strat_type" in obj:
+                waiting["behavior"] += 1
+        elif "avp_decal_id" in obj:
+            # A stain on a wall, shown as a small mesh of its own.
+            if (_first_time(obj, "type")
+                    and not obj.is_property_set("rif_object_type")):
+                obj.rif_object_type = OBJECT_TYPE_NONE
+            waiting["decal"] += 1
+        elif kind == "light" and obj.type == "LIGHT":
+            if _first_time(obj, "light"):
+                _convert_light(obj)
+                done["light"] += 1
+        elif kind == "player_start":
+            if _first_time(obj, "start"):
+                _convert_player_start(obj)
+                done["start"] += 1
+        elif kind is not None:
+            waiting[str(kind).replace("_", " ")] += 1
+    # A link is a name, so every object needs its own name back first.
+    without, hiding = _convert_links(objects)
+    if without:
+        waiting["module link list"] = without
+    if hiding:
+        done["hiding modules"] = hiding
+    return done, names_kept, waiting
+
+
+def boxes_not_ticked(objects):
+    """Return the boxes of BlendRIF that nothing in the scene came from.
+
+    BlendRIF does not say which were ticked, so the level may as well have
+    nothing of that kind.
+    """
+    # Some fragments are opened without the box. Those have no parent.
+    kinds = {obj.get("avp_type") for obj in objects
+             if obj.get("avp_type") != "fragment" or "avp_frag_parent" in obj}
+    return [box for box, names in BOXES_OFF_BY_DEFAULT
+            if kinds.isdisjoint(names)]
+
+
+def _first_time(item, step):
+    """True the first time a step is asked for on an object or its data."""
+    steps = str(item.get(CONVERTED_PROP, "")).split()
+    if step in steps:
+        return False
+    item[CONVERTED_PROP] = " ".join([*steps, step])
+    return True
+
+
+def _convert_type(obj, kind):
+    """Say what an object is to the engine, and return that type.
+
+    Module is the default, so without this every lamp, pickup and loose piece
+    goes out as a room. A type somebody has already chosen is left alone.
+    """
+    if "avp_obj_flags" in obj:
+        obj[OBJECT_FLAGS_PROP] = int(obj["avp_obj_flags"])
+    if obj.is_property_set("rif_object_type"):
+        return obj.rif_object_type
+    if kind in SHAPES_WITHOUT_A_PLACE:
+        obj.rif_object_type = OBJECT_TYPE_NONE
+    elif not int(obj["avp_obj_flags"]) & OBJECT_FLAG_PLACED:
+        obj.rif_object_type = OBJECT_TYPE_MODULE
+        # A Custom Property is a signed number and the air duct is the top bit,
+        # so the value can be negative. The test on single bits still holds.
+        flags = int(obj.get("avp_mod_flags", 0))
+        for flag, name in MODULE_SWITCHES:
+            setattr(obj, name, bool(flags & flag))
+    else:
+        obj.rif_object_type = OBJECT_TYPE_SIMPLE
+    return obj.rif_object_type
+
+
+def _convert_links(objects):
+    """Give each module its list of the modules seen from it.
+
+    The numbers in `avp_visible_modules` are the `avp_index` of other modules
+    of the same level, and two levels in one scene use the same numbers. The
+    main collection of a level carries its name, and that tells them apart.
+
+    Returns how many modules have no list because their level was opened with a
+    BlendRIF that did not keep them. A level that has lists can hold a module
+    without one: from there only the module itself is seen. The second number is
+    how many modules see a door that hides others while it is shut.
+    """
+    level_of = {obj.name: main.name for main in bpy.data.collections
+                if "avp_env_level_name" in main for obj in main.all_objects}
+    levels = {}
+    for obj in objects:
+        if obj.type == "MESH" and "avp_obj_flags" in obj and "avp_index" in obj:
+            levels.setdefault(level_of.get(obj.name), []).append(obj)
+    without = hiding = 0
+    for meshes in levels.values():
+        rooms = [obj for obj in meshes
+                 if obj.rif_object_type == OBJECT_TYPE_MODULE]
+        if not any("avp_visible_modules" in obj for obj in rooms):
+            without += len(rooms)
+            continue
+        by_number = {int(obj["avp_index"]): obj for obj in meshes}
+        for obj in rooms:
+            if _first_time(obj, "links"):
+                _fill_links(obj, by_number)
+                hiding += any(link.hidden_rows
+                              for link in obj.rif_module_links)
+    return without, hiding
+
+
+def _fill_links(obj, by_number):
+    """Fill one module's Links from its Custom Properties, unless it has some.
+
+    The file says at a door where in the list the game goes on while that door
+    is shut. A place in the list is wrong as soon as a row is added above it, so
+    the row keeps how many rows are skipped instead.
+    """
+    if len(obj.rif_module_links):
+        return
+    obj.rif_links_as_listed = True
+    seen = [by_number.get(int(number))
+            for number in obj.get("avp_visible_modules", ())]
+    go_on = [int(place) for place in obj.get("avp_visible_branches", ())]
+    for row, other in enumerate(seen):
+        if other is None:
+            continue
+        link = obj.rif_module_links.add()
+        link.target_name = other.name
+        place = go_on[row] if row < len(go_on) else 0
+        if place >= len(seen):
+            link.hidden_rows = -1
+        else:
+            link.hidden_rows = sum(
+                peer is not None for peer in seen[row + 1:place])
+
+
+def _convert_light(obj):
+    """Give a light the Power and the reach that export as the file had them.
+
+    The two add-ons put full brightness at a different Power, so a light left as
+    it is comes out at a seventh. The Power is scaled and not set, which keeps a
+    light the user has made brighter or darker since. Lights can share their
+    data, and that is scaled once.
+    """
+    data = obj.data
+    if _first_time(data, "light"):
+        data.energy = rif_lighting.brightness_to_power(
+            data.energy / IMPORTED_FULL_POWER_W * rif_lighting.ONE_FIXED)
+    # BlendRIF keeps the reach as the distance where Blender stops the light.
+    # The export asks for it in a Custom Property, in millimetres, and gives
+    # every light without one the same reach.
+    obj["rif_range"] = meters_to_rif(data.cutoff_distance)
+    # Whether it shades the walls, moving things or both, and whether it shines.
+    for ours, theirs in (("rif_light_engine_flags", "avp_engine_flags"),
+                         ("rif_light_local_flags", "avp_local_flags")):
+        if theirs in obj:
+            obj[ours] = int(obj[theirs])
+
+
+def _convert_player_start(obj):
+    """Make BlendRIF's arrow the marker the export looks for.
+
+    BlendRIF up to 1.8.9 turned the arrow the other way round: the file's matrix
+    has forward in its third row, and it was read from the third column. A start
+    that faces left in the game faced right in the scene, so it is turned back.
+    Later versions turn it right and leave `avp_forward_from_row` on it.
+    """
+    obj[MARKER_PROP] = PLAYER_START_MARKER
+    if obj.get("avp_forward_from_row"):
+        return
+    place, turn, size = obj.matrix_world.decompose()
+    obj.matrix_world = Matrix.LocRotScale(place, turn.inverted(), size)
+
+
+def _give_name_back(obj):
+    """Give an object the name it has in the file; return False if it cannot.
+
+    BlendRIF puts the file's name in front, and drops the letters it does not
+    allow in a name. The export writes the Blender name, and the game finds the
+    target of a switch by a number made from that name.
+    """
+    wanted = obj.get("avp_tag")
+    if not wanted or obj.name == wanted:
+        return True
+    before = obj.name
+    obj.name = wanted
+    if obj.name == wanted:
+        return True
+    # Another object has it, or it is too long for Blender.
+    obj.name = before
+    return False
+
+
+def _summary(done, waiting):
+    """Return what was converted, and what was not, in one line."""
+    counts = [(done[OBJECT_TYPE_MODULE], "module(s)"),
+              (done[OBJECT_TYPE_SIMPLE], "simple object(s)"),
+              (done["light"], "light(s)"),
+              (done["start"], "player start(s)")]
+    parts = ["Converted: " + (", ".join(
+        f"{count} {name}" for count, name in counts if count) or "nothing new")]
+    if done[OBJECT_TYPE_NONE]:
+        parts.append(f"{done[OBJECT_TYPE_NONE]} object(s) set to No Export")
+    if done[OBJECT_TYPE_MODULE] or done[OBJECT_TYPE_SIMPLE]:
+        # Read by BlendRIF and not kept, so there is nothing to convert.
+        parts.append("Surfaces that were transparent, two-sided, unlit, "
+                     "invisible or a light corona are now ordinary: set that "
+                     "again in Material Properties")
+    if done["hiding modules"]:
+        parts.append("Doors are not converted yet, so modules behind a shut "
+                     "door are drawn as well")
+    if waiting["module link list"]:
+        parts.append("The modules are NOT linked, so in the game only the "
+                     "module you stand in is drawn. This version of BlendRIF "
+                     "does not keep which modules are seen from which; a "
+                     "newer one does")
+    if waiting:
+        parts.append("Not converted: " + ", ".join(
+            f"{count} {kind}(s)" for kind, count in sorted(waiting.items())))
+    return ". ".join(parts)
+
+
+class RIF_OT_convert_objects(bpy.types.Operator):
+    """Make a level opened with BlendRIF editable and ready to export"""
+
+    bl_idname = "object.rif_convert_objects"
+    bl_label = "Convert to AvP Objects"
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context):
+        """Convert the scene and report what was left."""
+        from .operators import _report
+
+        done, names_kept, waiting = convert_objects(
+            list(context.scene.objects))
+        if not done and not waiting:
+            if any(CONVERTED_PROP in obj for obj in context.scene.objects):
+                _report(self, {"INFO"},
+                        "Everything from BlendRIF is already converted")
+            else:
+                _report(self, {"WARNING"},
+                        "Nothing here was opened with BlendRIF")
+            return {"CANCELLED"}
+        if names_kept:
+            _report(self, {"WARNING"},
+                    f"{len(names_kept)} object(s) keep the name BlendRIF gave "
+                    f"them, because their own name is taken or too long: "
+                    + ", ".join(names_kept[:4]))
+        boxes = boxes_not_ticked(context.scene.objects)
+        if boxes:
+            _report(self, {"WARNING"},
+                    "The level may hold more than was opened. BlendRIF leaves "
+                    "these out unless their box is ticked: "
+                    + ", ".join(boxes))
+        # A warning, because every opened level loses something.
+        _report(self, {"WARNING"}, _summary(done, waiting))
+        return {"FINISHED"}

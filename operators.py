@@ -88,6 +88,7 @@ from bpy.props import (
 from bpy_extras.io_utils import ExportHelper, ImportHelper
 from mathutils import Vector
 from .hierarchy_export import bake_hierarchy
+from . import convert
 from .rif.builder import (build_rif_bytes, build_rif_multi, build_rif_level,
                           build_rif_hierarchy, _texture_animations_for,
                           FIRST_BITMAP_INDEX)
@@ -117,6 +118,14 @@ DUMMY_TEXTURE = "dummy.RIM"
 # dialog: the engine needs an explicit falloff radius and Blender has no field
 # for one, so these are per-light settings shown in Object Properties > RIF Light.
 RIF_RANGE_PROP = "rif_range"        # float, RIF millimetres (legacy scenes)
+
+# The two flag numbers of a light that was opened from a file.
+RIF_LIGHT_FLAG_PROPS = (("engine_flags", "rif_light_engine_flags"),
+                        ("local_flags", "rif_light_local_flags"))
+
+# LOFlag_NoPreLight. Such a light shines on the walls while the game runs, so
+# baking it into them as well would light them twice.
+LIGHT_LOCAL_FLAG_NO_PRELIGHT = 0x40
 
 # AvP's own level editor shipped lights with ranges around 3.6-13 m; the game's
 # largest reference value is 20000 mm, so anything much beyond that is wasted.
@@ -520,6 +529,7 @@ class RIF_OT_export(bpy.types.Operator, ExportHelper):
                 texture_paths=tex_paths,
                 texture_sizes=texture_sizes,
                 player_start=player_start,
+                player_orientation=_resolve_player_orientation(context),
                 hierarchy=hierarchy,
                 visibility=visibility,
                 # 1.0 means "unscaled", which is the absence of the chunk.
@@ -3632,6 +3642,8 @@ def _visibility_link_problems(context, objs, hierarchy):
             if not name:
                 continue
             if name in seen:
+                if getattr(obj, "rif_links_as_listed", False):
+                    continue
                 problems.append(
                     f"{obj.name!r} lists {name!r} twice. The file would carry a "
                     f"duplicate entry, which retail also does, so this is tidying "
@@ -3869,6 +3881,10 @@ def _visibility_links(objs, mode):
     module, which is what OBJCHIER needs, but a module can have any number of
     neighbours and VMDARRAY wants all of them. Reducing a Links list to its first
     entry is what made a corridor that named two rooms see only one.
+
+    A module set to As Listed says itself what is seen from it. Its list counts
+    in every mode, and only a module that is not As Listed can add to it, which
+    is how a room built later joins an opened level.
     """
     # Only what is written as a module can be linked, by the builder's own
     # question. A Simple Object that is a room's child or stands in its Links
@@ -3876,25 +3892,30 @@ def _visibility_links(objs, mode):
     objs = [obj for obj in objs if not written_as_placed(obj)]
     links = {obj.name: set() for obj in objs}
     names = {obj.name for obj in objs}
+    as_listed = {obj.name for obj in objs
+                 if getattr(obj, "rif_links_as_listed", False)}
 
-    if mode == "LIST":
-        for obj in objs:
-            for link in getattr(obj, "rif_module_links", ()):
-                target = (link.target_name or "").strip()
-                if target and target in names and target != obj.name:
-                    links[obj.name].add(target)
-    elif mode == "OUTLINER":
+    for obj in objs:
+        if mode != "LIST" and obj.name not in as_listed:
+            continue
+        for link in getattr(obj, "rif_module_links", ()):
+            target = (link.target_name or "").strip()
+            if target and target in names and target != obj.name:
+                links[obj.name].add(target)
+    if mode == "OUTLINER":
         for obj in objs:
             parent = getattr(obj, "parent", None)
-            if parent is not None and parent.name in names:
+            if (parent is not None and parent.name in names
+                    and not {obj.name, parent.name} <= as_listed):
                 links[obj.name].add(parent.name)
                 links[parent.name].add(obj.name)
 
     # Symmetric. If A can see B then B can see A, or standing in B you are blind
     # to a room that is watching you.
     for name, peers in list(links.items()):
-        for peer in peers:
-            links[peer].add(name)
+        for peer in list(peers):
+            if not {name, peer} <= as_listed:
+                links[peer].add(name)
     return links
 
 
@@ -3913,6 +3934,9 @@ def _build_hierarchy(objs, mode):
         names = {obj.name for obj in objs}
         pairs = {}
         for obj in objs:
+            # What is seen from an opened room says nothing about a parent.
+            if getattr(obj, "rif_links_as_listed", False):
+                continue
             links = getattr(obj, "rif_module_links", ())
             for link in links:
                 name = (link.target_name or "").strip()
@@ -4538,6 +4562,9 @@ def _collect_scene_lights(context, default_range_m):
             "brightness": brightness,
             "range": light_range,
         }
+        for key, prop in RIF_LIGHT_FLAG_PROPS:
+            if prop in obj:
+                spec[key] = int(obj[prop])
 
         if light_type == "SPOT":
             half_angle = float(getattr(data, "spot_size", 0.785398)) * 0.5
@@ -4598,6 +4625,8 @@ def _bake_object_lights(objs, lights, base_colour):
     Each entry is either the per-vertex packed intensity list for that object
     or None when the mesh has no vertices.
     """
+    lights = [light for light in lights if not (
+        light.get("local_flags", 0) & LIGHT_LOCAL_FLAG_NO_PRELIGHT)]
     baked = []
     for obj in objs:
         verts_rif, normals = _object_world_geometry(obj)
@@ -4637,6 +4666,24 @@ def _resolve_player_start(context):
             # position, so a local read is invisible until the level is played.
             world = obj.matrix_world.translation
             return (world.x, world.y, world.z)
+    return None
+
+
+def _resolve_player_orientation(context):
+    """Return which way the player faces at the start, or None.
+
+    Only the turn about the vertical counts. The game would tilt the view with
+    the rest (`player.cpp:313` takes the matrix as it is). The shipped levels
+    keep it upright, and an arrow tipped over in the viewport is not a wish to
+    lie down.
+    Unturned, the player faces Blender's +Y.
+    """
+    from mathutils import Quaternion
+
+    for obj in context.scene.objects:
+        if obj.get(MARKER_PROP) == PLAYER_START_MARKER:
+            return Quaternion((0.0, 0.0, 1.0),
+                              obj.matrix_world.to_euler("XYZ").z)
     return None
 
 
@@ -5012,6 +5059,8 @@ class RIF_MT_add_avp(bpy.types.Menu):
         # Validate comes first: it is the step that catches a level which would
         # not load, and looking at the folder is pointless before it passes.
         self.layout.separator()
+        self.layout.operator(convert.RIF_OT_convert_objects.bl_idname,
+                             icon="IMPORT")
         self.layout.operator(RIF_OT_link_modules.bl_idname, icon="LINKED")
         self.layout.separator()
         self.layout.operator(RIF_OT_validate_level.bl_idname,
@@ -5062,6 +5111,7 @@ _CLASSES = (
     RIF_OT_clear_texture_library,
     RIF_OT_audition_sound,
     RIF_OT_show_directory,
+    convert.RIF_OT_convert_objects,
     RIF_OT_link_modules,
     RIF_OT_validate_level,
     RIF_OT_open_rim_image,

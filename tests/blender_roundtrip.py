@@ -3755,10 +3755,13 @@ def _ensure_link_properties():
         """Stand-in for the addon's link entry, which the panel edits by name."""
 
         target_name: bpy.props.StringProperty()
+        hidden_rows: bpy.props.IntProperty(default=-1, min=-1)
 
     bpy.utils.register_class(_TestModuleLink)
     bpy.types.Object.rif_module_links = bpy.props.CollectionProperty(
         type=_TestModuleLink)
+    bpy.types.Object.rif_links_as_listed = bpy.props.BoolProperty(
+        default=False)
 
 
 def _ensure_module_stub_properties():
@@ -7527,6 +7530,544 @@ def test_hierarchy_empty_carries_its_children():
     assert keys["joint"][0][3][0][1] == (0, 0, -1000)
     assert keys["lower"][0][3][0][1] == (0, 0, 0)
     assert len(_all_chunk_payloads(data, "RBOBJECT")) == 2
+
+@test
+def test_the_player_start_keeps_its_heading_and_no_tilt():
+    """AVPSTART's matrix turns with the marker, about the vertical only.
+
+    The third row is where the player looks, in the file's axes (x right, y
+    down, z forward). A quarter turn to the left looks along Blender's -X.
+    """
+    operators = load_operators()
+    _clear_scene()
+    room = _make_cube()
+    start = bpy.data.objects.new("Start", None)
+    start[operators.MARKER_PROP] = operators.PLAYER_START_MARKER
+    bpy.context.collection.objects.link(start)
+
+    def matrix(turn):
+        """Return AVPSTART's nine numbers with the marker turned like this."""
+        start.rotation_euler = turn
+        bpy.context.view_layer.update()
+        data = build_rif_level(
+            [room], "lvl", player_start=(0.0, 0.0, 0.0),
+            player_orientation=operators._resolve_player_orientation(
+                bpy.context))
+        at, _size = _find_chunk(data, "AVPSTART")
+        return [round(_read_i32(data, at + 24 + 4 * i) / 65536.0, 3) + 0.0
+                for i in range(9)]
+
+    identity = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+    quarter = 1.5707963
+    assert matrix((0.0, 0.0, 0.0)) == identity
+    assert matrix((quarter, 0.0, 0.0)) == identity, "a tipped arrow tilts"
+    turned = matrix((0.0, 0.0, quarter))
+    print(f"    a quarter turn: {turned}")
+    assert turned[6:] == [-1.0, 0.0, 0.0], turned
+    assert turned[3:6] == [0.0, 1.0, 0.0], turned
+
+
+# ------------------------------------------------ convert to AvP objects
+
+def _load_convert():
+    """Return the add-on's `convert` module, with the properties it fills in."""
+    import importlib
+
+    operators = load_operators()
+    for name in ("rif_module_airduct", "rif_module_stairs", "rif_module_sky",
+                 "rif_module_fog"):
+        if not hasattr(bpy.types.Object, name):
+            setattr(bpy.types.Object, name,
+                    bpy.props.BoolProperty(default=False))
+    return importlib.import_module(f"{operators.__package__}.convert")
+
+
+def _opened_cube(name, **props):
+    """Return a cube carrying the Custom Properties BlendRIF would leave."""
+    bpy.ops.mesh.primitive_cube_add(size=1.0)
+    obj = bpy.context.active_object
+    obj.name = name
+    for key, value in props.items():
+        obj[key] = value
+    return obj
+
+
+@test
+def test_convert_tells_modules_from_placed_objects_and_loose_shapes():
+    """Bit 0x400 of OBJHEAD1's flags is a placed object; without it, a module.
+
+    The game asks for that bit alone, so an object with no bit at all is a
+    module to it. A loose piece has the flags of the object it belongs to, so
+    its type has to be asked first. A mesh of the user's own has no `avp_`
+    property and stays.
+    """
+    convert = _load_convert()
+    _clear_scene()
+    room = _opened_cube("Lvl_Room", avp_obj_flags=0x300, avp_tag="Room",
+                        avp_mod_flags=-0x80000000 | 0x20000000)
+    crate = _opened_cube("Lvl_Crate", avp_obj_flags=0x500, avp_tag="Crate")
+    bare = _opened_cube("Lvl_Bare", avp_obj_flags=0, avp_tag="Bare")
+    piece = _opened_cube("Lvl_Room_frag0", avp_obj_flags=0x300,
+                         avp_tag="Room_frag0", avp_type="fragment")
+    leaf = _opened_cube("Lvl_Room_morph0", avp_tag="Room_morph0",
+                        avp_type="morph")
+    own = _opened_cube("Own")
+    chosen = _opened_cube("Lvl_Chosen", avp_obj_flags=0x300)
+    chosen.rif_object_type = "NO_EXPORT"
+
+    done, names_kept, waiting = convert.convert_objects(
+        list(bpy.context.scene.objects))
+    assert room.rif_object_type == "MODULE" and room.name == "Room"
+    assert room.rif_module_airduct and room.rif_module_sky
+    assert not room.rif_module_stairs and not room.rif_module_fog
+    assert crate.rif_object_type == "SIMPLE_OBJECT", crate.rif_object_type
+    assert bare.rif_object_type == "MODULE", bare.rif_object_type
+    assert piece.rif_object_type == leaf.rif_object_type == "NO_EXPORT"
+    assert not own.is_property_set("rif_object_type") and own.name == "Own"
+    assert chosen.rif_object_type == "NO_EXPORT", "a chosen type was replaced"
+    assert dict(done) == {"MODULE": 2, "SIMPLE_OBJECT": 1, "NO_EXPORT": 3}, done
+    assert not names_kept and not waiting, (names_kept, waiting)
+    print(f"    {dict(done)}")
+
+
+def _object_flags(data):
+    """Return `{name: flags}` from every OBJHEAD1."""
+    found = {}
+    at = data.find(b"OBJHEAD1")
+    while at >= 0:
+        size = _read_i32(data, at + 8)
+        name = data[at + 72:at + size].split(b"\0")[0].decode("ascii")
+        found[name] = _read_i32(data, at + 12)
+        at = data.find(b"OBJHEAD1", at + size)
+    return found
+
+
+@test
+def test_converted_objects_keep_who_gets_them():
+    """An object goes out with the flags it came with.
+
+    0x43FC00 leaves an object out at one difficulty, and the usual number
+    would put it in every game. A module that came with 0 keeps 0, and it is
+    written as a module, with no strategy of a placed object. Flags that no
+    longer fit the type are not used.
+    """
+    convert = _load_convert()
+    _clear_scene()
+    room = _opened_cube("Lvl_Room", avp_obj_flags=0x300, avp_tag="Room")
+    rack = _opened_cube("Lvl_Rack", avp_obj_flags=0x43FC00, avp_tag="Rack")
+    unused = _opened_cube("Lvl_Unused", avp_obj_flags=0, avp_tag="Unused")
+    changed = _opened_cube("Lvl_Changed", avp_obj_flags=0x200,
+                           avp_tag="Changed")
+    own = _opened_cube("Own")
+    objects = [room, rack, unused, changed, own]
+    convert.convert_objects(objects)
+    changed.rif_object_type = own.rif_object_type = "SIMPLE_OBJECT"
+    data = build_rif_level(objects, "lvl")
+    flags = _object_flags(data)
+    assert flags == {"Room": 0x300, "Rack": 0x43FC00, "Unused": 0,
+                     "Changed": 0xFC00, "Own": 0xFC00}, flags
+    # One strategy for each of the three placed objects, none for the modules.
+    assert data.count(b"AVPSTRAT") == 3, data.count(b"AVPSTRAT")
+
+
+@test
+def test_the_floor_of_a_room_from_a_file_is_not_turned():
+    """The lowest face of an opened room keeps the way it looks.
+
+    A room drawn in Blender still gets its floor turned up.
+    """
+    convert = _load_convert()
+
+    def upward(room):
+        """Return how many faces of the exported room look up (-Y in the file)."""
+        data = build_rif_level([room], "lvl", include_prelight=False)
+        at, size = _find_chunk(data, "SHPPNORM")
+        return sum(struct.unpack_from("<3f", data, offset)[1] < -0.9
+                   for offset in range(at + 12, at + size, 12))
+
+    found = {}
+    for name, props in (("Drawn", {}), ("Lvl_Opened", {"avp_obj_flags": 0x200})):
+        _clear_scene()
+        room = _opened_cube(name, **props)
+        # A box seen from inside, but for the floor, which looks down.
+        room.data.transform(Matrix.Scale(8.0, 4))
+        room.data.flip_normals()
+        for face in room.data.polygons:
+            if face.center.z < -1.0:
+                face.flip()
+        room.data.update()
+        convert.convert_objects([room])
+        found[name] = upward(room)
+    assert found["Drawn"] > 0 and found["Lvl_Opened"] == 0, found
+
+
+@test
+def test_convert_keeps_the_brightness_and_reach_of_a_light():
+    """A converted light exports the numbers its Custom Properties came with.
+
+    BlendRIF sets 100 W for full brightness (65536) and keeps the reach as the
+    cut-off distance. The two lamps share their data, which is scaled once.
+    """
+    convert = _load_convert()
+    operators = load_operators()
+    _clear_scene()
+    data = bpy.data.lights.new("Lvl_light", "POINT")
+    data.energy = 28446 / 65536.0 * 100.0
+    data.cutoff_distance = 6.9
+    for name in ("Lvl_light_000", "Lvl_light_001"):
+        lamp = bpy.data.objects.new(name, data)
+        lamp["avp_type"] = "light"
+        bpy.context.collection.objects.link(lamp)
+    before, _skipped, _dark = operators._collect_scene_lights(bpy.context, 25.0)
+    assert before[0]["brightness"] < 4100 and before[0]["range"] == 25000, before
+
+    for _press in range(2):
+        convert.convert_objects(list(bpy.context.scene.objects))
+        lights, _skipped, _dark = operators._collect_scene_lights(
+            bpy.context, 25.0)
+        assert [(light["brightness"], light["range"]) for light in lights] \
+            == [(28446, 6900)] * 2, lights
+    print(f"    {before[0]['brightness']} -> {lights[0]['brightness']}")
+
+
+@test
+def test_a_converted_light_keeps_its_flags():
+    """A light from a file keeps its flags, and 0x40 keeps it off the walls.
+
+    0x10 lets a light reach moving things. A lamp placed in Blender gets it, a
+    light that came without it does not.
+    """
+    convert = _load_convert()
+    operators = load_operators()
+    _clear_scene()
+    cube = _make_cube()
+    for name, flags in (("Lvl_baked", 0x01), ("Lvl_live", 0x51), ("Own", None)):
+        lamp = bpy.data.objects.new(name, bpy.data.lights.new(name, "POINT"))
+        lamp.data.energy = 100.0
+        lamp.data.cutoff_distance = 20.0
+        lamp.location = (0.0, 0.0, 4.0)
+        if flags is not None:
+            lamp["avp_type"] = "light"
+            lamp["avp_engine_flags"] = 0x800
+            lamp["avp_local_flags"] = flags
+        bpy.context.collection.objects.link(lamp)
+    bpy.context.view_layer.update()
+    convert.convert_objects(list(bpy.context.scene.objects))
+    lights, _skipped, _dark = operators._collect_scene_lights(bpy.context, 25.0)
+    data = build_rif_level([cube], "lvl", lights=lights,
+                           emit_runtime_lights=True)
+    found = []
+    at = data.find(b"STDLIGHT")
+    while at >= 0:
+        found.append(struct.unpack_from("<2i", data, at + 12 + 68))
+        at = data.find(b"STDLIGHT", at + 8)
+    assert sorted(found) == [(0, 0x10), (0x800, 0x01), (0x800, 0x51)], found
+
+    live = [light for light in lights if light["name"] == "Lvl_live"]
+    baked = [light for light in lights if light["name"] == "Lvl_baked"]
+    dark = operators._bake_object_lights([cube], [], 0)
+    assert operators._bake_object_lights([cube], live, 0) == dark
+    assert operators._bake_object_lights([cube], baked, 0) != dark
+
+
+@test
+def test_convert_makes_the_arrow_the_player_start():
+    """The arrow becomes the marker, and is turned round once.
+
+    BlendRIF shows a start that looks along Blender's -X as one along +X.
+    """
+    convert = _load_convert()
+    operators = load_operators()
+    _clear_scene()
+    arrow = bpy.data.objects.new("Lvl_pstart_000", None)
+    arrow["avp_type"] = "player_start"
+    arrow.location = (1.0, 2.0, 3.0)
+    arrow.rotation_euler = (0.0, 0.0, -1.5707963)
+    bpy.context.collection.objects.link(arrow)
+    bpy.context.view_layer.update()
+    assert operators._resolve_player_start(bpy.context) is None
+
+    for _press in range(2):
+        convert.convert_objects([arrow])
+        bpy.context.view_layer.update()
+        assert operators._resolve_player_start(bpy.context) == (1.0, 2.0, 3.0)
+        looks = (operators._resolve_player_orientation(bpy.context)
+                 @ Vector((0.0, 1.0, 0.0)))
+        assert (looks - Vector((-1.0, 0.0, 0.0))).length < 1e-5, looks
+
+
+@test
+def test_convert_leaves_an_arrow_alone_that_already_faces_right():
+    """BlendRIF 1.8.10 and later turns the arrow itself, and marks it."""
+    convert = _load_convert()
+    operators = load_operators()
+    _clear_scene()
+    arrow = bpy.data.objects.new("Lvl_pstart_000", None)
+    arrow["avp_type"] = "player_start"
+    arrow["avp_forward_from_row"] = True
+    arrow.rotation_euler = (0.0, 0.0, -1.5707963)
+    bpy.context.collection.objects.link(arrow)
+    bpy.context.view_layer.update()
+    convert.convert_objects([arrow])
+    bpy.context.view_layer.update()
+    looks = (operators._resolve_player_orientation(bpy.context)
+             @ Vector((0.0, 1.0, 0.0)))
+    assert (looks - Vector((1.0, 0.0, 0.0))).length < 1e-5, looks
+
+
+@test
+def test_converting_again_keeps_the_users_changes():
+    """The second press touches nothing it has already converted."""
+    convert = _load_convert()
+    _clear_scene()
+    room = _opened_cube("Lvl_Room", avp_obj_flags=0x300, avp_tag="Room",
+                        avp_mod_flags=0x20000000)
+    convert.convert_objects([room])
+    room.name = "Kitchen"
+    room.rif_module_sky = False
+    room.rif_object_type = "SIMPLE_OBJECT"
+    done, _names_kept, _waiting = convert.convert_objects([room])
+    assert not done, done
+    assert room.name == "Kitchen" and not room.rif_module_sky
+    assert room.rif_object_type == "SIMPLE_OBJECT", room.rif_object_type
+
+
+@test
+def test_convert_reports_a_taken_name_and_what_it_leaves():
+    """A name somebody else has is reported, and so is every kind left over."""
+    convert = _load_convert()
+    _clear_scene()
+    _opened_cube("Room")
+    room = _opened_cube("Lvl_Room", avp_obj_flags=0x300, avp_tag="Room",
+                        avp_strat_type=1)
+    sound = bpy.data.objects.new("Lvl_sound", None)
+    sound["avp_type"] = "sound"
+    bpy.context.collection.objects.link(sound)
+
+    _done, names_kept, waiting = convert.convert_objects(
+        list(bpy.context.scene.objects))
+    assert room.name == "Lvl_Room" and names_kept == ["Lvl_Room"], names_kept
+    assert waiting == {"behavior": 1, "sound": 1}, waiting
+
+
+def _opened_rooms(seen):
+    """Return cubes as BlendRIF leaves modules, one per (modules, branches)."""
+    rooms = []
+    for number, lists in enumerate(seen):
+        room = _opened_cube(f"Lvl_Room{number}", avp_obj_flags=0x200,
+                            avp_tag=f"Room{number}", avp_index=number + 10)
+        if lists:
+            room["avp_visible_modules"], room["avp_visible_branches"] = lists
+        rooms.append(room)
+    return rooms
+
+
+def _visible(objs, mode="OUTLINER"):
+    """Return {name: [(name, branch), ...] or None} as an export writes it."""
+    operators = load_operators()
+    data = build_rif_level(objs, "lvl",
+                           visibility=operators._visibility_links(objs, mode))
+    result = {}
+    lists = iter(_all_chunk_payloads(data, "VMDARRAY"))
+    for obj, module in zip(objs, _all_chunk_payloads(data, "MODULEDT")):
+        result[obj.name] = None
+        if b"VMDARRAY" in module:
+            payload = next(lists)
+            rows = [struct.unpack_from("<2i", payload, 4 + 16 * row)
+                    for row in range(struct.unpack_from("<i", payload)[0])]
+            result[obj.name] = [(objs[peer].name, branch)
+                                for peer, branch in rows]
+    return result
+
+
+@test
+def test_a_converted_level_draws_the_modules_its_file_lists():
+    """Same modules, same order, one way only, and none for a lone module."""
+    _ensure_link_properties()
+    _ensure_module_stub_properties()
+    convert = _load_convert()
+    _clear_scene()
+    # Module 99 is not in the file. The door is Room1: shut, the game goes on
+    # at the fourth place, which is Room3.
+    rooms = _opened_rooms([([11, 99, 12, 13, 12], [3, 0, 0, 0, 0]),
+                           ([10], [0]), None, ([11], [1])])
+    done, _names_kept, waiting = convert.convert_objects(rooms)
+    said = convert._summary(done, waiting)
+    assert "behind a shut door" in said, said
+
+    assert _visible(rooms) == {
+        "Room0": [("Room1", 0), ("Room2", 0), ("Room3", 0), ("Room2", 0)],
+        "Room1": [("Room0", 0)], "Room2": None, "Room3": [("Room1", 0)]}
+    # Until Room1 is a door nothing can open it, so it must not hide anything.
+    rooms[1].rif_module_door = True
+    listed = _visible(rooms)
+    print(f"    {listed}")
+    assert listed["Room0"] == [("Room1", 2), ("Room2", 0), ("Room3", 0),
+                               ("Room2", 0)], listed
+    assert listed["Room3"] == [("Room1", 1)], listed
+
+
+@test
+def test_two_opened_levels_keep_their_links_apart():
+    """Both levels count their modules from the same number.
+
+    BlendRIF spreads one level over several collections inside its main one, so
+    a door does not share a collection with the rooms beside it.
+    """
+    _ensure_link_properties()
+    _ensure_module_stub_properties()
+    convert = _load_convert()
+    _clear_scene()
+    levels = []
+    for name in ("First", "Second"):
+        main = bpy.data.collections.new(name)
+        main["avp_env_level_name"] = name
+        bpy.context.scene.collection.children.link(main)
+        rooms = _opened_rooms([([11], [0]), ([10], [0])])
+        for kind, room in zip(("Shapes", "Doors"), rooms):
+            room["avp_tag"] = name + kind
+            part = bpy.data.collections.new(name + kind)
+            main.children.link(part)
+            for old in list(room.users_collection):
+                old.objects.unlink(room)
+            part.objects.link(room)
+        levels.extend(rooms)
+    try:
+        convert.convert_objects(levels)
+        found = {room.name: [link.target_name for link in room.rif_module_links]
+                 for room in levels}
+    finally:
+        for name in ("First", "Second"):
+            for part in ("Shapes", "Doors", ""):
+                bpy.data.collections.remove(bpy.data.collections[name + part])
+    assert found == {"FirstShapes": ["FirstDoors"],
+                     "FirstDoors": ["FirstShapes"],
+                     "SecondShapes": ["SecondDoors"],
+                     "SecondDoors": ["SecondShapes"]}, found
+
+
+@test
+def test_a_module_built_later_joins_a_converted_level():
+    """A link from a new module goes both ways, and hides nothing it should not."""
+    _ensure_link_properties()
+    _ensure_module_stub_properties()
+    convert = _load_convert()
+    _clear_scene()
+    rooms = _opened_rooms([([11, 12], [1, 0]), ([10], [0]), ([10], [0])])
+    rooms[1].rif_module_door = True
+    convert.convert_objects(rooms)
+    new = _opened_cube("New")
+    new.rif_module_links.add().target_name = "Room0"
+
+    listed = _visible(rooms + [new], "LIST")
+    print(f"    {listed}")
+    assert listed["Room0"] == [("Room1", 0), ("Room2", 0), ("New", 0)], listed
+    assert listed["New"] == [("Room0", 0)], listed
+    assert listed["Room1"] == [("Room0", 0)], listed
+
+    # A list the user has changed is not filled in again.
+    rooms[0].rif_module_links.remove(0)
+    convert.convert_objects(rooms)
+    assert len(rooms[0].rif_module_links) == 1
+
+
+@test
+def test_a_listed_module_whose_name_ends_in_a_space_is_still_found():
+    """One shipped module has such a name, and others list it."""
+    _ensure_link_properties()
+    _ensure_module_stub_properties()
+    convert = _load_convert()
+    _clear_scene()
+    rooms = _opened_rooms([([11], [0]), ([10], [0])])
+    rooms[1]["avp_tag"] = "Gate "
+    convert.convert_objects(rooms)
+    assert rooms[1].name == "Gate ", repr(rooms[1].name)
+    assert _visible(rooms) == {"Room0": [("Gate ", 0)],
+                               "Gate ": [("Room0", 0)]}, _visible(rooms)
+
+
+@test
+def test_convert_says_when_a_level_came_without_its_lists():
+    """An older BlendRIF keeps no lists, and that is reported, not guessed."""
+    _ensure_link_properties()
+    convert = _load_convert()
+    _clear_scene()
+    rooms = _opened_rooms([None, None])
+    _done, _names_kept, waiting = convert.convert_objects(rooms)
+    assert waiting == {"module link list": 2}, waiting
+    assert not any(room.rif_links_as_listed for room in rooms)
+    said = convert._summary(_done, waiting)
+    assert "The modules are NOT linked" in said, said
+    # A level that came with its lists gets no such line.
+    _clear_scene()
+    done, _names_kept, waiting = convert.convert_objects(
+        _opened_rooms([([11], [0]), ([10], [0])]))
+    assert "NOT linked" not in convert._summary(done, waiting)
+
+
+@test
+def test_a_decal_is_not_exported_as_a_module():
+    """BlendRIF shows each stain on a wall as a small mesh with no file flags."""
+    convert = _load_convert()
+    _clear_scene()
+    stain = _opened_cube("Lvl_decal_0000", avp_decal_id=1)
+    mine = _opened_cube("Mine")
+    done, _names_kept, waiting = convert.convert_objects([stain, mine])
+    assert stain.rif_object_type == "NO_EXPORT", stain.rif_object_type
+    assert mine.rif_object_type == "MODULE", mine.rif_object_type
+    assert waiting == {"decal": 1}, waiting
+    assert not done, done
+
+
+@test
+def test_the_convert_button_names_the_boxes_that_were_off():
+    """BlendRIF leaves eight kinds out unless their box is ticked."""
+    convert = _load_convert()
+    _clear_scene()
+    room = _opened_cube("Lvl_Room", avp_obj_flags=0x300, avp_tag="Room")
+    assert len(convert.boxes_not_ticked([room])) == 8
+    pieces = _opened_cube("Lvl_Named", avp_type="fragment")
+    assert "Import Fragments" in convert.boxes_not_ticked([room, pieces])
+    pieces["avp_frag_parent"] = "Room"
+    lever = _opened_cube("Lvl_Lever", avp_obj_flags=0x500, avp_type="switch")
+    goal = _opened_cube("Lvl_Goal", avp_type="message")
+    left = convert.boxes_not_ticked([room, pieces, lever, goal])
+    assert left == ["Import Waypoints", "Import Morph", "Import Kill Zones",
+                    "Import Alt. Locations",
+                    "Import Particle Generators"], left
+
+
+@test
+def test_the_convert_button_says_what_it_found():
+    """Three answers: converted, already converted, nothing from BlendRIF."""
+    import contextlib
+    import io
+
+    convert = _load_convert()
+    _clear_scene()
+    bpy.utils.register_class(convert.RIF_OT_convert_objects)
+
+    def press():
+        """Press the button and return its result and what it printed."""
+        said = io.StringIO()
+        with contextlib.redirect_stdout(said):
+            result = bpy.ops.object.rif_convert_objects()
+        return result, said.getvalue()
+
+    try:
+        _opened_cube("Own")
+        result, said = press()
+        assert result == {"CANCELLED"}, result
+        assert "Nothing here was opened with BlendRIF" in said, said
+        _opened_cube("Lvl_Room", avp_obj_flags=0x300, avp_tag="Room")
+        result, said = press()
+        assert result == {"FINISHED"} and "1 module(s)" in said, said
+        assert "may hold more" in said and "Import Switches" in said, said
+        result, said = press()
+        assert "already converted" in said, said
+        assert result == {"CANCELLED"}, result
+    finally:
+        bpy.utils.unregister_class(convert.RIF_OT_convert_objects)
 
 
 if __name__ == "__main__":
