@@ -1,7 +1,7 @@
 """REBENVDT and its children — environment / level chunks.
 
 Layouts verified byte-for-byte against Envchunk.cpp, Avpchunk.cpp and
-battle.rif (S5/S6). Includes:
+battle.rif. Includes:
   - REBENVDT  (Environment_Data_Chunk)         container
   - ENDTHEAD  (Environment_Data_Header_Chunk)  flags + lock_user + version
   - RIFFNAME  (RIF_Name_Chunk)                 padded ASCII level name
@@ -13,8 +13,7 @@ battle.rif (S5/S6). Includes:
   - AVPSTART  (AVP_Player_Start_Chunk)         location + 3x3 matrix + moduleID
   - AVPENVIR  (AVP_Environment_Settings_Chunk) 24 B minimal variant
 
-The BMPNAMES default d2 = 6 (confirmed in desk1.rif + sentry.rif); the
-S2 note that said "priority defaults to 0" was wrong.
+The BMPNAMES default d2 = 6 (confirmed in desk1.rif + sentry.rif).
 """
 import struct
 
@@ -25,7 +24,7 @@ from ..types import pack_string
 # BMPNAMES per-entry defaults confirmed against desk1/sentry samples.
 BMPN_DEFAULT_FLAGS = 0x0100010C
 BMPN_DEFAULT_D1 = 0
-BMPN_DEFAULT_D2 = 6          # always 6 in both samples (S2 note said 0)
+BMPN_DEFAULT_D2 = 6          # always 6 in both samples
 BMPN_DEFAULT_D3 = 0x00800080
 BMPNAMES_VERSION = 0         # header high-16; 0 in both samples
 
@@ -103,7 +102,7 @@ class BMPNamesChunk(Chunk):
     Header:  u32 (count low 16 | version high 16)
     Entry :  u32 flags / u32 index / u32 d1 / u32 d2 / u32 d3 / cstr name
     The 'index' field is what poly_colour.bitmap_idx matches against
-    (NOT the array position — confirmed in S3).
+    (NOT the array position).
     """
 
     identifier = "BMPNAMES"

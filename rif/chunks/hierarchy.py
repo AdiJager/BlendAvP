@@ -14,14 +14,14 @@ Layouts verified against hierchnk.cpp:
     OBHIERNM / HIERBBOX / OBANSEQS / OBANALLS children. We only need the
     first two to reproduce the sentry-family skeleton.
 
-NOTE on identifiers (see S6 F5 bug fix):
+NOTE on identifiers:
     All chunk IDs in the AvP RIF format are exactly 8 bytes wide. The
     hierarchy-name chunk is spelled OBHIERNM (no J): O-B-H-I-E-R-N-M.
     Verified against sentry.txt @0xB1C and hive_c.rif. The 9-char
     spelling "OBJHIERNM" that appeared in earlier revisions of this
     file cannot exist in the format; emitting it shifted the chunk tree
     by one byte and caused "Error loading custom.rif" in every export
-    that contained a hierarchy. Fixed in S6 F5.
+    that contained a hierarchy.
 """
 import struct
 

@@ -26,28 +26,28 @@ see bh_light.c::MakePlacedLightNear), every vertex renders black. The
 runtime `STDLIGHT` chunk in LIGHTSET is NOT the source of runtime lights
 — it is metadata consumed by the prelight bake step in the level editor.
 
-Fixes applied in S6 F7 (in-place, same public API):
+Fixes applied in place (same public API):
 
-  B1  DEFAULT_BRIGHTNESS was 255 (treated as a fixed-point fraction by
-      the engine: 255/65536 ≈ 0.004 → zero light). Corrected to 65536
-      (ONE_FIXED = 1.0 in 16.16 fixed point).
+  - DEFAULT_BRIGHTNESS was 255 (treated as a fixed-point fraction by
+    the engine: 255/65536 ≈ 0.004 → zero light). Corrected to 65536
+    (ONE_FIXED = 1.0 in 16.16 fixed point).
 
-  B2  DEFAULT_SPREAD was 360 (interpreted as ~32° in the engine's
-      4096-per-circle convention). Corrected to 4096 = full 360°.
+  - DEFAULT_SPREAD was 360 (interpreted as ~32° in the engine's
+    4096-per-circle convention). Corrected to 4096 = full 360°.
 
-  B3  LightScaleChunk payload was 44 B (11 i32 fields including spare4).
-      The engine struct (Ltchunk.cpp::Light_Scale_Chunk) has only 40 B
-      (10 fields, spare1..spare3 — no spare4). The extra 4 bytes shifted
-      every subsequent chunk in the LIGHTSET subtree by 4 bytes on load.
+  - LightScaleChunk payload was 44 B (11 i32 fields including spare4).
+    The engine struct (Ltchunk.cpp::Light_Scale_Chunk) has only 40 B
+    (10 fields, spare1..spare3 — no spare4). The extra 4 bytes shifted
+    every subsequent chunk in the LIGHTSET subtree by 4 bytes on load.
 
-  B4  LightScaleChunk.*_above and .*_add are stored as int in the engine
-      struct but serialised as float in fill_data_block. Our writer now
-      packs them as float to match.
+  - LightScaleChunk.*_above and .*_add are stored as int in the engine
+    struct but serialised as float in fill_data_block. Our writer now
+    packs them as float to match.
 
-  B5  ShapeVertexIntensitiesChunk gained a convenience classmethod
-      all_white() for the common "full bright prelight" case.
+  - ShapeVertexIntensitiesChunk gained a convenience classmethod
+    all_white() for the common "full bright prelight" case.
 
-  B6  DEFAULT_LIGHT_SPECS updated to match the new brightness/spread.
+  - DEFAULT_LIGHT_SPECS updated to match the new brightness/spread.
 
 STDLIGHT orientation is a 9×i32 row-major matrix in 16.16 fixed point
 (identity = 65536 on the diagonal). Colour is packed 0x00BBGGRR.

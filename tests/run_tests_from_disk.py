@@ -3,16 +3,15 @@
 Paste this into Blender's Text Editor and press Run Script (Alt+P), or open it
 with Text > Open and run it.
 
-Why this exists: the test suite also lives as a Text datablock inside the
-.blend file, and that copy is a *snapshot*. Editing
-`avp_rif_exporter/tests/blender_roundtrip.py` on disk does not update the
-datablock, so running the datablock keeps executing the old code and keeps
-reporting failures that were already fixed. This script imports the module
-straight from the file on disk instead, using Blender's own reload machinery.
+Why this exists: a test suite copied into a Blender Text datablock is a
+*snapshot*. Editing files under `tests/` on disk does not update that copy, so
+running the datablock can execute old code and report failures that were
+already fixed. This script imports the on-disk aggregator instead, using
+Blender's own reload machinery.
 
-Every run also writes its full output to a timestamped `.log` next to this
-file, so a result can be read back without copying from the console, and the
-newest log is always at `run_tests_latest.log`.
+Every run also writes its full output to a timestamped `.log` in the project's
+logs folder, so a result can be read back without copying from the console, and
+the newest log is always at `run_tests_latest.log`.
 """
 import importlib
 import os
@@ -60,13 +59,13 @@ TESTS_DIR = PACKAGE_DIR
 # The logs belong outside the package: the build ships everything inside it, and
 # one machine's run logs are not part of the add-on.
 ROOT = os.path.dirname(PACKAGE_DIR)
-MODULE = "tests.blender_roundtrip"
+MODULE = "tests.test_suite"
 # Where logs are written: the project's own logs folder, NOT the tests folder.
 #
-# Writing beside `blender_roundtrip.py` put a new log inside the package on
-# every run, and the build then shipped all of them — eleven machine-specific
-# files in one build, growing without bound. Keeping them outside the package
-# fixes that at the source rather than filtering it later.
+# Writing logs beside the test files put a new log inside the package on every
+# run, and the build then shipped all of them — eleven machine-specific files
+# in one build, growing without bound. Keeping them outside the package fixes
+# that at the source rather than filtering it later.
 LOG_DIR = os.path.join(ROOT, "logs")
 
 

@@ -1,13 +1,5 @@
 """Tests of the animated model export: a model for avp_huds, with its parts
 and its movements.
-
-This file is not run by itself. `blender_roundtrip.py` loads it after its own
-tests, so the one command runs both:
-    blender --background --python tests/blender_roundtrip.py
-
-What the two files share is in `blender_roundtrip.py` and is imported from
-there: the list of tests (`test`), how the add-on is found, and the helpers
-that read a written file.
 """
 import struct
 import sys
@@ -15,7 +7,7 @@ import traceback
 
 import bpy
 
-from blender_roundtrip import (
+from tests.tests_functions_library import (
     PACKAGE_NAME, SkipTest, _all_chunk_payloads, _chunk_payload, _clear_scene,
     _RecordingLayout, _walk_chunks, load_operators, load_package_module, test)
 
@@ -154,7 +146,7 @@ def _cases(build):
     return run
 
 
-@test
+@test(order=220)
 def test_hierarchy_keys_bytes():
     """OBANALLS and OBASEQHD match bytes written out by hand."""
     chunks = load_package_module("rif.chunks.hierarchy_anim")
@@ -174,7 +166,7 @@ def test_hierarchy_keys_bytes():
         "00000100" "16000000" "00000000" "00000000" "6c616e6400000000")
 
 
-@test
+@test(order=221)
 def test_hierarchy_two_sticks():
     """Two sticks come out as one tree with the places worked out by hand."""
     collection, upper, lower = _two_sticks()
@@ -219,7 +211,7 @@ def test_hierarchy_two_sticks():
     print(f"    {notes[0]}")
 
 
-@test
+@test(order=222)
 def test_hierarchy_loop_leaves_its_end_out():
     """A movement that ends as it began goes round; any other holds."""
     collection, upper, _lower = _two_sticks()
@@ -235,7 +227,7 @@ def test_hierarchy_loop_leaves_its_end_out():
         assert len(still) == (2 if last else 1), still
 
 
-@test
+@test(order=223)
 def test_hierarchy_follows_what_drives_a_part():
     """Keys, a constraint and a driver that move a part alike give equal bytes."""
     results = []
@@ -265,7 +257,7 @@ def test_hierarchy_follows_what_drives_a_part():
     assert results[0] == results[1] == results[2], "the three ways differ"
 
 
-@test
+@test(order=224)
 def test_hierarchy_parent_size_is_not_lost():
     """A child of a part twice the size is as far away as it looks."""
     collection, upper, lower = _two_sticks()
@@ -277,7 +269,7 @@ def test_hierarchy_parent_size_is_not_lost():
         assert struct.unpack_from("<3i", vertices, 48) == (-100, -60, -2000)
 
 
-@test
+@test(order=225)
 def test_hierarchy_tracks_are_sequences():
     """Each track name is a sequence, and a part without the track stands still."""
     collection, upper, lower = _two_sticks()
@@ -320,7 +312,7 @@ def _opened_track(obj, name, keys, length, loops):
     return action
 
 
-@test
+@test(order=226)
 def test_hierarchy_opened_movement_keeps_its_length_and_loop():
     """What the importer kept of a movement is written; Loop is for new ones."""
     there_and_back = [(1, (0, 0, 0)), (13, (0.5, 0, 0)), (25, (0, 0, 0))]
@@ -368,7 +360,7 @@ def test_hierarchy_opened_movement_keeps_its_length_and_loop():
         assert "'seq3_sub1' loops but does not end" in problems[0]
 
 
-@test
+@test(order=227)
 def test_hierarchy_note_claims_no_length_for_a_movement_opened_with_none():
     """Opened with length 0 and played longer: the line quotes no file."""
     # The importer marks a movement with 0 in two cases: its file had 0, or its
@@ -394,7 +386,7 @@ def test_hierarchy_note_claims_no_length_for_a_movement_opened_with_none():
             in notes[1]), notes[1]
 
 
-@test
+@test(order=228)
 def test_hierarchy_refuses_two_answers_for_one_movement():
     """A kept value changed on one part's action alone is named, not picked."""
     module = _hierarchy_export()
@@ -423,7 +415,7 @@ def test_hierarchy_refuses_two_answers_for_one_movement():
     assert _hierarchy_keys(data)["upper"][0][2] == 1000
 
 
-@test
+@test(order=229)
 def test_hierarchy_single_pose_keeps_its_marks():
     """An opened movement written as one pose carries every mark of it."""
     collection, upper, lower = _two_sticks()
@@ -447,7 +439,7 @@ def test_hierarchy_single_pose_keeps_its_marks():
     assert "2 marks, one pose, as its file had it" in notes[0], notes
 
 
-@test
+@test(order=230)
 def test_hierarchy_says_the_names_the_game_asks_for():
     """Both names are said, and a model named like its file is pointed out."""
     module = _hierarchy_export()
@@ -460,7 +452,7 @@ def test_hierarchy_says_the_names_the_game_asks_for():
     assert warning and "'Template'" in warning, warning
 
 
-@test
+@test(order=231)
 @_cases
 def test_hierarchy_turn_keeps_its_way():
     """A turn keeps its sum and never steps half a circle between two keys:
@@ -505,7 +497,7 @@ def test_hierarchy_turn_keeps_its_way():
             hierarchy_spin_never_leaves_half_a_turn)
 
 
-@test
+@test(order=232)
 @_cases
 def test_radius_reaches_from_the_origin():
     """The radius of a shape is measured from its origin, not its middle: for
@@ -536,7 +528,7 @@ def test_radius_reaches_from_the_origin():
             piece_radius_reaches_from_its_origin)
 
 
-@test
+@test(order=233)
 def test_hierarchy_finds_every_rig():
     """What moves a part through a pole, a bone list or a path is found."""
     module = _hierarchy_export()
@@ -560,7 +552,7 @@ def test_hierarchy_finds_every_rig():
     assert found == {"pole", "bones", "path", "track"}, found
 
 
-@test
+@test(order=234)
 def test_hierarchy_path_plays_its_own_track():
     """A part on a path moves only in the sequence whose track moves it."""
     collection, upper, lower = _two_sticks()
@@ -587,7 +579,7 @@ def test_hierarchy_path_plays_its_own_track():
     assert [entry[3][-1][1][0] for entry in keys] == [1000, 500], keys
 
 
-@test
+@test(order=235)
 def test_hierarchy_names_an_action_left_off_the_tracks():
     """With tracks present, an action that is on none of them is reported."""
     collection, upper, lower = _two_sticks()
@@ -604,7 +596,7 @@ def test_hierarchy_names_an_action_left_off_the_tracks():
     assert len(problems) == 1 and "'lower' has an action" in problems[0], problems
 
 
-@test
+@test(order=236)
 def test_hierarchy_refuses_a_mirrored_part():
     """A mirrored part would show its inside, so it is refused by name."""
     collection, _upper, lower = _two_sticks()
@@ -617,7 +609,7 @@ def test_hierarchy_refuses_a_mirrored_part():
         raise AssertionError("a mirrored part went through")
 
 
-@test
+@test(order=237)
 def test_hierarchy_key_between_frames_is_kept():
     """The tip of a movement keyed between two frames is not cut off."""
     collection, _upper, lower = _two_sticks()
@@ -629,7 +621,7 @@ def test_hierarchy_key_between_frames_is_kept():
     assert [frame[2] for frame in frames] == [0, round(6.5 / 24 * 65536)], frames
 
 
-@test
+@test(order=238)
 def test_hierarchy_marker_in_the_timeline_marks_a_key():
     """A marker named "mark 0" puts the game's first mark on a key at its frame."""
     collection, upper, _lower = _two_sticks()
@@ -653,7 +645,7 @@ def test_hierarchy_marker_in_the_timeline_marks_a_key():
     assert len(problems) == 1 and "0 to 23" in problems[0], problems
 
 
-@test
+@test(order=239)
 def test_hierarchy_marker_on_an_action_follows_its_strip():
     """A marker kept on an action marks the track that plays the action."""
     collection, upper, lower = _two_sticks()
@@ -697,7 +689,7 @@ def test_hierarchy_marker_on_an_action_follows_its_strip():
     assert "outside 'seq4_sub0'" in problems[4], problems
 
 
-@test
+@test(order=240)
 def test_hierarchy_says_when_no_strip_plays_a_marker():
     """A marker on a frame of its action that the track does not play is named."""
     collection, upper, _lower = _two_sticks()
@@ -725,7 +717,7 @@ def test_hierarchy_says_when_no_strip_plays_a_marker():
     assert "1 mark," in notes[0] and not problems, (notes, problems)
 
 
-@test
+@test(order=241)
 def test_hierarchy_marks_survive_thinning_and_the_end_of_a_round():
     """A mark is never lost with a key that is left out."""
     keyframes = sys.modules[f"{PACKAGE_NAME}.rif.keyframes"]
@@ -750,7 +742,7 @@ def test_hierarchy_marks_survive_thinning_and_the_end_of_a_round():
         ((0, 0, 0), 0, 0), ((9, 0, 0), 32765, 4), ((0, 0, 0), 65530, 0)], frames
 
 
-@test
+@test(order=242)
 def test_hierarchy_thinning_stays_within_its_limits():
     """Dropped samples are still where the keys around them draw the part."""
     from math import cos, sin
@@ -772,7 +764,7 @@ def test_hierarchy_thinning_stays_within_its_limits():
     print(f"    {len(samples)} samples, {len(kept)} keys")
 
 
-@test
+@test(order=243)
 def test_hierarchy_export_leaves_the_scene_alone():
     """Frame, action, mute and pose are the same after a bake, and a failed one."""
     collection, upper, lower = _two_sticks()
@@ -810,7 +802,7 @@ def test_hierarchy_export_leaves_the_scene_alone():
     assert state() == before, (before, state())
 
 
-@test
+@test(order=244)
 @_cases
 def test_hierarchy_puts_back_what_is_keyed():
     """What is keyed on a part is put back as it stood: after an export, and
@@ -870,7 +862,7 @@ def test_hierarchy_puts_back_what_is_keyed():
             hierarchy_puts_back_a_property_with_a_bracket_in_its_name)
 
 
-@test
+@test(order=245)
 def test_hierarchy_refuses_one_number_for_two_tracks():
     """seq1_sub0 and seq01_sub0 are the same sequence to the game."""
     collection, upper, _lower = _two_sticks()
@@ -889,7 +881,7 @@ def test_hierarchy_refuses_one_number_for_two_tracks():
         raise AssertionError("two tracks went out under one number")
 
 
-@test
+@test(order=246)
 def test_hierarchy_refuses_a_name_longer_than_the_game_holds():
     """49 letters fit the game's 50 bytes. One more writes past them."""
     module = _hierarchy_export()
@@ -918,7 +910,7 @@ def test_hierarchy_refuses_a_name_longer_than_the_game_holds():
             raise AssertionError(f"a name of 50 letters went through: {names}")
 
 
-@test
+@test(order=247)
 def test_a_piece_without_a_material_is_named():
     """Its faces have no texture of their own, and the export says which."""
     module = _hierarchy_export()
@@ -934,7 +926,7 @@ def test_a_piece_without_a_material_is_named():
             problems)
 
 
-@test
+@test(order=248)
 def test_the_camera_part_is_measured_as_the_game_reads_it():
     """The game reads the place of "Camera Root" without the turn above it."""
     from math import pi
@@ -961,7 +953,7 @@ def test_the_camera_part_is_measured_as_the_game_reads_it():
     assert _close(turn, (0.0, 0.0, 0.0, 1.0)), turn
 
 
-@test
+@test(order=249)
 def test_hierarchy_refuses_what_the_game_cannot_load():
     """Two roots, a repeated name, a hidden part: each is refused by name."""
     module = _hierarchy_export()
@@ -998,7 +990,7 @@ def test_hierarchy_refuses_what_the_game_cannot_load():
     assert "nothing to export" in refusal(empty)
 
 
-@test
+@test(order=250)
 def test_hierarchy_summary_tells_what_will_be_written():
     """The export window names the model, counts its parts and lists each
     sequence with its length, and plays nothing to find out."""
@@ -1182,7 +1174,7 @@ class _SummaryLayout(_RecordingLayout):
         self.calls.append(("list", list_type, prop))
 
 
-@test
+@test(order=251)
 def test_hierarchy_window_shows_what_will_be_written():
     """Above its settings the export window shows the model, its parts, its
     sequences, and one line for each sequence. An error is shown as it is."""
@@ -1253,7 +1245,7 @@ def test_hierarchy_window_shows_what_will_be_written():
     assert [call[1] for call in layout.calls] == ["wave", "0.50 s", "Auto"]
 
 
-@test
+@test(order=252)
 def test_hierarchy_says_what_is_left_out():
     """Shape keys, a modifier and a keyed hide are each named; the eye is not."""
     collection, upper, lower = _two_sticks()
@@ -1268,7 +1260,7 @@ def test_hierarchy_says_what_is_left_out():
     assert "'upper' has shape keys" in problems[2], problems
 
 
-@test
+@test(order=253)
 def test_hierarchy_parts_on_bones():
     """Pieces that follow the bones of a rig outside the collection come out."""
     from math import cos, sin
@@ -1307,7 +1299,7 @@ def test_hierarchy_parts_on_bones():
             assert _close(frame[0], (sin(turn / 2), 0, 0, cos(turn / 2))), frame
 
 
-@test
+@test(order=254)
 def test_hierarchy_baked_physics():
     """A stick that falls in a baked simulation falls as far in the file."""
     collection, upper, lower = _two_sticks()
@@ -1338,7 +1330,7 @@ def test_hierarchy_baked_physics():
         scene.frame_end = saved
 
 
-@test
+@test(order=255)
 def test_hierarchy_empty_carries_its_children():
     """An empty between two parts keeps its keys and writes no shape."""
     collection, upper, lower = _two_sticks()
